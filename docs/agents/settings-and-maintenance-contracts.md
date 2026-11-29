@@ -6,7 +6,7 @@
 - `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す。
 - 契約の正本は同名のテスト（`tests/{maintenance,config,kinds,timing,changelog,ops,ui,cli,plugin_layout}.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/`（改行変換しない）で固定する。
 - 状態と導入先は `src/paths.rs` が決める。テストは必ず `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
-- worker の事後検査: 全体比較は `restricted` のときだけで、無視ファイルは外す。許可パスの照合は `maintenance::is_allowed_path` に集約する（`normcase` 一致か、大文字小文字だけ違う綴りが同じ通常ファイルを指すとき一致）。`normcase` は状態 DB のキーにも使うので変えない。`bypass` は commit 対象文書のハッシュ検査と分割先の新規エントリの検査（下の「分割先」）だけ。
+- worker の事後検査: 作業ツリーの全体比較（無視ファイルは外す）は権限モードに関係なく行う。対象外の変更は `restricted` なら違反、`bypass` なら同時作業として保留する（[troubleshooting.md](troubleshooting.md)）。対象文書だけの同時変更は区別できない。許可パスの照合は `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
 - 文書の種類は組み込み 4 種と `[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
 - **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）の違反は、違反だけを直す再実行のあと、ソフト（警告つき commit・push）とハード（`discard_outputs` で出力を破棄して完了）に分ける。回数と分類は [limit-violation-handling.md](../design/limit-violation-handling.md)。上限は利用者設定の `max_chars` / `max_bytes` だけ（AGENTS の隠れた上限は無い）。AGENTS は構造（`agents_layout_error` / `agents_tree_layout_error`）だけ検査する。
 - **commit 前の `diff --check`** は、HEAD の版のすべての行末が CRLF のパス（`\n` が 1 つ以上あり、すべての `\n` の直前が `\r`）だけ `core.whitespace` に `cr-at-eol` を足して行う。既存の設定は保ち、LF・混在の文書の CR と行末の空白は違反のまま。

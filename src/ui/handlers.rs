@@ -1743,14 +1743,26 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<Msg>) -> R
     let rows = all_documents(&cur.config)
         .iter()
         .filter_map(|d| kinds::resolve_kind(&cur.config, d))
-        .map(|k| KindRow {
-            id: k.id().to_string(),
-            name: k.document.name().to_string(),
-            builtin: k.document.is_builtin(),
-            limits: limits_text(&k),
-            when: when_label(k.timing.when).to_string(),
-            template: template_text(&k.template),
-            customized: cur.config.kinds.contains_key(k.id()),
+        .map(|k| {
+            let settings = cur.config.kinds.get(k.id()).cloned().unwrap_or_default();
+            let form = kind_form(k.id(), &settings, false);
+            KindRow {
+                id: k.id().to_string(),
+                name: k.document.name().to_string(),
+                builtin: k.document.is_builtin(),
+                limits: limits_text(&k),
+                global_limits: !form.is_changelog
+                    && (cur.config.defaults.max_chars.is_some()
+                        || cur.config.defaults.max_bytes.is_some()),
+                template: template_text(&k.template),
+                customized: cur.config.kinds.contains_key(k.id()),
+                is_changelog: form.is_changelog,
+                max_chars: form.max_chars,
+                max_bytes: form.max_bytes,
+                allow_split: form.allow_split,
+                split_hint_percent: form.split_hint_percent,
+                timing_when: form.timing_when,
+            }
         })
         .collect();
     html(DocumentsPage {
@@ -2419,6 +2431,137 @@ pub async fn kind_save(
             let done = ops::set_kind(&s.store, &id, value, Some(rev))?;
             Ok(format!(
                 "/settings/documents/{id}?msg={}",
+                if done.saved { "saved" } else { "unchanged" }
+            ))
+        },
+    )
+    .await
+}
+
+/// 一覧の 1 行から読んだ値（上限・タイミング・分割だけ。ほかの項目は触らない）。
+#[derive(Clone)]
+struct KindRowEdit {
+    id: String,
+    changelog: bool,
+    max_chars: Option<u64>,
+    max_bytes: Option<u64>,
+    when: Option<When>,
+    allow_split: bool,
+    split_hint: Option<u32>,
+}
+
+/// 一覧のフォームを読む。行の目印（`k.<id>.row`）が無い種類は読まない。1 行でも不正なら、その種類名つきの文言で断る。
+fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>, String> {
+    let mut rows = Vec::new();
+    for d in all_documents(config) {
+        let id = d.id().to_string();
+        let key = |field: &str| format!("k.{id}.{field}");
+        if form.get(&key("row")).is_none() {
+            continue;
+        }
+        let name = d.name().to_string();
+        let wrap = |e: String| crate::t!("ui.kinds.row_error", kind = name, message = e);
+        let changelog = id == "changelog";
+        let mut row = KindRowEdit {
+            when: match form.get(&key("when")) {
+                Some("push") => Some(When::Push),
+                Some("release") => Some(When::Release),
+                Some("manual") => Some(When::Manual),
+                None => None,
+                Some(other) => {
+                    return Err(wrap(crate::t!(
+                        "ui.kind.number_invalid",
+                        label = crate::t!("ui.kind.summary_timing"),
+                        value = other
+                    )));
+                }
+            },
+            changelog,
+            max_chars: None,
+            max_bytes: None,
+            allow_split: false,
+            split_hint: None,
+            id: id.clone(),
+        };
+        if !changelog {
+            row.max_chars =
+                parse_num(form, &key("max_chars"), crate::t!("ui.kind.max_chars")).map_err(wrap)?;
+            row.max_bytes =
+                parse_num(form, &key("max_bytes"), crate::t!("ui.kind.max_bytes")).map_err(wrap)?;
+            row.allow_split = form.get(&key("allow_split")).is_some();
+            row.split_hint = parse_num(form, &key("split_hint"), crate::t!("ui.kind.split_hint"))
+                .map_err(wrap)?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// 一覧の値を設定へ当てる。変わらない種類は書き換えない。組み込みで全項目が既定に戻ったら定義ごと消す。
+fn apply_kind_rows(c: &mut Config, rows: &[KindRowEdit]) -> Result<(), String> {
+    for row in rows {
+        let builtin = kinds::is_builtin_id(&row.id);
+        let old = c.kinds.get(&row.id).cloned();
+        if !builtin && old.is_none() {
+            return Err(crate::t!("ui.error.kind_undefined").into());
+        }
+        let defaults = kind_defaults(&row.id);
+        let mut s = old.clone().unwrap_or_default();
+        let mut timing = s.timing.clone().unwrap_or_default();
+        // 種類の画面（`kind_save`）と同じく、既定と同じ値は未設定へ戻す（手書きの既定値も消す）。
+        // 結果が今の設定と同じ種類は、下の比較で書き換えない。
+        if let Some(w) = row.when {
+            timing.when = unless_default(Some(w), defaults.when);
+        }
+        s.timing = (timing != Timing::default()).then_some(timing);
+        if !row.changelog {
+            s.max_chars = row.max_chars;
+            s.max_bytes = row.max_bytes;
+            s.allow_split = unless_default(Some(row.allow_split), defaults.allow_split);
+            s.split_hint_percent = row.split_hint;
+        }
+        let new = if builtin && s == KindSettings::default() {
+            None
+        } else {
+            Some(s)
+        };
+        if new == old {
+            continue;
+        }
+        match new {
+            Some(s) => {
+                c.kinds.insert(row.id.clone(), s);
+            }
+            None => {
+                c.kinds.remove(&row.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 種類の一覧からの保存（全行をまとめて 1 回。版の照合・危険確認・書き込みは `apply_change` と `ops::edit`）。
+pub async fn kinds_save(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    let back = "/settings/documents";
+    let rows = match parse_kind_rows(&form, &current(&state).config) {
+        Ok(r) => r,
+        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
+    };
+    let preview = rows.clone();
+    apply_change(
+        &state,
+        "/settings/document-kinds",
+        &form,
+        back,
+        Vec::new(),
+        move |c| apply_kind_rows(c, &preview),
+        move |s, rev| {
+            let done = ops::edit(&s.store, Some(rev), |c| apply_kind_rows(c, &rows))?;
+            Ok(format!(
+                "/settings/documents?msg={}",
                 if done.saved { "saved" } else { "unchanged" }
             ))
         },

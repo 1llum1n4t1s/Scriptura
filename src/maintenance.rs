@@ -2115,7 +2115,10 @@ fn poll_repository_inner(
     };
     save_cursor(&db, &snapshot, &fingerprint, None, &processed)?;
     let finished = read_state(&path).unwrap_or_else(|_| json!({}));
-    let discarded = s(&finished, "discarded");
+    // 検査違反の破棄と、同時変更の保留（`concurrent_held`）は、どちらも完了に数えず履歴は `rejected`。
+    let discarded = Some(s(&finished, "discarded"))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| s(&finished, "concurrent_held"));
     // 保守が完了した（処理済み位置を error なしで保存した）ので、今回対象になった種類の最終完了を記録する。
     // 検査に違反して出力を破棄した回は完了に数えない（位置だけ進める）。
     if discarded.is_empty() {
@@ -3421,6 +3424,43 @@ fn discard_outputs(root: &Path, state: &Value) -> Vec<String> {
     }
     kept
 }
+/// 記録の上で worker が変えた文書（`before` と `after` が違うパス）。
+fn changed_document_paths(state: &Value) -> Vec<String> {
+    state["before"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, v)| state["after"].get(k.as_str()) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// Bypass で worker の実行中に許可文書以外が変わったとき、利用者の同時作業とみなして保留にする。
+/// 作業ツリー・index・HEAD には触れず、commit も破棄もしない。完了（`complete`）として処理済み位置を進めるが、
+/// 保守履歴は `rejected`、種類ごとの最終完了は記録しない（`concurrent_held` を `poll_repository_inner` が読む）。
+/// `worker_failed` や `ready`＋error にしない（同じ HEAD の再実行や、次の HEAD 変更での破棄が、利用者の編集を
+/// 巻き込むため）。
+fn hold_concurrent_change(
+    path: &Path,
+    state: &mut Value,
+    mut paths: Vec<String>,
+) -> Result<Option<String>> {
+    paths.extend(changed_document_paths(state));
+    paths.sort();
+    paths.dedup();
+    let message = crate::t!(
+        "maint.concurrent_change_held",
+        paths = paths.join(crate::t!("list.separator"))
+    )
+    .to_string();
+    state["concurrent_held"] = json!(message);
+    push_note(state, message);
+    state["phase"] = json!("complete");
+    state["error"] = Value::Null;
+    save_publication(path, state)?;
+    Ok(None)
+}
 /// 戻せたパスだけ記録（`after`）も変更前に揃える。戻せなかったパス（`kept`）は、記録のまま残す。
 fn align_after_to_before(state: &mut Value, kept: &[String]) {
     let mut merged = state["after"].as_object().cloned().unwrap_or_default();
@@ -4270,15 +4310,7 @@ pub fn publish_locked_with(
         if early_budget.is_none() {
             return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
         }
-        let paths: Vec<String> = state["before"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, v)| state["after"].get(k.as_str()) != Some(*v))
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let paths = changed_document_paths(&state);
         let mut note = crate::t!(
             "maint.stale_staged_left",
             paths = paths.join(crate::t!("list.separator"))
@@ -4308,13 +4340,34 @@ pub fn publish_locked_with(
         if early_budget.is_none() {
             return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
         }
-        let kept = discard_outputs(root, &state);
+        // worker の実行中に HEAD が動いて未コミットで残した記録は、作業ツリーを戻さない。`after` には worker の
+        // 実行中に利用者が書いた編集も入るので、戻すとその編集を消してしまう。記録だけを捨て、文書は利用者の
+        // 変更として残す（新しい保守では開始時に変更のある文書として編集対象から外れる）。
+        let recorded_error = s(&state, "error");
+        let head_changed_left = state["head_changed"] == json!(true)
+            || state["concurrent_suspect"] == json!(true)
+            || crate::locale::Language::ALL.iter().any(|language| {
+                crate::locale::tr_in(*language, "maint.head_changed_uncommitted") == recorded_error
+            });
+        let kept = if head_changed_left {
+            Vec::new()
+        } else {
+            discard_outputs(root, &state)
+        };
         // 期限切れで出力を戻し済みの記録は、違反の出力を破棄した旨の通知を出さない（既に戻して通知済み）。
         // 追い修正の期限切れは最初の起動の出力が残る（`after`≠`before`）ので、破棄を通知する。
-        let restored_on_timeout = kept.is_empty()
+        let restored_on_timeout = !head_changed_left
+            && kept.is_empty()
             && state["worker_timed_out"] == json!(true)
             && state["after"] == state["before"];
         stale_note = (!restored_on_timeout).then(|| {
+            if head_changed_left {
+                return crate::t!(
+                    "maint.stale_head_changed_left",
+                    paths = changed_document_paths(&state).join(crate::t!("list.separator"))
+                )
+                .to_string();
+            }
             if kept.is_empty() {
                 crate::t!("maint.stale_output_discarded").to_string()
             } else {
@@ -4573,24 +4626,22 @@ pub fn publish_locked_with(
             }
         }
         // worker 前の作業ツリー。事後に許可文書以外が変わっていないかの比較元にする（fail-closed）。
-        // 全体比較は Restricted のときだけ行う。Bypass（旧動作互換）は従来どおり、commit 対象の
-        // ハッシュ検査（before / after）だけで守る。どちらも無視対象は比較から外す
-        // （利用者の実作業ツリーで動くため。`worktree_snapshot_with` 参照）。
-        let compare_tree = options.worker.permission == Permission::Restricted;
-        let pre_snapshot = if compare_tree {
-            match worktree_snapshot_with(root, false) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    return fail(
-                        path,
-                        &mut state,
-                        crate::t!("maint.worktree_unknown", error = e),
-                    );
-                }
+        // 全体比較は権限モードに関係なく行う（無視対象は比べない。利用者の実作業ツリーで動くため。
+        // `worktree_snapshot_with` 参照）。許可文書以外の変更は、Restricted なら worker の違反（失敗）、
+        // Bypass なら利用者の同時作業とみなして commit せず保留にする（`hold_concurrent_change`）。
+        let restricted = options.worker.permission == Permission::Restricted;
+        let pre_snapshot = match worktree_snapshot_with(root, false) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return fail(
+                    path,
+                    &mut state,
+                    crate::t!("maint.worktree_unknown", error = e),
+                );
             }
-        } else {
-            None
         };
+        // Bypass で見つかった許可文書以外の変更（同時作業とみなして保留にする）。
+        let mut concurrent: Vec<String> = Vec::new();
         // 上限・必須見出しに違反が残っていれば、違反だけを直す再実行を最大 `MAX_FIXUPS` 回
         // 同じ hook の中で行う。期限は最初の起動から `timeout_secs` を共有する。
         let resolved_kinds = options.resolved_kinds();
@@ -4699,7 +4750,12 @@ pub fn publish_locked_with(
                                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                         })
                     });
-                    if !bad.is_empty() {
+                    if !bad.is_empty() && !restricted {
+                        concurrent.extend(bad);
+                    } else if !bad.is_empty() {
+                        // 実行中に利用者が許可文書へ書いた編集が `after` に混じっている可能性がある。HEAD が
+                        // 動いた後の次の保守で出力を戻さず、記録だけを捨てるための印。
+                        state["concurrent_suspect"] = json!(true);
                         violation.extend(bad.iter().map(|k| {
                             (
                                 k.clone(),
@@ -4717,7 +4773,6 @@ pub fn publish_locked_with(
                 (Some(_), Some(Err(e))) => {
                     error = Some(crate::t!("maint.worktree_after_unknown", error = e));
                 }
-                // Bypass は全体比較をしない（commit 対象のハッシュ検査と上の分割先の検査だけ）。
                 _ => {}
             }
             if !split.rejected.is_empty() {
@@ -4744,7 +4799,11 @@ pub fn publish_locked_with(
                 state["violation"] = Value::Object(violation);
             }
             // 正常に終わった worker（追い修正を含む）が空にした統合元は、ここで消す（記録は直後の測定で null）。
-            if error.is_none() && timed_out_message.is_none() && split.rejected.is_empty() {
+            if error.is_none()
+                && timed_out_message.is_none()
+                && split.rejected.is_empty()
+                && concurrent.is_empty()
+            {
                 remove_merged_files(root, &resolved_kinds, &state, &allowed);
             }
             let mut after = serde_json::Map::new();
@@ -4752,6 +4811,12 @@ pub fn publish_locked_with(
                 after.insert(relative.clone(), json!(document_hash(root, relative)?));
             }
             state["after"] = json!(after);
+            // 許可文書以外の同時変更（Bypass）: 作業ツリー・index・HEAD に触れず、commit も破棄もせず、
+            // 追い修正も打ち切って保留で完了にする（以後の失敗・再実行の経路に乗せない）。
+            if !concurrent.is_empty() {
+                concurrent.extend(split.rejected.iter().cloned());
+                return hold_concurrent_change(path, &mut state, concurrent);
+            }
             // 分割先の拒否が重なった期限切れも、先に書きかけを戻す（拒否したファイルは消さない）。
             let rejected = !split.rejected.is_empty();
             if (error.is_none() || rejected)
@@ -4894,6 +4959,7 @@ pub fn publish_locked_with(
     };
     if let Some(e) = hard {
         if head_moved() {
+            state["head_changed"] = json!(true);
             return fail(
                 path,
                 &mut state,
@@ -4983,6 +5049,7 @@ pub fn publish_locked_with(
         return Ok(None);
     }
     if head_moved() {
+        state["head_changed"] = json!(true);
         return fail(
             path,
             &mut state,

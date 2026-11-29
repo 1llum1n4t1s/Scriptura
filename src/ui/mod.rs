@@ -464,6 +464,7 @@ pub fn router(state: AppState) -> Router {
             "/settings/documents",
             get(handlers::documents).post(handlers::documents_save),
         )
+        .route("/settings/document-kinds", post(handlers::kinds_save))
         .route(
             "/settings/documents/new",
             get(handlers::kind_new).post(handlers::kind_create),

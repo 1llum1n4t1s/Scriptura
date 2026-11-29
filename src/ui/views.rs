@@ -453,9 +453,17 @@ pub struct KindRow {
     pub name: String,
     pub builtin: bool,
     pub limits: String,
-    pub when: String,
+    /// 全体の上限（`[defaults]`）が効く行。欄は設定ファイル上の値のままで、実効値と注記を添える。
+    pub global_limits: bool,
     pub template: String,
     pub customized: bool,
+    /// 一覧で編集する値（設定ファイル上の値。CHANGELOG は上限・分割の欄を出さない）。
+    pub is_changelog: bool,
+    pub max_chars: String,
+    pub max_bytes: String,
+    pub allow_split: bool,
+    pub split_hint_percent: Vec<Choice>,
+    pub timing_when: Vec<Choice>,
 }
 
 /// 「設定 › 文書」タブ。上段は「すべての文書に共通の設定」（既定の対象・言語・上限・共通の指示・除外。

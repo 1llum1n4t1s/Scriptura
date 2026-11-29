@@ -11,4 +11,6 @@
   - commit 直後は `unverified_commit` を保存し、親・対象パス・内容の検査を通るまで `commit` を設定せず push しない（破棄時は `maint.stale_unverified_commit`）。
   - `push_pending` で commit を履歴で確かめられなければ `maint.sent_unprovable` で止める。HEAD が remote の先端と同じで commit を含まないと確かめられたときだけ諦め（`superseded`、`maint.pending_commit_superseded`）、処理済み位置を進めず新しい保守へ進む。
 - **HEAD 変更を先に見る**: worker の実行中に HEAD かブランチが動いていたら、ハード違反でも出力を破棄せず `maint.head_changed_uncommitted` で止める（ready・held・位置は進めない）。
+  - この記録（`head_changed` の印か、error が 9 言語いずれかの `maint.head_changed_uncommitted`）と、restricted で対象外の変更による違反の記録（`concurrent_suspect` の印）は、HEAD が進んだ次の保守で `discard_outputs` を呼ばず記録だけを捨てる（`maint.stale_head_changed_left`）。`after` には worker の実行中の利用者の編集も入り、戻すと消えるため。文書は作業ツリーに残り、新しい保守では編集対象から外れる。ハード違反の破棄など他の記録は従来どおり戻す。
+- **許可文書以外の同時変更（bypass）**: worker の前後の作業ツリー比較（追い修正の回を含む）で許可文書以外が変わったら、利用者の同時作業とみなして保留する（`hold_concurrent_change`）。作業ツリー・index・HEAD に触れず、commit も破棄もしない。phase は `complete`、通知は `maint.concurrent_change_held`、履歴は `rejected`、種類の最終完了は記録しない。`worker_failed` や `ready`＋error にしない（再実行や次の破棄が利用者の編集を巻き込むため）。限界: 対象文書だけの同時変更は worker の出力と区別できない。
 - 自動で抜けられない記録は、利用者が確かめて `scriptura recover` で消す（[manual-recovery.md](manual-recovery.md)）。

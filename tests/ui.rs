@@ -1579,6 +1579,7 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     let before = fs::read(&fx.store.config_file).unwrap();
     for (screen, action) in [
         ("/settings/documents", "/settings/documents"),
+        ("/settings/documents", KINDS_ACTION),
         ("/repos", "/repos/enrollment"),
         ("/settings/documents/agents", "/settings/documents/agents"),
         (
@@ -1603,12 +1604,242 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     }
 }
 
+const KINDS_ACTION: &str = "/settings/document-kinds";
+
+/// フォームの組の値を置き換える（無ければ足す）。
+fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    pairs.retain(|(k, _)| k != name);
+    pairs.push((name.to_string(), value.to_string()));
+}
+
+fn kind_rows_config() -> Config {
+    let mut c = Config::initial();
+    c.kinds.insert(
+        "agents".into(),
+        config::KindSettings {
+            instructions: Some("短く".into()),
+            language: Some("ja".into()),
+            required_headings: vec!["## 概要".into()],
+            max_chars: Some(2500),
+            timing: Some(config::Timing {
+                paths: vec!["src/**".into()],
+                min_interval_hours: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    c.kinds.insert(
+        "changelog".into(),
+        config::KindSettings {
+            template: Some("none".into()),
+            changelog: Some(config::ChangelogSettings {
+                format: Some(config::ChangelogFormat::KeepAChangelog),
+                release_tag: Some("rel-*".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    c.kinds.insert(
+        "architecture".into(),
+        config::KindSettings {
+            guidance: Some("構成を書く".into()),
+            paths: vec!["docs/ARCHITECTURE.md".into()],
+            create_if_missing: Some(true),
+            ..Default::default()
+        },
+    );
+    c
+}
+
+/// 種類の一覧から上限・タイミング・分割を変えて保存でき、一覧にない項目は保たれる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_saves_limits_timing_and_splitting_and_keeps_the_rest() {
+    let fx = Fx::new().await;
+    let before = kind_rows_config();
+    config::save_to(&fx.store.config_file, &before).unwrap();
+    let page = fx.get("/settings/documents").await;
+    // CHANGELOG の行には上限・分割の欄を出さない。
+    assert!(!page.body.contains("k.changelog.max_chars"));
+    assert!(!page.body.contains("k.changelog.split_hint"));
+    assert!(page.body.contains("k.changelog.when"));
+    let mut pairs = form_pairs(&page.body, KINDS_ACTION);
+    set_pair(&mut pairs, "k.agents.max_chars", "");
+    set_pair(&mut pairs, "k.agents.max_bytes", "9000");
+    set_pair(&mut pairs, "k.agents.when", "release");
+    pairs.retain(|(k, _)| k != "k.agents.allow_split");
+    set_pair(&mut pairs, "k.agents.split_hint", "70");
+    set_pair(&mut pairs, "k.readme.allow_split", "1");
+    set_pair(&mut pairs, "k.readme.split_hint", "0");
+    set_pair(&mut pairs, "k.architecture.max_chars", "1200");
+    set_pair(&mut pairs, "k.architecture.when", "manual");
+    set_pair(&mut pairs, "k.changelog.when", "release");
+    let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/settings/documents?msg=saved");
+    let c = fx.config();
+    let agents = &c.kinds["agents"];
+    assert_eq!(agents.max_chars, None);
+    assert_eq!(agents.max_bytes, Some(9000));
+    assert_eq!(agents.allow_split, Some(false));
+    assert_eq!(agents.split_hint_percent, Some(70));
+    let timing = agents.timing.clone().unwrap();
+    assert_eq!(timing.when, Some(config::When::Release));
+    assert_eq!(timing.paths, vec!["src/**"]);
+    assert_eq!(timing.min_interval_hours, Some(12));
+    assert_eq!(agents.instructions.as_deref(), Some("短く"));
+    assert_eq!(agents.language.as_deref(), Some("ja"));
+    assert_eq!(agents.required_headings, vec!["## 概要"]);
+    let readme = &c.kinds["readme"];
+    assert_eq!(readme.allow_split, Some(true));
+    assert_eq!(readme.split_hint_percent, Some(0));
+    let architecture = &c.kinds["architecture"];
+    assert_eq!(architecture.max_chars, Some(1200));
+    assert_eq!(architecture.guidance.as_deref(), Some("構成を書く"));
+    assert_eq!(architecture.paths, vec!["docs/ARCHITECTURE.md"]);
+    assert_eq!(
+        architecture.timing.clone().unwrap().when,
+        Some(config::When::Manual)
+    );
+    // CHANGELOG はタイミング以外（上限・分割・形式・テンプレート）を保つ。
+    let mut expected = before.kinds["changelog"].clone();
+    expected.timing = Some(config::Timing {
+        when: Some(config::When::Release),
+        ..Default::default()
+    });
+    assert_eq!(c.kinds["changelog"], expected);
+    assert_eq!(c.kinds["design"], before.kinds["design"]);
+    // 何も変えずに保存し直しても書き換えない。
+    let bytes = fs::read(&fx.store.config_file).unwrap();
+    let page = fx.get("/settings/documents").await;
+    let r = fx.submit(&page.body, KINDS_ACTION).await;
+    assert_eq!(r.location(), "/settings/documents?msg=unchanged");
+    assert_eq!(fs::read(&fx.store.config_file).unwrap(), bytes);
+    // 組み込みの種類が全項目とも既定に戻ると、定義ごと消える。
+    let mut pairs = form_pairs(&page.body, KINDS_ACTION);
+    pairs.retain(|(k, _)| k != "k.readme.allow_split");
+    set_pair(&mut pairs, "k.readme.split_hint", "");
+    let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(!fx.config().kinds.contains_key("readme"));
+}
+
+/// 1 行でも不正なら 400 で何も書かず、どの種類か分かる。CSRF・版の不一致も断る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_rejects_invalid_rows_and_stale_requests() {
+    let fx = Fx::new().await;
+    config::save_to(&fx.store.config_file, &kind_rows_config()).unwrap();
+    let before = fs::read(&fx.store.config_file).unwrap();
+    let page = fx.get("/settings/documents").await;
+    let good = form_pairs(&page.body, KINDS_ACTION);
+    for (name, value, who) in [
+        ("k.design.max_chars", "abc", "DESIGN.md"),
+        ("k.agents.max_bytes", "-1", "AGENTS.md"),
+        ("k.architecture.split_hint", "55", "architecture"),
+        ("k.readme.max_chars", "0", "kinds.readme"),
+    ] {
+        let mut pairs = good.clone();
+        // 先頭の行が正しくても、後の行が不正なら何も保存しない。
+        set_pair(&mut pairs, "k.agents.max_chars", "1000");
+        set_pair(&mut pairs, name, value);
+        let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}");
+        assert!(r.body.contains(who), "{name}: {}", r.body);
+        assert_eq!(fs::read(&fx.store.config_file).unwrap(), before, "{name}");
+    }
+    // 画面を開いた後に設定が変わっていたら 409 で、後の変更を上書きしない。
+    let mut newer = kind_rows_config();
+    newer.kinds.get_mut("agents").unwrap().max_chars = Some(2600);
+    config::save_to(&fx.store.config_file, &newer).unwrap();
+    let changed = fs::read(&fx.store.config_file).unwrap();
+    let mut stale = good.clone();
+    set_pair(&mut stale, "k.agents.max_chars", "1000");
+    let r = fx.post_exact(KINDS_ACTION, &stale).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(fs::read(&fx.store.config_file).unwrap(), changed);
+    let mut bad_csrf = good.clone();
+    set_pair(&mut bad_csrf, "csrf", &"0".repeat(64));
+    set_pair(&mut bad_csrf, "k.agents.max_chars", "1000");
+    let r = fx.post_exact(KINDS_ACTION, &bad_csrf).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(fs::read(&fx.store.config_file).unwrap(), changed);
+}
+
+/// 表でも種類の画面と同じく、手書きの既定値（分割の割合 80・既定と同じタイミング）は保存で消える。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_drops_hand_written_default_values() {
+    let fx = Fx::new().await;
+    let mut c = Config::initial();
+    c.kinds.insert(
+        "agents".into(),
+        config::KindSettings {
+            split_hint_percent: Some(80),
+            allow_split: Some(true),
+            timing: Some(config::Timing {
+                when: Some(config::When::Push),
+                ..Default::default()
+            }),
+            max_bytes: Some(9000),
+            ..Default::default()
+        },
+    );
+    c.kinds.insert(
+        "readme".into(),
+        config::KindSettings {
+            allow_split: Some(false),
+            ..Default::default()
+        },
+    );
+    config::save_to(&fx.store.config_file, &c).unwrap();
+    let page = fx.get("/settings/documents").await;
+    let r = fx.submit(&page.body, KINDS_ACTION).await;
+    assert_eq!(r.location(), "/settings/documents?msg=saved", "{}", r.body);
+    let agents = fx.config().kinds["agents"].clone();
+    assert_eq!(agents.split_hint_percent, None);
+    assert_eq!(agents.allow_split, None);
+    assert_eq!(agents.timing, None);
+    assert_eq!(agents.max_bytes, Some(9000));
+    assert!(!fx.config().kinds.contains_key("readme"));
+}
+
+/// 想定外のタイミングの値は 1 行の不正として 400 にし、何も保存しない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_rejects_an_unknown_timing_value() {
+    let fx = Fx::new().await;
+    config::save_to(&fx.store.config_file, &kind_rows_config()).unwrap();
+    let before = fs::read(&fx.store.config_file).unwrap();
+    let page = fx.get("/settings/documents").await;
+    let mut pairs = form_pairs(&page.body, KINDS_ACTION);
+    set_pair(&mut pairs, "k.agents.max_chars", "1000");
+    set_pair(&mut pairs, "k.design.when", "nightly");
+    let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("DESIGN.md"), "{}", r.body);
+    assert_eq!(fs::read(&fx.store.config_file).unwrap(), before);
+}
+
+/// 全体の上限があるときは、表に実効値と注記を添える（種類ごとの欄の値は設定ファイルのまま）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_shows_the_effective_limits_when_global_limits_are_set() {
+    let fx = Fx::new().await;
+    let mut c = Config::initial();
+    c.defaults.max_chars = Some(4321);
+    config::save_to(&fx.store.config_file, &c).unwrap();
+    let page = fx.get("/settings/documents").await;
+    let table = page.body.split("kinds-table").nth(1).unwrap();
+    assert!(table.contains("kind-effective"), "{table}");
+    assert!(table.contains("4321"), "{table}");
+    assert!(table.contains(r#"name="k.agents.max_chars""#), "{table}");
+}
+
 /// 設定ファイルが無い（未作成）ときに、既定のまま保存しても、既定と同じ値は設定として残らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_defaults_without_a_config_file_records_no_overrides() {
     let fx = Fx::new().await;
     for (screen, action) in [
         ("/settings/documents", "/settings/documents"),
+        ("/settings/documents", KINDS_ACTION),
         ("/repos", "/repos/enrollment"),
         ("/settings/documents/readme", "/settings/documents/readme"),
         (

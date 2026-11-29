@@ -279,6 +279,143 @@ fn head_change_during_worker_preserves_uncommitted_document() {
     );
 }
 #[test]
+fn user_edit_during_worker_survives_the_next_maintenance_after_a_head_change() {
+    // worker の実行中に利用者が文書を編集し、HEAD も動いた。記録は ready＋error で未コミットのまま残る。
+    // 次の HEAD の進みで保守し直すとき、作業ツリーの文書（`after` には利用者の編集も入る）を戻してはならない。
+    let f = Fixture::new();
+    unsafe {
+        env::set_var("HOOK_STUB_HEAD_CHANGE", "1");
+        env::set_var("HOOK_STUB_SLEEP", "3");
+    }
+    let prompt = f.base.join("prompt.json");
+    let agents = f.root.join("AGENTS.md");
+    let user = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if prompt.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
+    });
+    let first = f.maintain().unwrap();
+    user.join().unwrap();
+    assert!(first.contains("HEAD"), "{first}");
+    assert_eq!(f.state()["phase"], "ready");
+    assert_eq!(
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
+        "USER UNCOMMITTED EDIT"
+    );
+    unsafe {
+        env::remove_var("HOOK_STUB_HEAD_CHANGE");
+        env::remove_var("HOOK_STUB_SLEEP");
+    }
+    f.push_change("next push");
+    assert_eq!(f.maintain(), None);
+    assert_eq!(
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
+        "USER UNCOMMITTED EDIT",
+        "利用者の編集が戻された"
+    );
+    // 新しい保守では、変更のある文書として編集対象から外れる。
+    let state = f.state();
+    assert_eq!(state["phase"], "complete");
+    assert!(state["before"].get("AGENTS.md").is_none(), "{state}");
+    assert!(
+        state["notes"].to_string().contains("AGENTS.md"),
+        "戻していないパスを知らせる: {state}"
+    );
+}
+#[test]
+fn an_old_head_changed_record_in_another_language_only_drops_the_record() {
+    // 印（`head_changed`）の無い旧記録は、error が 9 言語のどれかの文言と一致すれば記録だけ捨てる。
+    let f = Fixture::new();
+    unsafe {
+        env::set_var("HOOK_STUB_HEAD_CHANGE", "1");
+        env::set_var("HOOK_STUB_SLEEP", "3");
+    }
+    let prompt = f.base.join("prompt.json");
+    let agents = f.root.join("AGENTS.md");
+    let user = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if prompt.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
+    });
+    let first = f.maintain().unwrap();
+    user.join().unwrap();
+    assert!(first.contains("HEAD"), "{first}");
+    unsafe {
+        env::remove_var("HOOK_STUB_HEAD_CHANGE");
+        env::remove_var("HOOK_STUB_SLEEP");
+    }
+    let mut state = f.state();
+    let object = state.as_object_mut().unwrap();
+    object.remove("head_changed");
+    let other = scriptura::locale::Language::ALL
+        .iter()
+        .map(|l| scriptura::locale::tr_in(*l, "maint.head_changed_uncommitted"))
+        .find(|text| *text != state["error"].as_str().unwrap())
+        .unwrap();
+    state["error"] = json!(other);
+    f.save(&mut state);
+    f.push_change("next push");
+    assert_eq!(f.maintain(), None);
+    assert_eq!(
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
+        "USER UNCOMMITTED EDIT",
+        "利用者の編集が戻された"
+    );
+    assert_eq!(f.state()["phase"], "complete");
+}
+#[test]
+fn user_edit_during_a_restricted_violation_survives_the_next_maintenance_after_a_head_change() {
+    // restricted で worker が対象外のファイルを書いて違反（worker_failed）になった回に、利用者が許可文書を
+    // 編集した。その後に利用者が対象外のファイルだけを commit して HEAD が進んでも、次の保守で許可文書の
+    // 編集（`after` に入っている）を戻してはならない。
+    let f = Fixture::new();
+    unsafe { env::set_var("HOOK_STUB_SLEEP", "3") };
+    f.writes(json!({f.root.join("extra.txt").to_str().unwrap(): "out of scope"}));
+    let prompt = f.base.join("prompt.json");
+    let agents = f.root.join("AGENTS.md");
+    let user = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if prompt.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
+    });
+    let first = f.maintain_with(Permission::Restricted).unwrap();
+    user.join().unwrap();
+    unsafe { env::remove_var("HOOK_STUB_SLEEP") };
+    assert!(first.contains("extra.txt"), "{first}");
+    assert_eq!(f.state()["phase"], "worker_failed");
+    assert_eq!(f.state()["concurrent_suspect"], true);
+    assert_eq!(
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
+        "USER UNCOMMITTED EDIT"
+    );
+    f.git(&["add", "extra.txt"]);
+    f.git(&["commit", "-m", "user commit"]);
+    f.git(&["push"]);
+    f.writes(json!({}));
+    assert_eq!(f.maintain_with(Permission::Restricted), None);
+    assert_eq!(
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
+        "USER UNCOMMITTED EDIT",
+        "利用者の編集が戻された"
+    );
+    assert_eq!(f.state()["phase"], "complete");
+}
+#[test]
 fn fetch_without_push_does_not_trigger_worker() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
@@ -2396,7 +2533,7 @@ fn documents_setting_narrows_prompt_and_allowed_paths() {
 #[test]
 fn documents_outside_the_setting_are_out_of_scope_for_the_worker() {
     let f = Fixture::new();
-    // 対象外の変更の検出（全体比較）は Restricted のときだけ行う。
+    // 対象外の変更は、Restricted なら worker の違反（失敗）になる。
     let options = MaintenanceOptions {
         documents: vec![Document::Readme],
         ..options_with(Permission::Restricted)
@@ -2692,7 +2829,7 @@ impl Fixture {
 }
 #[test]
 fn out_of_scope_change_fails_without_commit_when_restricted() {
-    // push モードの全体比較は Restricted のときだけ。追跡・未追跡・入れ子の対象外変更を検出する。
+    // Restricted の対象外の変更は worker の違反（失敗）。追跡・未追跡・入れ子の対象外変更を検出する。
     for case in ["tracked", "untracked", "nested"] {
         let f = Fixture::new();
         let (target, shown) = match case {
@@ -2738,24 +2875,157 @@ fn ignored_files_changed_during_worker_are_not_violations_in_push_mode() {
     assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()]);
 }
 #[test]
-fn bypass_only_guards_the_commit_target_hashes() {
-    // Bypass（旧動作互換）は全体比較をせず、従来どおり commit 対象文書のハッシュ検査だけを守る。
-    // 対象外ファイルの変更は commit に混ざらない（文書だけが commit される）。
+fn bypass_holds_concurrent_out_of_scope_changes_without_committing() {
+    // Bypass でも作業ツリーの全体比較を行う。許可文書以外の変更は、利用者の同時作業とみなして保留にする
+    // （HEAD・remote・作業ツリー・index に触れず、commit も破棄もしない。phase は complete）。
     for target in ["source.txt", "extra.txt"] {
         let f = Fixture::new();
         f.writes(json!({
             f.root.join(target).to_str().unwrap(): "changed beside the docs",
             f.root.join("AGENTS.md").to_str().unwrap(): "legitimate doc edit"
         }));
+        let head = f.git(&["rev-parse", "HEAD"]);
+        let remote = f.git(&["rev-parse", "origin/main"]);
         assert_eq!(f.maintain_with(Permission::Bypass), None, "{target}");
-        assert_eq!(f.state()["phase"], "complete", "{target}");
-        assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()], "{target}");
-        assert_eq!(
-            fs::read_to_string(f.root.join(target)).unwrap(),
-            "changed beside the docs",
-            "{target}"
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{target}");
+        assert!(state["error"].is_null(), "{target}");
+        let held = state["concurrent_held"].as_str().unwrap();
+        assert!(
+            held.contains(target) && held.contains("AGENTS.md"),
+            "{target}: {held}"
         );
+        assert!(state["discarded"].is_null(), "{target}");
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), head, "{target}");
+        assert_eq!(f.git(&["rev-parse", "origin/main"]), remote, "{target}");
+        assert_eq!(f.git(&["diff", "--cached", "--name-only"]), "", "{target}");
+        for (name, body) in [
+            (target, "changed beside the docs"),
+            ("AGENTS.md", "legitimate doc edit"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(f.root.join(name)).unwrap(),
+                body,
+                "{target}: {name}"
+            );
+        }
     }
+}
+#[test]
+fn bypass_ignored_files_changed_during_worker_are_still_committed() {
+    // 無視対象だけが変わった Bypass は、従来どおり文書を commit する（比較に含めない）。
+    let f = Fixture::new();
+    fs::write(f.root.join(".gitignore"), "cache/\n").unwrap();
+    f.git(&["add", ".gitignore"]);
+    f.git(&["commit", "-m", "ignore cache"]);
+    f.git(&["push"]);
+    f.writes(json!({
+        f.root.join("cache/x.bin").to_str().unwrap(): "concurrent build output",
+        f.root.join("AGENTS.md").to_str().unwrap(): "legitimate doc edit"
+    }));
+    assert_eq!(f.maintain_with(Permission::Bypass), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert!(f.state()["concurrent_held"].is_null());
+    assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()]);
+}
+#[test]
+fn concurrent_changelog_and_other_file_edits_are_held_and_left_as_they_are() {
+    // 実例（9aade5e）: worker の実行中に別の作業が CHANGELOG.md と README.ja.md を書き換えた。対象文書の編集を
+    // worker の出力として commit してはならない。どちらも作業ツリーにそのまま残し、履歴は rejected、
+    // 種類ごとの最終完了は記録しない。処理済み位置は進む。
+    let f = Fixture::with_config(Some(changelog_config(
+        Permission::Bypass,
+        vec![Document::Changelog],
+    )));
+    f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+    f.hook("UserPromptSubmit");
+    f.push_change("concurrent");
+    let head = f.head();
+    let edited = KAC_CHANGELOG.replace("- 新機能 A", "- 新機能 A\n- 同時の変更");
+    f.writes(json!({
+        f.changelog_path(): edited.clone(),
+        f.root.join("README.ja.md").to_str().unwrap(): "同時の変更"
+    }));
+    let note = f.hook("Stop").expect("保留の通知があるはず");
+    assert!(
+        note.contains("同時作業") && note.contains("CHANGELOG.md") && note.contains("README.ja.md"),
+        "{note}"
+    );
+    assert_eq!(f.head(), head, "commit しない");
+    assert_eq!(f.git(&["rev-parse", "origin/main"]).trim(), head);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(
+        fs::read_to_string(f.root.join("CHANGELOG.md")).unwrap(),
+        edited
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.ja.md")).unwrap(),
+        "同時の変更"
+    );
+    assert_eq!(f.runs().pop().unwrap().run.outcome, "rejected");
+    assert!(f.kind_runs().is_empty(), "{:?}", f.kind_run_ids());
+    assert_eq!(f.cursor().unwrap().1, head, "処理済み位置は進む");
+}
+#[test]
+fn held_concurrent_changelog_is_not_reverted_or_edited_by_the_next_maintenance() {
+    // 保留のあとに HEAD が進んで保守し直しても、残した CHANGELOG の内容は戻さない。変更のある文書として
+    // 編集対象（`before`）から外れ、他の文書の保守だけが commit される。
+    let f = Fixture::with_config(Some(changelog_config(
+        Permission::Bypass,
+        vec![Document::Changelog, Document::Agents],
+    )));
+    f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+    f.hook("UserPromptSubmit");
+    f.push_change("concurrent");
+    let edited = KAC_CHANGELOG.replace("- 新機能 A", "- 新機能 A\n- 同時の変更");
+    f.writes(json!({
+        f.changelog_path(): edited.clone(),
+        f.root.join("README.ja.md").to_str().unwrap(): "同時の変更"
+    }));
+    assert!(f.hook("Stop").is_some());
+    assert_eq!(f.state()["phase"], "complete");
+    f.push_change("next push");
+    f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap(): "保守した指示"}));
+    assert_eq!(f.hook("Stop"), None);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete");
+    assert!(state["before"].get("CHANGELOG.md").is_none(), "{state}");
+    assert!(state["before"].get("AGENTS.md").is_some(), "{state}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("CHANGELOG.md")).unwrap(),
+        edited,
+        "残した CHANGELOG が戻された"
+    );
+    assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()]);
+    assert_eq!(f.runs().pop().unwrap().run.outcome, "committed");
+}
+#[test]
+fn concurrent_change_during_a_fixup_run_is_held() {
+    // 追い修正の回で許可文書以外が変わった場合も、commit せず保留にして追い修正を打ち切る。
+    let f = readme_over_limit_fixture(Permission::Bypass);
+    let head = f.head();
+    let first = format!("# 題\n## 概要\n{}", "r".repeat(60));
+    let second = "# 題\n## 概要\nok";
+    f.writes(json!([
+        {f.readme_path(): first},
+        {f.readme_path(): second, f.root.join("extra.txt").to_str().unwrap(): "concurrent"},
+    ]));
+    let note = f.hook("Stop").expect("保留の通知があるはず");
+    assert!(note.contains("extra.txt"), "{note}");
+    assert_eq!(f.worker_runs(), 2);
+    assert_eq!(f.head(), head, "commit しない");
+    let state = f.state();
+    assert_eq!(state["phase"], "complete");
+    assert_eq!(state["fixups"], 1);
+    assert!(state["concurrent_held"].is_string(), "{state}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        second
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("extra.txt")).unwrap(),
+        "concurrent"
+    );
 }
 #[test]
 fn out_of_scope_change_blocks_retry_until_reverted() {
@@ -3953,7 +4223,7 @@ fn head_move_with_hard_violation_is_held_not_rejected() {
     // 完了にせず、HEAD の変更として保留する（ready のまま・履歴は held・処理済み位置は進めない）。
     let f = Fixture::with_config(Some(changelog_config(
         Permission::Bypass,
-        vec![Document::Changelog],
+        vec![Document::Changelog, Document::Agents],
     )));
     f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
     f.hook("UserPromptSubmit");
@@ -3970,24 +4240,28 @@ fn head_move_with_hard_violation_is_held_not_rejected() {
     assert_eq!(last.outcome, "held");
     let held_base = last.base_commit;
     assert_eq!(f.cursor(), cursor, "処理済み位置は進めない");
-    // 続く push では新しい保守が全範囲を処理する（古い書きかけは戻される）。
+    // 続く push では新しい保守が全範囲を処理する。HEAD の変更で止まった記録は、作業ツリーを戻さずに捨てる
+    // （`after` には利用者が同時に書いた編集も入るため。書きかけは利用者の変更として残り、編集対象から外れる）。
     unsafe { env::remove_var("HOOK_STUB_HEAD_CHANGE") };
     f.push_change("next push");
-    f.writes(
-        json!({f.changelog_path(): KAC_CHANGELOG.replace("- 新機能 A", "- 新機能 A\n- 新機能 B")}),
+    f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap(): "保守した指示"}));
+    // 古い記録の破棄の通知つきで、新しい保守が走る。
+    let note = f.hook("Stop").expect("古い記録を破棄した通知があるはず");
+    assert!(
+        note.contains("破棄") && note.contains("CHANGELOG.md"),
+        "{note}"
     );
-    // 古い出力の破棄の通知つきで、新しい保守が走る。
-    let note = f.hook("Stop").expect("古い出力を破棄した通知があるはず");
-    assert!(note.contains("破棄"), "{note}");
     assert_eq!(f.state()["phase"], "complete");
     assert_eq!(f.worker_runs(), 2);
     let committed = f.runs().pop().unwrap().run;
     assert_eq!(committed.outcome, "committed");
     assert_eq!(committed.base_commit, held_base, "全範囲を処理する");
+    assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()]);
     assert!(
         fs::read_to_string(f.root.join("CHANGELOG.md"))
             .unwrap()
-            .contains("- 初版\n")
+            .contains("- 初版（書き換え）\n"),
+        "作業ツリーの CHANGELOG は戻さない"
     );
 }
 
@@ -6380,22 +6654,20 @@ fn other_kinds_documents_in_a_merge_dir_are_never_merged_or_deleted() {
     let f = Fixture::merge_fixture(Permission::Bypass, |_| {});
     let extras = ["AGENTS.md", "AGENTS.override.md", "DESIGN.md"];
     for name in extras {
-        f.commit_push_file(&format!("docs/readme/{name}"), "別の種類\n");
+        // 最初から空で commit しておき、worker は書かない（許可文書以外の変更にしない）。
+        f.commit_push_file(&format!("docs/readme/{name}"), "");
     }
     f.push_change("again");
     let mut writes = serde_json::Map::new();
     writes.insert(f.readme_path(), json!(format!("# 題\n{MERGE_BODY}")));
     writes.insert(f.merge_path("a.md"), json!(""));
-    for name in extras {
-        writes.insert(f.merge_path(name), json!(""));
-    }
     f.writes(json!([writes]));
     assert_eq!(f.hook("Stop"), None);
     let merging = merging_line(&f);
     assert!(merging.contains("docs/readme/a.md"), "{merging}");
     for name in extras {
         assert!(!merging.contains(name), "{name} {merging}");
-        // 別の種類の文書は、worker が空にしても Rust は消さず、commit にも入れない。
+        // 別の種類の文書は、Rust は消さず、commit にも入れない。
         assert!(f.root.join("docs/readme").join(name).exists(), "{name}");
         assert!(f.tracked(&format!("docs/readme/{name}")) != "", "{name}");
     }
@@ -6423,7 +6695,8 @@ fn an_agents_file_in_the_agents_merge_dir_is_not_a_merge_file() {
     let f = Fixture::with_config(Some(config));
     f.commit_push_file("AGENTS.md", "# 規約\n[詳細](docs/agents/a.md)\n");
     f.commit_push_file("docs/agents/a.md", MERGE_BODY);
-    f.commit_push_file("docs/agents/AGENTS.md", "入れ子\n");
+    // 最初から空で commit しておき、worker は書かない（許可文書以外の変更にしない）。
+    f.commit_push_file("docs/agents/AGENTS.md", "");
     f.hook("UserPromptSubmit");
     f.push_change("later");
     let agents = agents_path(&f);
@@ -6431,7 +6704,6 @@ fn an_agents_file_in_the_agents_merge_dir_is_not_a_merge_file() {
     f.writes(json!([{
         agents: format!("# 規約\n{MERGE_BODY}"),
         f.root.join("docs/agents/a.md").to_str().unwrap(): "",
-        nested.to_str().unwrap(): "",
     }]));
     assert_eq!(f.hook("Stop"), None);
     let merging = merging_line(&f);
