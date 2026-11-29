@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.0.22] - 2026-11-29
+
 ### Added
 
 - 種類ごとの設定 `[kinds.<id>] allow_split` を追加した。分割先（`split_dir`）へ詳細を移すことを許すかを決める。既定は README だけ OFF、AGENTS・DESIGN・カスタム種類は ON で、CHANGELOG には使えない。管理画面の種類の編集画面に「分割を許可」のチェックを足し、`docs list --json` / `docs show --json` に `allowSplit` を出す。このキーを書いた設定は 1.0.21 以前では読めない（未知キーとして何もしない）。
