@@ -1,16 +1,16 @@
 # 設定と保守の契約
 - 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。同意と propose は廃止済みで、保守は commit と push だけ。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
-- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。CLI・管理画面・自動移行が通る。`config::save` / `save_to` は `update_in` の外から呼ばない。変更関数は純粋・短時間にする（ロック保持中に呼ぶ）。
-- **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意あり・実効 push の登録だけそのまま。ほかは `paused` + `migrated_from`）。`migrated_from` の登録は `enable` でだけ再開し（resume・復元は拒否）、hook が旧形式を 1 回だけ書き換えて通知する。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
-- `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す（版を上げると旧版が何もしなくなる）。
+- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。`config::save` / `save_to` を外から呼ばない。変更関数はロック中に呼ぶので純粋・短時間にする。
+- **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意ありの push 登録以外は `paused` + `migrated_from` になり、`enable` でだけ再開する）。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
+- `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す。
 - 契約の正本は同名のテスト（`tests/{maintenance,config,kinds,timing,changelog,ops,ui,cli,plugin_layout}.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/`（改行変換しない）で固定する。
 - 状態と導入先は `src/paths.rs` が決める。テストは必ず `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
-- worker の事後検査: 全体比較は `restricted` のときだけで、無視ファイルは外す。許可パスの照合は `maintenance::is_allowed_path` に集約し、`normcase` 一致か、大文字小文字だけが違う綴りが同じ通常ファイルを指すとき（Unix は dev・inode 一致かつリンク数 1。判定不能は不一致）を一致とする。`normcase` は状態 DB のキーにも使うので変えない。`bypass` は commit 対象文書のハッシュ検査と分割先の新規エントリの検査（下の「分割先」）だけ。
-- 文書の種類は組み込みの `AGENTS.md` / `DESIGN.md` / `README.md` / `CHANGELOG.md` と、`[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
-- **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）・AGENTS の 30,000 バイト未満の違反は、違反だけを直す再実行（最大 2 回。AGENTS の超過は階層の合計も対象で最大 3 回、縮まなければ打ち切る）のあと分類する。上限・見出し・案内（ソフト）は警告つきで commit・push、AGENTS の 30,000 バイト・CHANGELOG のリリース済みエントリ不変（ハード）は worker の出力を破棄して完了にし位置を進める（`discard_outputs`）。階層の大きさは、commit に入る文書は作業ツリー・ほかは HEAD で数え、破棄したときは削るファイルとバイト数を通知する。
-- **commit 前の `diff --check`** は、HEAD の版のすべての行末が CRLF のパス（`\n` が 1 つ以上あり、すべての `\n` の直前が `\r`）だけ `core.whitespace` に `cr-at-eol` を足して行う（既存の設定は保ち、LF の文書・CRLF と LF が混在する文書に混じった CR と行末の空白は従来どおり違反）。
-- **分割先（`split_dir`）と分割の許可（`allow_split`）**: 分割は種類ごとの許可制で、省略時は README だけ OFF（CHANGELOG には書けない）。OFF の種類は既存の分割ファイルを親文書へ統合する。既存の編集・新規ファイルの名前・作成の許可・統合・事後検査と違反の扱いは [split-dir-contract.md](split-dir-contract.md)。
+- worker の事後検査: 全体比較は `restricted` のときだけで、無視ファイルは外す。許可パスの照合は `maintenance::is_allowed_path` に集約する（`normcase` 一致か、大文字小文字だけ違う綴りが同じ通常ファイルを指すとき一致）。`normcase` は状態 DB のキーにも使うので変えない。`bypass` は commit 対象文書のハッシュ検査と分割先の新規エントリの検査（下の「分割先」）だけ。
+- 文書の種類は組み込み 4 種と `[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
+- **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）・AGENTS の 30,000 バイト未満の違反は、違反だけを直す再実行のあと、ソフト（警告つき commit・push）とハード（`discard_outputs` で出力を破棄して完了）に分ける。回数と分類は [limit-violation-handling.md](../design/limit-violation-handling.md)。階層の大きさは、commit に入る文書は作業ツリー・ほかは HEAD で数える。
+- **commit 前の `diff --check`** は、HEAD の版のすべての行末が CRLF のパス（`\n` が 1 つ以上あり、すべての `\n` の直前が `\r`）だけ `core.whitespace` に `cr-at-eol` を足して行う。既存の設定は保ち、LF・混在の文書の CR と行末の空白は違反のまま。
+- **分割先（`split_dir`）と分割の許可（`allow_split`）**: 分割は種類ごとの許可制で、省略時は README だけ OFF（CHANGELOG には書けない）。OFF の種類は分割ファイルを親文書へ統合する。名前・作成の許可・統合・事後検査は [split-dir-contract.md](split-dir-contract.md)。
 - **CHANGELOG の契約**: worker が編集してよいのは `Unreleased` 節だけで、リリース済み節は変えない。未リリース節の判定・版の節への移動・履歴の渡し方は [changelog-contract.md](changelog-contract.md)。
 - **タイミングと worker の期限切れ**: 保守の起動・再試行は [workflow.md](workflow.md)、書きかけの復元は [troubleshooting.md](troubleshooting.md)。
-- **保守履歴**: worker を起動した保守と失敗した回（hook・run-now）を、`poll_repository_with` が戻った後に 1 回 `maintenance_runs` へ書く（`runlog::record`。ベストエフォート）。起動も試行もしなかった回・`complete_recovery`・送信済み検知は記録しない。本文・差分は持たない。上限は DESIGN.md。
+- **保守履歴**: worker を起動した保守と失敗した回（hook・run-now）を、`poll_repository_with` が戻った後に 1 回 `maintenance_runs` へ書く（`runlog::record`。ベストエフォート）。それ以外の回は記録せず、本文・差分は持たない。上限は DESIGN.md。
 - `ops::restore` は、有効な登録が増える・有効に変わる版を拒否し、停止中の登録が増える場合は保存前に起点を記録する。
