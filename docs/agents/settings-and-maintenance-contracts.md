@@ -10,7 +10,7 @@
 - 文書の種類は組み込み 4 種と `[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
 - **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）の違反は、違反だけを直す再実行のあと、ソフト（警告つき commit・push）とハード（`discard_outputs` で出力を破棄して完了）に分ける。回数と分類は [limit-violation-handling.md](../design/limit-violation-handling.md)。上限は利用者設定の `max_chars` / `max_bytes` だけ（AGENTS の隠れた上限は無い）。AGENTS は構造（`agents_layout_error` / `agents_tree_layout_error`）だけ検査する。
 - **commit 前の `diff --check`** は、HEAD の版のすべての行末が CRLF のパス（`\n` が 1 つ以上あり、すべての `\n` の直前が `\r`）だけ `core.whitespace` に `cr-at-eol` を足して行う。既存の設定は保ち、LF・混在の文書の CR と行末の空白は違反のまま。
-- **分割先（`split_dir`）と分割の許可（`allow_split`）**: 分割は種類ごとの許可制で、省略時は README だけ OFF（CHANGELOG には書けない）。OFF の種類は分割ファイルを親文書へ統合する。名前・作成の許可・統合・事後検査は [split-dir-contract.md](split-dir-contract.md)。
+- **分割先（`split_dir`）と分割の許可（`allow_split`）**: 分割は種類ごとの許可制で、省略時は README だけ OFF（CHANGELOG には書けない）。OFF の種類は分割ファイルを親文書へ統合する。名前・作成・統合・事後検査と、早めの分割の割合（`split_hint_percent`: 0・50・60・70・80・90、省略は 80）は [split-dir-contract.md](split-dir-contract.md)。
 - **CHANGELOG の契約**: worker が編集してよいのは `Unreleased` 節だけで、リリース済み節は変えない。未リリース節の判定・版の節への移動・履歴の渡し方は [changelog-contract.md](changelog-contract.md)。
 - **タイミングと worker の期限切れ**: 保守の起動・再試行は [workflow.md](workflow.md)、書きかけの復元は [troubleshooting.md](troubleshooting.md)。
 - **保守履歴**: worker を起動した保守と失敗した回（hook・run-now）を、`poll_repository_with` が戻った後に 1 回 `maintenance_runs` へ書く（`runlog::record`。ベストエフォート）。それ以外の回は記録せず、本文・差分は持たない。上限は DESIGN.md。

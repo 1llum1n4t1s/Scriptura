@@ -328,6 +328,17 @@ fn language_headings_and_timing_ranges() {
     assert!(
         invalid("[kinds.readme.timing]\nmin_interval_hours = 721\n").contains("min_interval_hours")
     );
+    // 早めの分割を始める割合は 0（提案しない）と 50・60・70・80・90 だけ。
+    for percent in [0, 50, 60, 70, 80, 90] {
+        ok(&format!("[kinds.readme]\nsplit_hint_percent = {percent}\n"));
+    }
+    for percent in [1, 49, 55, 91, 100, 4294967296u64] {
+        assert!(
+            invalid(&format!("[kinds.readme]\nsplit_hint_percent = {percent}\n"))
+                .contains("split_hint_percent")
+        );
+    }
+    assert!(invalid("[kinds.readme]\nsplit_hint_percent = -10\n").contains("split_hint_percent"));
     assert!(invalid("[kinds.readme.timing]\npaths = [\"src/ **\"]\n").contains("paths"));
     assert!(invalid("[kinds.readme.timing]\npaths = [\"\"]\n").contains("paths"));
     assert!(invalid("[kinds.readme.timing]\npaths = [\"src/[\"]\n").contains("paths"));
@@ -1622,7 +1633,7 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
 
 #[test]
 fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_either_limit() {
-    use kinds::SizeStage::{AtLimit, Over80Percent, OverLimit, Within};
+    use kinds::SizeStage::{AtLimit, OverHint, OverLimit, Within};
     let chars = resolve(
         "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
         "\"README.md\"",
@@ -1630,8 +1641,8 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
     let stage = |k: &ResolvedKind, c, b| kinds::size_stage(k, c, b);
     // ちょうど 80% は含まない。
     assert_eq!(stage(&chars[0], 80, 9999), Within);
-    assert_eq!(stage(&chars[0], 81, 0), Over80Percent);
-    assert_eq!(stage(&chars[0], 99, 0), Over80Percent);
+    assert_eq!(stage(&chars[0], 81, 0), OverHint);
+    assert_eq!(stage(&chars[0], 99, 0), OverHint);
     assert_eq!(stage(&chars[0], 100, 0), AtLimit);
     assert_eq!(stage(&chars[0], 101, 0), OverLimit);
     // バイト数の上限は別に効く（どちらか一方でも該当）。割り切れない上限（80% = 80.8）は小数まで厳密に比べる。
@@ -1640,8 +1651,8 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
         "\"AGENTS.md\"",
     );
     assert_eq!(stage(&both[0], 10, 80), Within);
-    assert_eq!(stage(&both[0], 10, 81), Over80Percent);
-    assert_eq!(stage(&both[0], 801, 10), Over80Percent);
+    assert_eq!(stage(&both[0], 10, 81), OverHint);
+    assert_eq!(stage(&both[0], 801, 10), OverHint);
     assert_eq!(stage(&both[0], 800, 10), Within);
     assert_eq!(stage(&both[0], 10, 101), AtLimit);
     assert_eq!(stage(&both[0], 10, 102), OverLimit);
@@ -1651,10 +1662,30 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
         "\"README.md\"",
     );
     assert_eq!(stage(&huge[0], 7_200_000_000_000_000_000, 0), Within);
-    assert_eq!(stage(&huge[0], 7_200_000_000_000_000_001, 0), Over80Percent);
+    assert_eq!(stage(&huge[0], 7_200_000_000_000_000_001, 0), OverHint);
     // 上限の無い種類は常に範囲内。
     let none = resolve("", "\"README.md\"");
     assert_eq!(stage(&none[0], 1_000_000, 1_000_000), Within);
+    // 割合は種類ごとに選べる（省略は 80。ちょうどは含まない。0 は早めの段階を出さない）。
+    assert_eq!(chars[0].split_hint_percent, 80);
+    for (percent, within, over) in [(50, 50, 51), (60, 60, 61), (70, 70, 71), (90, 90, 91)] {
+        let k = resolve(
+            &format!(
+                "[kinds.readme]\nallow_split = true\nmax_chars = 100\nsplit_hint_percent = {percent}\n"
+            ),
+            "\"README.md\"",
+        );
+        assert_eq!(stage(&k[0], within, 0), Within, "{percent}");
+        assert_eq!(stage(&k[0], over, 0), OverHint, "{percent}");
+        assert_eq!(stage(&k[0], 100, 0), AtLimit, "{percent}");
+    }
+    let off = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\nsplit_hint_percent = 0\n",
+        "\"README.md\"",
+    );
+    assert_eq!(stage(&off[0], 99, 0), Within);
+    assert_eq!(stage(&off[0], 100, 0), AtLimit);
+    assert_eq!(stage(&off[0], 101, 0), OverLimit);
 }
 
 #[test]
@@ -1700,6 +1731,27 @@ fn the_settings_frame_suggests_an_early_split_only_between_80_percent_and_the_li
     let none = resolve("", "\"README.md\"");
     let active: Vec<&ResolvedKind> = none.iter().collect();
     assert!(!settings_frame(&root, &scope, &active, &[]).contains("Early split"));
+    // 割合を選んだ種類は、その割合を文に出す。0 は提案しない。
+    let root = split_repo("early-split-percent");
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    let frame_with = |percent: u32, n: usize| {
+        let kinds = resolve(
+            &format!(
+                "[kinds.readme]\nallow_split = true\nmax_chars = 100\nsplit_hint_percent = {percent}\n"
+            ),
+            "\"README.md\"",
+        );
+        let active: Vec<&ResolvedKind> = kinds.iter().collect();
+        write(&root, "README.md", &"a".repeat(n));
+        commit_all(&root);
+        settings_frame(&root, &scope, &active, &[])
+    };
+    assert!(frame_with(60, 61).contains("Early split: README.md is over 60% of its limit"));
+    assert!(!frame_with(60, 60).contains("Early split"));
+    assert!(!frame_with(0, 99).contains("Early split"));
 }
 
 #[test]

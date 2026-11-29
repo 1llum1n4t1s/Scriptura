@@ -496,6 +496,8 @@ pub struct KindForm {
     pub max_bytes: String,
     /// 分割を許すか（設定の値、無ければ種類の既定）。
     pub allow_split: bool,
+    /// 早めの分割を提案し始める上限の割合（先頭の「既定」は値が空）。
+    pub split_hint_percent: Vec<Choice>,
     pub timing_when: Vec<Choice>,
     pub timing_paths: String,
     pub timing_min_interval: String,

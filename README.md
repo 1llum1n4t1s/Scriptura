@@ -24,7 +24,7 @@ Other commands (`--json` except `ui`): `disable`, `pause` / `resume`, `status`, 
 
 `config.toml` in `%LOCALAPPDATA%\Scriptura`, `~/Library/Application Support/Scriptura` or `~/.config/scriptura` (override: `SCRIPTURA_CONFIG` / `SCRIPTURA_HOME`), never from a repository. Broken or too-new settings mean "do nothing". Saves are `schema = 3`, with history in the state folder; old schemas are converted, pausing non-push registrations.
 
-`[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns.
+`[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `split_hint_percent` (0 or 50/60/70/80/90; default 80), `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns. A configuration that writes `split_hint_percent` cannot be read by 1.0.22 or earlier.
 
 The admin UI (`scriptura ui`, `127.0.0.1` only, 9 languages) edits settings, history and diagnostics.
 

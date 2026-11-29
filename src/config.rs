@@ -309,6 +309,10 @@ pub struct KindSettings {
     /// 1.0.21 以前はこの項目を読めない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_split: Option<bool>,
+    /// 早めの分割の提案を始める、上限に対する割合（%）。0（提案しない）・50・60・70・80・90 のどれか。
+    /// 省略時は 80。CHANGELOG には効かない。1.0.22 以前はこの項目を読めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_hint_percent: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<Timing>,
     /// changelog 専用の表。

@@ -120,6 +120,8 @@ pub struct ResolvedKind {
     pub split_dir: Option<String>,
     /// 分割を許すか（`allow_split`。省略時は README・CHANGELOG 以外で true。CHANGELOG は常に false）。
     pub allow_split: bool,
+    /// 早めの分割の提案を始める、上限に対する割合（%。`SPLIT_HINT_PERCENTS` のどれか。0 は提案しない）。既定は 80。
+    pub split_hint_percent: u32,
     /// 分割を許さない種類の統合元ディレクトリ（既存の分割ファイルを親文書へ統合する）。CHANGELOG 以外で
     /// `allow_split` が false のときだけ持つ。明示の `split_dir` があればそれ、無ければ `docs/<id>`
     /// （既定は機密パターン・他の種類と重なるときは持たない）。上限の有無には関係しない。
@@ -174,6 +176,7 @@ fn blank_kind(
         changelog,
         split_dir: None,
         allow_split: !matches!(document, Document::Readme | Document::Changelog),
+        split_hint_percent: DEFAULT_SPLIT_HINT_PERCENT,
         merge_dir: None,
     }
 }
@@ -286,6 +289,11 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
             && kind.document != Document::Changelog
         {
             kind.allow_split = v;
+        }
+        if let Some(p) = s.split_hint_percent
+            && SPLIT_HINT_PERCENTS.contains(&p)
+        {
+            kind.split_hint_percent = p;
         }
         if let Some(t) = &s.timing {
             kind.timing = ResolvedTiming {
@@ -796,6 +804,15 @@ pub fn validate_kinds(config: &Config) -> Result<(), String> {
         }
         if let Some(dir) = &s.split_dir {
             validate_split_dir(config, id, &format!("{at}.split_dir"), dir, &sensitive)?;
+        }
+        if let Some(p) = s.split_hint_percent
+            && !SPLIT_HINT_PERCENTS.contains(&p)
+        {
+            return Err(crate::t!(
+                "kinds.split_hint_percent",
+                field = format!("{at}.split_hint_percent"),
+                value = p
+            ));
         }
         if s.allow_split.is_some() && id == "changelog" {
             return Err(crate::t!(
@@ -2028,20 +2045,26 @@ pub fn fixup_budget(
     (remaining.as_secs() >= MIN_FIXUP_SECS).then_some(remaining)
 }
 
-/// 文書の大きさの段階。上限の 80% を超えると分割の検討を促し（違反ではない）、上限に達すると既存の分割指示
-/// （`Splitting` 行）が働き、上限を超えると違反になる。
+/// 早めの分割を始める割合の既定（%）。
+pub const DEFAULT_SPLIT_HINT_PERCENT: u32 = 80;
+
+/// 種類ごとに選べる早めの分割の割合（%）。0 は提案しない。
+pub const SPLIT_HINT_PERCENTS: [u32; 6] = [0, 50, 60, 70, 80, 90];
+
+/// 文書の大きさの段階。種類の割合（`split_hint_percent`、既定 80%）を超えると分割の検討を促し（違反ではない）、
+/// 上限に達すると既存の分割指示（`Splitting` 行）が働き、上限を超えると違反になる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeStage {
     Within,
-    /// 上限の 80% を超えたが、上限には達していない。
-    Over80Percent,
+    /// 上限の `split_hint_percent`% を超えたが、上限には達していない。
+    OverHint,
     /// ちょうど上限（違反ではないが、`Splitting` 行が「達したら分割」と指示する）。
     AtLimit,
     OverLimit,
 }
 
 /// 文字数 `chars`・バイト数 `bytes` の文書が、種類の上限（文字数・バイト数のどちらか一方でも）に対して
-/// どの段階か。80% は `n * 5 > 上限 * 4`（ちょうど 80% は含まない。u128 で比べ、あふれない）、
+/// どの段階か。割合は `n * 100 > 上限 * 割合`（ちょうどは含まない。u128 で比べ、あふれない。0 は出さない）、
 /// 上限超過は `n > 上限`。上限は利用者が設定した `max_chars` / `max_bytes` だけ。
 pub fn size_stage(kind: &ResolvedKind, chars: u64, bytes: u64) -> SizeStage {
     let pairs = [(chars, kind.max_chars), (bytes, kind.max_bytes)];
@@ -2054,8 +2077,10 @@ pub fn size_stage(kind: &ResolvedKind, chars: u64, bytes: u64) -> SizeStage {
         SizeStage::OverLimit
     } else if any(&|n, m| n == m) {
         SizeStage::AtLimit
-    } else if any(&|n, m| n * 5 > m * 4) {
-        SizeStage::Over80Percent
+    } else if kind.split_hint_percent > 0
+        && any(&|n, m| n * 100 > m * u128::from(kind.split_hint_percent))
+    {
+        SizeStage::OverHint
     } else {
         SizeStage::Within
     }
@@ -2267,8 +2292,7 @@ pub fn settings_frame_with(
                     let rel = crate::maintenance::safe_relative(root, file)
                         .unwrap_or_else(|_| file.display().to_string());
                     let chars = String::from_utf8_lossy(&data).chars().count();
-                    if size_stage(kind, chars as u64, data.len() as u64) == SizeStage::Over80Percent
-                    {
+                    if size_stage(kind, chars as u64, data.len() as u64) == SizeStage::OverHint {
                         early.push(rel.clone());
                     }
                     now.push(format!("{rel} is {chars} characters, {} bytes", data.len()));
@@ -2324,8 +2348,9 @@ pub fn settings_frame_with(
                     } else {
                         ("are", "their")
                     };
+                    let percent = kind.split_hint_percent;
                     lines.push(format!(
-                        "- Early split: {} {verb} over 80% of {pronoun} limit but still within it (not yet a violation). Consider splitting before it grows further: keep the rules and key points that apply to all work in the document, move the per-topic details into files under `{dir}/` (see the Splitting line), and link each moved topic from the document by its relative path.",
+                        "- Early split: {} {verb} over {percent}% of {pronoun} limit but still within it (not yet a violation). Consider splitting before it grows further: keep the rules and key points that apply to all work in the document, move the per-topic details into files under `{dir}/` (see the Splitting line), and link each moved topic from the document by its relative path.",
                         early.join(", ")
                     ));
                 }

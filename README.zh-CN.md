@@ -136,6 +136,7 @@ paused = false
 | `max_chars` / `max_bytes` | 对文档的限制（字符数和字节数）。两者都指定时两者都生效。没有该键即不设上限，AGENTS 也一样。新建的 `config.toml` 会在 `[kinds.agents]` 和 `[kinds.design]` 中写入 `max_chars = 3000`，管理界面中新建的自定义类型初始值也是 3000（已有配置保持其写明的值）。 设置 `[defaults]` 中的 `max_chars` / `max_bytes`（“常规”界面）后，除 CHANGELOG 外的所有文档使用相同上限，并优先于此处按类型设置的值。管理界面的类型编辑页中，除 CHANGELOG 外的类型有最大字符数和最大字节数输入框，留空保存会删除该键，即不设上限。 |
 | `allow_split` | 是否允许把父文档中的细节移入拆分目录。默认仅 `readme` 为关，`agents`、`design` 和自定义类型为开；不能用于 `changelog`。写了此键的设置无法被 1.0.21 及更早版本读取。 |
 | `split_dir` | 可将超出上限的细节移入的目录（默认 `docs/<id>`；仅对 `allow_split` 为开且设置了 `max_chars` / `max_bytes` 的类型有效；不能用于 `changelog`）。每个文件一个主题，最多 20 个。 |
+| `split_hint_percent` | 对超过上限（`max_chars` / `max_bytes` 之一）的这一比例、但仍未达到上限的文档，在达到上限之前就建议拆分（不属于违规）。取值为 50、60、70、80、90 和 0（不建议）；没有该键时为 80，其他值视为设置错误。与没有上限的类型、`allow_split` 为关的类型以及 `changelog` 无关。管理界面的类型编辑页（CHANGELOG 除外）有下拉菜单。写了此键的设置无法被 1.0.22 及更早版本读取。 |
 | `instructions` | 追加的编辑指示（最长 2000 个字符）。与 `[defaults] instructions`（所有种类共用）分为两级，仅放入提示词末尾的“来自用户设置”部分。它们不能改变对象路径、安全规则，以及 commit 和 push 的处理方式。 |
 | `language` | 文档的语言（`ja` / `en-US` 等）。省略时沿用现有文档的语言。这是生成文档的语言，与界面和输出的语言无关（worker 的提示词为英文，但 `language` 的行为不变）。 设置 `[defaults]` 中的 `language`（“常规”界面的下拉框）后，所有文档使用同一种语言，并优先于此处按类型设置的值；界面不再编辑按类型的值。 |
 | `required_headings` | 维护之后要检查是否存在的标题（最多 20 个）。 |

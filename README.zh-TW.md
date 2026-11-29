@@ -136,6 +136,7 @@ paused = false
 | `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。沒有該鍵即不設上限，AGENTS 也一樣。新建的 `config.toml` 會在 `[kinds.agents]` 與 `[kinds.design]` 中寫入 `max_chars = 3000`，管理介面中新建的自訂類型初始值也是 3000（既有設定維持其寫明的值）。 設定 `[defaults]` 中的 `max_chars` / `max_bytes`（「一般」畫面）後，除 CHANGELOG 外的所有文件使用相同上限，並優先於此處依類型設定的值。管理介面的類型編輯頁中，除 CHANGELOG 外的類型有最大字元數與最大位元組數欄位，留空儲存會刪除該鍵，即不設上限。 |
 | `allow_split` | 是否允許把父文件中的細節移入拆分目錄。預設僅 `readme` 為關，`agents`、`design` 與自訂類型為開；不能用於 `changelog`。寫了此鍵的設定無法被 1.0.21 及更早版本讀取。 |
 | `split_dir` | 可將超出上限的細節移入的目錄（預設 `docs/<id>`；僅對 `allow_split` 為開且設定了 `max_chars` / `max_bytes` 的類型有效；不能用於 `changelog`）。每個檔案一個主題，最多 20 個。 |
+| `split_hint_percent` | 對超過上限（`max_chars` / `max_bytes` 之一）的這一比例、但仍未達到上限的文件，在達到上限之前就建議拆分（不屬於違規）。值為 50、60、70、80、90 與 0（不建議）；沒有該鍵時為 80，其他值視為設定錯誤。與沒有上限的類型、`allow_split` 為關的類型以及 `changelog` 無關。管理介面的類型編輯頁（CHANGELOG 除外）有下拉選單。寫了此鍵的設定無法被 1.0.22 及更早版本讀取。 |
 | `instructions` | 額外的編輯指示（最多 2000 個字元）。它與 `[defaults] instructions`（所有種類共用）構成兩層，只會放進提示詞結尾的「來自使用者設定」區段。它們無法變更目標路徑、安全規則，或 commit 與 push 的處理方式。 |
 | `language` | 文件的語言（`ja` / `en-US` 等）。省略時會沿用既有文件的語言。這是所產生文件的語言，與畫面和輸出的語言無關（worker 的提示詞為英文，但 `language` 的行為不變）。 設定 `[defaults]` 中的 `language`（「一般」畫面的下拉選單）後，所有文件使用同一種語言，並優先於此處依類型設定的值；畫面不再編輯依類型的值。 |
 | `required_headings` | 維護後會檢查其是否存在的標題（最多 20 個）。 |

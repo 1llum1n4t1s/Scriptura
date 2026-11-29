@@ -21,6 +21,8 @@
       {% if !form.is_changelog %}<input type="hidden" name="limits_field" value="1"><label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="max_chars" inputmode="numeric" value="{{ form.max_chars }}" placeholder="{{ form.ph_no_limit }}"></label>
       <label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="max_bytes" inputmode="numeric" value="{{ form.max_bytes }}" placeholder="{{ form.ph_no_limit }}"></label>
       <p class="note">{{ crate::locale::tr("ui.kind.limits_note") }}</p>{% endif %}
+      {% if !form.is_changelog %}<input type="hidden" name="split_hint_field" value="1"><label>{{ crate::locale::tr("ui.kind.split_hint") }}<select name="split_hint_percent">{% for c in form.split_hint_percent %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
+      <p class="note">{{ crate::locale::tr("ui.kind.split_hint_note") }}</p>{% endif %}
       {% if !form.is_changelog %}<label>{{ crate::locale::tr("ui.kind.split_dir") }}<input name="split_dir" value="{{ form.split_dir }}" placeholder="{{ form.ph_split_dir }}"></label>{% endif %}
     </fieldset>
     <fieldset class="choices"><legend>{{ crate::locale::tr("ui.kind.section_timing") }}</legend>

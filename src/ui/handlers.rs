@@ -1919,6 +1919,33 @@ fn num_text<T: ToString>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_default()
 }
 
+/// 早めの分割の割合の選択肢。先頭の「既定」は値が空でキーを消し、「提案しない」は 0。
+/// 既定と同じ値は「既定」と重複するので並べない（手書きの既定値は「既定」の選択として表示する）。
+fn split_hint_choices(current: Option<u32>) -> Vec<Choice> {
+    let default = kinds::DEFAULT_SPLIT_HINT_PERCENT;
+    let mut out = vec![Choice::new(
+        "",
+        crate::t!("ui.kind.split_hint_default", percent = default),
+        current.is_none() || current == Some(default),
+    )];
+    for p in kinds::SPLIT_HINT_PERCENTS
+        .iter()
+        .filter(|p| **p > 0 && **p != default)
+    {
+        out.push(Choice::new(
+            p.to_string(),
+            format!("{p}%"),
+            current == Some(*p),
+        ));
+    }
+    out.push(Choice::new(
+        "0",
+        crate::t!("ui.kind.split_hint_off"),
+        current == Some(0),
+    ));
+    out
+}
+
 /// 設定ファイル上の値からフォームを作る（空欄は「既定に従う」）。
 fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
     let builtin = kinds::is_builtin_id(id);
@@ -1961,6 +1988,7 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         max_chars: num_text(s.max_chars),
         max_bytes: num_text(s.max_bytes),
         allow_split: s.allow_split.unwrap_or(defaults.allow_split),
+        split_hint_percent: split_hint_choices(s.split_hint_percent),
         timing_when: value_choices(
             when_name(timing.when.unwrap_or(defaults.when)),
             &[
@@ -2076,6 +2104,11 @@ fn parse_kind_form(form: &FormData, id: &str) -> Result<KindSettings, String> {
             Some(form.get("allow_split").is_some()),
             defaults.allow_split,
         );
+    }
+    // 早めの分割の割合も欄の目印があるときだけ読む（空欄の「既定」はキー削除。値の規則は Config::validate）。
+    if id != "changelog" && form.get("split_hint_field").is_some() {
+        s.split_hint_percent =
+            parse_num(form, "split_hint_percent", crate::t!("ui.kind.split_hint"))?;
     }
     let timing = Timing {
         when: unless_default(
@@ -2343,6 +2376,9 @@ pub async fn kind_save(
         settings.language = old.language.clone();
         if form.get("allow_split_field").is_none() {
             settings.allow_split = old.allow_split;
+        }
+        if id == "changelog" || form.get("split_hint_field").is_none() {
+            settings.split_hint_percent = old.split_hint_percent;
         }
         if id == "changelog" || form.get("limits_field").is_none() {
             settings.max_chars = old.max_chars;

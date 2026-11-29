@@ -3930,6 +3930,64 @@ async fn kind_limits_are_saved_cleared_and_new_kinds_start_at_3000() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_hint_percent_is_chosen_cleared_kept_and_rejected_when_invalid() {
+    let fx = Fx::new().await;
+    // 選択欄は CHANGELOG 以外にだけあり、既定が選択済み。
+    let page = fx.get("/settings/documents/readme").await;
+    assert!(
+        page.body.contains(r#"name="split_hint_percent""#)
+            && page.body.contains(r#"<option value="" selected>"#),
+        "{}",
+        page.body
+    );
+    assert!(
+        !fx.get("/settings/documents/changelog")
+            .await
+            .body
+            .contains("split_hint_percent")
+    );
+    async fn post(fx: &Fx, fields: &[(&str, &str)]) -> Resp {
+        let rev = fx.revision();
+        let mut all = vec![("revision", rev.as_str())];
+        all.extend_from_slice(fields);
+        fx.post("/settings/documents/readme", &all).await
+    }
+    let hint = || fx.config().kinds["readme"].split_hint_percent;
+    for (value, want) in [("70", Some(70)), ("0", Some(0)), ("90", Some(90))] {
+        let r = post(
+            &fx,
+            &[("split_hint_field", "1"), ("split_hint_percent", value)],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert_eq!(hint(), want);
+    }
+    // 保存した値が選択済みで表示される。既定と同じ 80% は選択肢に無い。
+    let body = fx.get("/settings/documents/readme").await.body;
+    assert!(body.contains(r#"<option value="90" selected>"#), "{body}");
+    assert!(!body.contains(r#"<option value="80""#), "{body}");
+    // 目印の無い POST は既存の値を保つ。
+    let r = post(&fx, &[]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(hint(), Some(90));
+    // 不正な値は 400（形式の誤りも、選べない値も）で、保存しない。
+    let rev = fx.revision();
+    for bad in ["abc", "55"] {
+        let r = post(
+            &fx,
+            &[("split_hint_field", "1"), ("split_hint_percent", bad)],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+        assert_eq!(fx.revision(), rev);
+    }
+    // 目印つきの空欄（既定）はキーを消す。
+    let r = post(&fx, &[("split_hint_field", "1")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(!fx.config().kinds.contains_key("readme"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changelog_limits_survive_saving_from_the_screen() {
     let fx = Fx::new().await;
     let rev = fx.revision();
