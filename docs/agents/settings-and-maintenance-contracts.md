@@ -1,4 +1,5 @@
 # 設定と保守の契約
+- 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。同意と propose は廃止済みで、保守は commit と push だけ。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
 - **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。CLI・管理画面・自動移行が通る。`config::save` / `save_to` は `update_in` の外から呼ばない。変更関数は純粋・短時間にする（ロック保持中に呼ぶ）。
 - **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意あり・実効 push の登録だけそのまま。ほかは `paused` + `migrated_from`）。`migrated_from` の登録は `enable` でだけ再開し（resume・復元は拒否）、hook が旧形式を 1 回だけ書き換えて通知する。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す（版を上げると旧版が何もしなくなる）。

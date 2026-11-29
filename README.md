@@ -10,13 +10,16 @@ Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (and, as opt-ins, `C
 ## Contents
 
 - [Installation](docs/readme/installation.md): Plugin, Setup edition (auto-update), and standalone install.
+- [Standalone install and `connect`](docs/readme/standalone-install.md): Building, registering the hook yourself, and worker login.
 - [First-time setup](docs/readme/first-time-setup.md): Registering a repository with `scriptura enable`.
 - [Configuration file](docs/readme/configuration-file.md): Location and format of `config.toml`.
 - [Document kinds](docs/readme/document-kinds.md): Built-in and custom kinds, limits, timing, and CHANGELOG.
+- [Per-kind settings](docs/readme/per-kind-settings.md): The `[kinds.<id>]` keys and merging when splitting is off.
 - [Writing settings and change history](docs/readme/writing-settings-and-change-history.md): How settings are saved and restored.
 - [Admin UI (`scriptura ui`)](docs/readme/admin-ui-scriptura-ui.md): The local browser UI and tray mode.
 - [Language of output](docs/readme/language-of-output.md): The nine supported languages and how one is chosen.
 - [Commands](docs/readme/commands.md): The CLI commands.
+- [Manual recovery (`scriptura recover`)](docs/readme/recover-command.md): Leaving a record that stopped fail-closed.
 - [Safety](docs/readme/safety.md): Opt-in, commit and push, and post-run checks.
 - [Cost and data transmission](docs/readme/cost-and-data-transmission.md): Your Claude authentication and usage charges.
 - [Diagnostics (doctor)](docs/readme/diagnostics-doctor.md): The `doctor` checks.
