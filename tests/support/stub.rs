@@ -91,7 +91,11 @@ fn main() {
             && run.parse::<usize>().ok() == Some(run_number)
         {
             // 書き込みが済んだ印（期限より前に書けたことを、テストが確かめられるようにする）。
-            fs::write(prompt_path.with_extension("written"), run_number.to_string()).unwrap();
+            fs::write(
+                prompt_path.with_extension("written"),
+                run_number.to_string(),
+            )
+            .unwrap();
             std::thread::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(0)));
         }
         if let Ok(remote) = env::var("HOOK_STUB_GITHUB_AFTER_WORKER") {
