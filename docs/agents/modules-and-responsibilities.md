@@ -7,7 +7,7 @@
 - `src/runlog.rs` … 保守履歴（`maintenance_runs`）の記録と読み取り。
 - `src/changelog.rs` … CHANGELOG 固有の処理（リリース済みエントリ不変の検査 `released_entries_error`、起点・コミット・タグの収集）。
 - `src/activity.rs` … 実行中の保守の記録と読み取り（feature `ui` に依存しない）。記録の形式・更新・掃除は [data-model.md](data-model.md)。
-- `src/ops.rs` … 設定を変える操作・読み取り操作の本体（enable・disable・pause・resume・種類・worker・履歴の復元・run-now・docs）。CLI と管理画面が共有する。
+- `src/ops.rs` … 設定を変える操作・読み取り操作の本体（enable・disable・pause・resume・種類・worker・履歴の復元・run-now・docs・recover）。CLI と管理画面が共有する。
 - `src/cli.rs` … 利用者向け CLI（`--json` は 1 オブジェクト）。本体は `ops`。
 - `src/ui/` と `templates/ui/` … 管理画面 `scriptura ui`（cargo feature `ui`、既定で有効。axum + askama の SSR）。`guard.rs`（Host・Origin・Cookie・CSRF）、`confirm.rs`（二段階確認）、`handoff.rs`（更新後の自動ログインの引き継ぎ鍵。ハッシュだけを状態フォルダーへ置く）、`sessions.rs`（常駐のログインを再起動をまたいで保つ `ui-sessions-<port>.json`。セッションの SHA-256 だけ・最大 16 件。Cookie 名 `scriptura_resident_<port>`・CSRF の導出もここ）、`handlers.rs`（概要の「実行中」は `activity_view` と `activity` ハンドラー。`templates/ui/activity_body.html`・`activity.html`・`recent_runs.html`）、`read.rs`・`views.rs`、`tray.rs` と `tray/`（常駐アイコン。Windows は `Shell_NotifyIconW`、macOS は `NSStatusItem`）。
 - `assets/` … 実行ファイルへ埋め込む資材（管理画面の `ui/app.css`・`app.js`（CDN は使わない）、`templates/changelog.md`、`icons/`）。

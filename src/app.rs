@@ -147,8 +147,8 @@ pub fn status() -> Value {
         "executable": exe,
         // 単独 `install` の固定導入先に実行ファイルがあるか（Setup 版・プラグイン・開発ビルドでは偽）。
         "installed": standalone,
-        // 実行中の「導入の形」: setup（Velopack 管理下）/ standalone（単独 install 済み）/ other（プラグイン・開発ビルド）。
-        "installForm": install_form(setup["managed"].as_bool() == Some(true), standalone),
+        // 実行中の「導入の形」: setup（Velopack 管理下）/ standalone（実行中の exe が単独 install の exe と一致）/ other（プラグイン・開発ビルド）。
+        "installForm": install_form(setup["managed"].as_bool() == Some(true), runs_from(&exe)),
         "installedVersion": installed,
         "stateDir": paths::state_dir(),
         "stateDb": crate::maintenance::state_db_path(),
@@ -156,11 +156,22 @@ pub fn status() -> Value {
     })
 }
 
-/// 導入の形の判定（Setup 版を優先し、次に単独導入、どちらでもなければ other）。
-pub fn install_form(setup_managed: bool, standalone_present: bool) -> &'static str {
+/// 実行中の exe が、単独 `install` の導入先の exe と同じファイルか（どちらかの実体が取れなければ偽）。
+fn runs_from(exe: &Path) -> bool {
+    match (
+        std::env::current_exe().and_then(fs::canonicalize),
+        fs::canonicalize(exe),
+    ) {
+        (Ok(running), Ok(installed)) => running == installed,
+        _ => false,
+    }
+}
+
+/// 導入の形の判定（Setup 版を優先し、次に実行中の exe が単独導入のもの、どちらでもなければ other）。
+pub fn install_form(setup_managed: bool, running_standalone: bool) -> &'static str {
     if setup_managed {
         "setup"
-    } else if standalone_present {
+    } else if running_standalone {
         "standalone"
     } else {
         "other"

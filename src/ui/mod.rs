@@ -98,8 +98,6 @@ pub struct Inner {
     /// 常駐（`--tray`）か。常駐は無操作でも終了せずログインが失効するだけで、コンソールの URL も無いため、
     /// 401 画面とフッターの文言を常駐用に切り替える。通常起動では false のまま。
     resident: AtomicBool,
-    /// 更新のインストールが進行中か（二重の要求が、先の引き継ぎのファイルを上書き・削除しないための排他）。
-    installing: AtomicBool,
 }
 
 /// セッション Cookie の値と CSRF トークン（どちらも乱数。全フォームに CSRF を埋め込み、全 POST で定数時間比較する）。
@@ -121,13 +119,39 @@ struct Handoff {
     expires: Instant,
 }
 
-/// 更新のインストールの排他。破棄すると解放される。
-pub(crate) struct InstallGuard(AppState);
+/// 更新のインストールの排他（印はジョブ一覧のロックの下に持つ）。破棄すると解放される。
+/// [`InstallGuard::keep`] で手放すと、印を下ろさない（適用に進んだ後は再起動まで下ろさない）。
+pub(crate) struct InstallGuard {
+    state: AppState,
+    keep: bool,
+}
+
+impl InstallGuard {
+    /// 印を下ろさずに手放す。
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
 
 impl Drop for InstallGuard {
     fn drop(&mut self) {
-        self.0.installing.store(false, Ordering::SeqCst);
+        if !self.keep {
+            self.state
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set_installing(false);
+        }
     }
+}
+
+/// [`AppState::begin_install`] の結果。
+pub(crate) enum InstallStart {
+    Started(InstallGuard),
+    /// 別のインストールが進行中。
+    Busy,
+    /// 「今すぐ保守」が実行中。
+    Jobs,
 }
 
 impl std::ops::Deref for AppState {
@@ -167,7 +191,6 @@ impl AppState {
             last_activity: Mutex::new(Instant::now()),
             shutdown: tokio::sync::Notify::new(),
             resident: AtomicBool::new(false),
-            installing: AtomicBool::new(false),
         };
         (Self(Arc::new(inner)), key)
     }
@@ -326,11 +349,27 @@ impl AppState {
 
     /// 更新のインストールの排他を取る。進行中なら None（鍵もファイルも触らない）。戻り値を手放すと
     /// （失敗・panic の巻き戻しでも）解放される。
-    pub(crate) fn begin_install(&self) -> Option<InstallGuard> {
-        self.installing
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-            .then(|| InstallGuard(self.clone()))
+    pub(crate) fn begin_install(&self) -> InstallStart {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if jobs.installing() {
+            InstallStart::Busy
+        } else if jobs.running() > 0 {
+            InstallStart::Jobs
+        } else {
+            jobs.set_installing(true);
+            InstallStart::Started(InstallGuard {
+                state: self.clone(),
+                keep: false,
+            })
+        }
+    }
+
+    /// ログインを保存する常駐か（`sessions` が有効）。
+    pub(crate) fn saves_logins(&self) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     /// 常駐の起動時に、前の版が残した引き継ぎのファイルを読む。読んだ時点で必ず消し、期限内でポートが一致する
@@ -481,6 +520,8 @@ struct Args {
     tray: bool,
     /// コンソールを持たない形で起動し直した後の常駐（内部用の `--detached`）。もう起動し直さない。
     detached: bool,
+    /// ログインを保存しない常駐（内部用の `--session-only`。`--port 0` 由来の常駐を更新後に再起動するとき渡す）。
+    session_only: bool,
     /// `--autostart on|off`。指定されたら設定だけを変えて終わる（サーバーは起動しない）。
     autostart: Option<bool>,
 }
@@ -491,6 +532,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         open: true,
         tray: false,
         detached: false,
+        session_only: false,
         autostart: None,
     };
     let mut it = args.iter();
@@ -499,6 +541,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--no-open" => out.open = false,
             "--tray" => out.tray = true,
             "--detached" => out.detached = true,
+            "--session-only" => out.session_only = true,
             "--port" => {
                 let raw = it.next().ok_or(crate::t!("ui.cli.port_required"))?;
                 out.port = raw
@@ -543,7 +586,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         #[cfg(windows)]
         if !args.detached && tray::owns_console_alone() {
-            return if spawn_resident(Some(args.port), args.open) {
+            return if spawn_resident(Some(args.port), args.open, args.session_only) {
                 0
             } else {
                 eprintln!("{}", crate::t!("ui.cli.tray_relaunch_failed"));
@@ -719,8 +762,8 @@ fn run_resident(runtime: tokio::runtime::Runtime, args: Args) -> i32 {
     let (state, key) = AppState::new(Store::current(), port);
     state.set_resident();
     state.adopt_handoff();
-    // `--port 0`（実ポートが毎回変わる）ではログインを保存しない。
-    if args.port != 0 {
+    // `--port 0`（実ポートが毎回変わる）と、それを引き継ぐ `--session-only` ではログインを保存しない。
+    if args.port != 0 && !args.session_only {
         state.adopt_sessions();
     }
     announce(port, &key, args.open, true);
@@ -756,14 +799,15 @@ fn run_resident(runtime: tokio::runtime::Runtime, args: Args) -> i32 {
 /// ログオン時の `update-apply` の後。子は `--detached` つきなので、もう起動し直さない。
 /// Job Object には入れない（親が終わっても常駐を続けるため）。標準入出力は渡さない。
 #[cfg(target_os = "macos")]
-pub fn spawn_resident(port: Option<u16>, open: bool) -> bool {
+pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let mut c = Command::new(exe);
-    c.args(resident_args(port, open)).arg("--detached");
+    c.args(resident_args(port, open, session_only))
+        .arg("--detached");
     // 標準入出力は null に差し替える（呼び出し元のパイプを常駐が持ち続けないように）。Rust が開く他の
     // ファイル記述子は close-on-exec なので引き継がれない。
     c.stdin(Stdio::null())
@@ -781,7 +825,7 @@ pub fn spawn_resident(port: Option<u16>, open: bool) -> bool {
 /// スキルの Bash など）を常駐が持ち続け、呼び出し元が常駐の終了まで戻らなくなる。ここでは継承を切り、
 /// 標準入出力も渡さない（コンソールも無いので、常駐の出力は捨てられる）。
 #[cfg(windows)]
-pub fn spawn_resident(port: Option<u16>, open: bool) -> bool {
+pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool {
     use std::ptr::null;
     use windows_sys::Win32::{
         Foundation::CloseHandle,
@@ -795,7 +839,7 @@ pub fn spawn_resident(port: Option<u16>, open: bool) -> bool {
     };
     // Windows のパスに `"` は含まれないので、実行ファイルを引用符で囲めば足りる。引数は空白を含まない定数と数字だけ。
     let mut line = format!("\"{}\"", exe.display());
-    for arg in resident_args(port, open)
+    for arg in resident_args(port, open, session_only)
         .iter()
         .map(String::as_str)
         .chain(["--detached"])
@@ -853,7 +897,7 @@ impl EncodeWideZ for std::ffi::OsStr {
 
 /// 常駐を起動する引数（`scriptura` の後ろ）。更新の適用後に更新器へ渡す再起動引数にも使う。
 #[cfg(any(windows, target_os = "macos"))]
-pub fn resident_args(port: Option<u16>, open: bool) -> Vec<String> {
+pub fn resident_args(port: Option<u16>, open: bool, session_only: bool) -> Vec<String> {
     let mut args = vec!["ui".to_string(), "--tray".to_string()];
     if let Some(port) = port {
         args.push("--port".into());
@@ -861,6 +905,9 @@ pub fn resident_args(port: Option<u16>, open: bool) -> Vec<String> {
     }
     if !open {
         args.push("--no-open".into());
+    }
+    if session_only {
+        args.push("--session-only".into());
     }
     args
 }
@@ -919,6 +966,7 @@ mod tests {
                 open: true,
                 tray: false,
                 detached: false,
+                session_only: false,
                 autostart: None,
             }
         );
@@ -929,6 +977,7 @@ mod tests {
                 open: false,
                 tray: false,
                 detached: false,
+                session_only: false,
                 autostart: None,
             }
         );
@@ -951,13 +1000,18 @@ mod tests {
         // 常駐の起動引数（更新後の再起動にも使う）は、自分の引数の解釈で受け付けられる形になる。
         #[cfg(any(windows, target_os = "macos"))]
         {
-            assert_eq!(resident_args(None, false), ["ui", "--tray", "--no-open"]);
             assert_eq!(
-                resident_args(Some(0), true),
+                resident_args(None, false, false),
+                ["ui", "--tray", "--no-open"]
+            );
+            assert_eq!(
+                resident_args(Some(0), true, false),
                 ["ui", "--tray", "--port", "0"]
             );
-            let parsed = parse_args(&resident_args(Some(0), false)[1..]).unwrap();
-            assert!(parsed.tray && !parsed.open && parsed.port == 0);
+            let parsed = parse_args(&resident_args(Some(0), false, false)[1..]).unwrap();
+            assert!(parsed.tray && !parsed.open && parsed.port == 0 && !parsed.session_only);
+            let parsed = parse_args(&resident_args(Some(7000), false, true)[1..]).unwrap();
+            assert!(parsed.session_only && parsed.port == 7000);
         }
     }
 }

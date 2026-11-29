@@ -32,7 +32,7 @@
       area.addEventListener("input", () => update(area, counter));
       update(area, counter);
     }
-    // 言語の選択欄と更新の設定のチェックボックスは、変えた時点で送信する（JS が無い環境ではボタンで送る）。
+    // 更新の設定のチェックボックスと履歴の絞り込みは、変えた時点で送信する（JS が無い環境ではボタンで送る）。
     for (const control of document.querySelectorAll("[data-autosubmit]")) {
       const form = control.closest("form");
       const fallback = form && form.querySelector("[data-autosubmit-fallback]");

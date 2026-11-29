@@ -32,8 +32,9 @@ pub const CURRENT_SCHEMA: u32 = 3;
 pub const MIN_SCHEMA: u32 = 1;
 /// 旧形式の同意文書の版。移行（旧形式の読み込み）だけが使い、有効な同意かの判定に使う。
 const LEGACY_CONSENT_VERSION: u32 = 1;
-/// worker timeout の許容範囲（秒）。上限は hook の timeout（プラグインの hooks.json は 1800 秒）より
-/// 小さくする。worker が hook より後まで動くと、hook の強制終了で worker 後の公開処理が中断されるため。
+/// worker timeout の許容範囲（秒）。上限は hook の timeout（`maintenance::HOOK_TIMEOUT_SECS`、1800 秒）から
+/// 公開の余裕（`maintenance::PUBLISH_RESERVE_SECS`、300 秒）を引いた値以下にする。hook がロックを待った時間は
+/// worker の期限から差し引く（`maintenance::worker_budget`）。
 pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 60..=1500;
 
 /// 既定で必ず除外する機密パターン。利用者の exclude はこれに「加算」される（置換はできない）。
@@ -303,6 +304,11 @@ pub struct KindSettings {
     /// 1.0.5 以前はこの項目を読めない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_dir: Option<String>,
+    /// 分割を許すか（省略時は README・CHANGELOG 以外で true。CHANGELOG には書けない）。
+    /// false の種類は、既存の分割ファイル（明示の `split_dir`、無ければ `docs/<id>`）を親文書へ統合する。
+    /// 1.0.21 以前はこの項目を読めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_split: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<Timing>,
     /// changelog 専用の表。

@@ -264,8 +264,8 @@ fn instructions_length_and_characters() {
 
 #[test]
 fn size_limits_and_agents_max_bytes() {
-    ok("[kinds.readme]\nmax_chars = 40000\nmax_bytes = 100000\n");
-    assert!(invalid("[kinds.readme]\nmax_chars = 0\n").contains("max_chars"));
+    ok("[kinds.readme]\nallow_split = true\nmax_chars = 40000\nmax_bytes = 100000\n");
+    assert!(invalid("[kinds.readme]\nallow_split = true\nmax_chars = 0\n").contains("max_chars"));
     assert!(invalid("[kinds.readme]\nmax_bytes = 0\n").contains("max_bytes"));
     assert!(invalid("[kinds.readme]\nmax_bytes = -1\n").contains("kinds"));
     // AGENTS は max_bytes を 29,999 以下に下げることだけ可（30,000 以上にできない）。
@@ -796,6 +796,14 @@ fn heading_check_reads_markdown_headings_outside_code_fences() {
 }
 
 #[test]
+fn heading_check_ignores_leading_bom() {
+    assert!(has_heading("\u{feff}# Title\n", "# Title"));
+    assert!(has_heading("\u{feff}## Usage\n", "Usage"));
+    assert!(!has_heading("\u{feff}plain line\n# Other\n", "Title"));
+    assert!(!has_heading("\u{feff}plain line\n", "plain line"));
+}
+
+#[test]
 fn limits_count_characters_bytes_and_headings() {
     let root = runtime_dir("limits");
     // 5 文字・15 バイト。
@@ -1160,7 +1168,7 @@ fn reserved_kind_id_new_is_rejected_everywhere() {
 fn split_dir_defaults_to_docs_id_only_for_kinds_with_a_limit() {
     let config = ok(
         "schema = 2\n[defaults]\ndocuments = [\"AGENTS.md\", \"README.md\", \"DESIGN.md\", \"CHANGELOG.md\"]\n\
-         [kinds.readme]\nmax_chars = 3000\n[kinds.agents]\nmax_bytes = 20000\n[kinds.changelog]\nmax_chars = 9000\n",
+         [kinds.readme]\nallow_split = true\nmax_chars = 3000\n[kinds.agents]\nmax_bytes = 20000\n[kinds.changelog]\nmax_chars = 9000\n",
     );
     let kinds = kinds::resolve_kinds(&config, &config.defaults.documents);
     let dir = |id: &str| {
@@ -1178,13 +1186,13 @@ fn split_dir_defaults_to_docs_id_only_for_kinds_with_a_limit() {
     assert_eq!(dir("changelog"), None);
     // 明示した値が優先される。
     let config = ok(
-        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nmax_chars = 3000\nsplit_dir = \"guide/parts\"\n",
+        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\nsplit_dir = \"guide/parts\"\n",
     );
     let kinds = kinds::resolve_kinds(&config, &config.defaults.documents);
     assert_eq!(kinds[0].split_dir.as_deref(), Some("guide/parts"));
     // 上限が無ければ明示しても分割しない。
     let config = ok(
-        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nsplit_dir = \"guide\"\n",
+        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nsplit_dir = \"guide\"\n",
     );
     let kinds = kinds::resolve_kinds(&config, &config.defaults.documents);
     assert_eq!(kinds[0].split_dir, None);
@@ -1194,7 +1202,7 @@ fn split_dir_defaults_to_docs_id_only_for_kinds_with_a_limit() {
 fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
     let base = |dir: &str| {
         format!(
-            "schema = 2\n[defaults]\ndocuments = [\"README.md\", \"architecture\"]\n[kinds.readme]\nmax_chars = 3000\nsplit_dir = \"{dir}\"\n{ARCH}"
+            "schema = 2\n[defaults]\ndocuments = [\"README.md\", \"architecture\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\nsplit_dir = \"{dir}\"\n{ARCH}"
         )
     };
     ok(&base("docs/readme"));
@@ -1228,7 +1236,7 @@ fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
     invalid("schema = 2\n[kinds.readme]\nsplit_dir = \"secrets\"\n");
     // 既定の分割先が他の種類の対象と重なるときは、拒否せず分割しない側に倒す。
     let config = ok(
-        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nmax_chars = 3000\n[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
+        "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\n[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
     );
     let kinds = kinds::resolve_kinds(&config, &config.defaults.documents);
     assert_eq!(kinds[0].split_dir, None);
@@ -1278,7 +1286,10 @@ fn split_candidates_come_only_from_tracked_files() {
     write(&root, "docs/readme/not-md.txt", "x");
     git_ok(&root, &["add", "-A"]);
     write(&root, "docs/readme/untracked.md", "x");
-    let kinds = resolve("[kinds.readme]\nmax_chars = 100\n", "\"README.md\"");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
+        "\"README.md\"",
+    );
     let scope = Scope {
         readme: vec![root.join("README.md")],
         ..Scope::default()
@@ -1291,7 +1302,7 @@ fn split_candidates_come_only_from_tracked_files() {
     // 許可パスにも入る（分割先が無い種類は入らない）。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
     assert_eq!(plan, ["README.md", "docs/readme/existing.md"]);
-    let none = resolve("", "\"README.md\"");
+    let none = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
     assert!(kinds::split_candidates(&root, &scope, &none[0]).is_empty());
     // 1 種類 20 件まで。
     for i in 1..=25 {
@@ -1308,10 +1319,13 @@ fn split_candidates_come_only_from_tracked_files() {
 fn split_grant_allows_new_files_only_when_every_markdown_there_is_editable() {
     let root = split_repo("grant");
     write(&root, "README.md", "x");
-    let kinds = resolve("[kinds.readme]\nmax_chars = 100\n", "\"README.md\"");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
+        "\"README.md\"",
+    );
     let grant = |allowed: &[String]| kinds::split_grant(&root, &kinds[0], allowed).unwrap();
     // 分割先を持たない種類には記録が無い。
-    let none = resolve("", "\"README.md\"");
+    let none = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
     assert_eq!(kinds::split_grant(&root, &none[0], &[]), None);
     // 分割先がまだ無ければ許可する。
     commit_all(&root);
@@ -1469,7 +1483,7 @@ fn files_in_the_split_dir_share_the_limits_but_not_the_required_headings() {
     );
     write(&root, "docs/readme/part.md", "ありあまるほど長い本文");
     let kinds = resolve(
-        "[kinds.readme]\nmax_chars = 5\nrequired_headings = [\"## 概要\"]\n",
+        "[kinds.readme]\nallow_split = true\nmax_chars = 5\nrequired_headings = [\"## 概要\"]\n",
         "\"README.md\"",
     );
     assert_eq!(
@@ -1517,7 +1531,10 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
     write(&root, "docs/readme/beta.md", "b");
     write(&root, "docs/readme/gamma.md", "g");
     write(&root, "docs/readme/sub/deep.md", "c");
-    let kinds = resolve("[kinds.readme]\nmax_chars = 1000\n", "\"README.md\"");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 1000\n",
+        "\"README.md\"",
+    );
     let files: Vec<String> = [
         "README.md",
         "docs/readme/alpha.md",
@@ -1614,7 +1631,10 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
 #[test]
 fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_either_limit() {
     use kinds::SizeStage::{AtLimit, Over80Percent, OverLimit, Within};
-    let chars = resolve("[kinds.readme]\nmax_chars = 100\n", "\"README.md\"");
+    let chars = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
+        "\"README.md\"",
+    );
     let stage = |k: &ResolvedKind, c, b| kinds::size_stage(k, c, b);
     // ちょうど 80% は含まない。
     assert_eq!(stage(&chars[0], 80, 9999), Within);
@@ -1635,7 +1655,7 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
     assert_eq!(stage(&both[0], 10, 102), OverLimit);
     // 大きな上限でも、u64 であふれる掛け算（n * 5）をしない。
     let huge = resolve(
-        "[kinds.readme]\nmax_chars = 9000000000000000000\n",
+        "[kinds.readme]\nallow_split = true\nmax_chars = 9000000000000000000\n",
         "\"README.md\"",
     );
     assert_eq!(stage(&huge[0], 7_200_000_000_000_000_000, 0), Within);
@@ -1648,7 +1668,10 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
 #[test]
 fn the_settings_frame_suggests_an_early_split_only_between_80_percent_and_the_limit() {
     let root = split_repo("early-split");
-    let kinds = resolve("[kinds.readme]\nmax_chars = 100\n", "\"README.md\"");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
+        "\"README.md\"",
+    );
     let scope = Scope {
         readme: vec![root.join("README.md")],
         ..Scope::default()
@@ -1706,7 +1729,7 @@ fn the_settings_frame_always_asks_for_links_to_split_dir_files() {
 #[test]
 fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
     let kinds = resolve(
-        "[kinds.readme]\nmax_chars = 1000\nrequired_headings = [\"## 概要\"]\n",
+        "[kinds.readme]\nallow_split = true\nmax_chars = 1000\nrequired_headings = [\"## 概要\"]\n",
         "\"README.md\", \"CHANGELOG.md\"",
     );
     let violations = vec![
@@ -1860,7 +1883,10 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
     let root = split_repo("frame");
     write(&root, "README.md", "# 題\n## 概要\n本文\n## Usage notes\n");
     commit_all(&root);
-    let kinds = resolve("[kinds.readme]\nmax_chars = 100\n", "\"README.md\"");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 100\n",
+        "\"README.md\"",
+    );
     let scope = Scope {
         readme: vec![root.join("README.md")],
         ..Scope::default()
@@ -1902,7 +1928,356 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
     );
     assert!(!frame.contains("new files directly under"), "{frame}");
     // 上限の無い構成は枠ごと出ない（従来 3 種の既定構成のプロンプトを変えない）。
-    let kinds = resolve("", "\"README.md\"");
+    let kinds = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
     let active: Vec<&ResolvedKind> = kinds.iter().collect();
     assert_eq!(settings_frame(&root, &scope, &active, &[]), "");
+}
+
+// ---------------------------------------------------------------------------
+// 分割の許可（allow_split）・統合元（merge_dir）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
+    let pick = |extra: &str, id: &str| {
+        let k = resolve(extra, "\"README.md\", \"DESIGN.md\", \"CHANGELOG.md\"")
+            .into_iter()
+            .find(|k| k.id() == id)
+            .unwrap();
+        (k.allow_split, k.split_dir, k.merge_dir)
+    };
+    let s = |v: &str| Some(v.to_string());
+    // README は既定で分割せず、上限の有無に関係なく docs/readme を統合元にする。
+    assert_eq!(
+        pick("[kinds.readme]\nmax_chars = 3000\n", "readme"),
+        (false, None, s("docs/readme"))
+    );
+    assert_eq!(pick("", "readme"), (false, None, s("docs/readme")));
+    assert_eq!(
+        kinds::builtin_kind(&Document::Readme).unwrap().merge_dir,
+        s("docs/readme")
+    );
+    // 許可すれば従来どおり分割先を持ち、統合元は持たない。
+    assert_eq!(
+        pick(
+            "[kinds.readme]\nallow_split = true\nmax_chars = 3000\n",
+            "readme"
+        ),
+        (true, s("docs/readme"), None)
+    );
+    // 明示の分割先 + 許可しない: 明示のディレクトリが統合元になる（設定として有効）。
+    assert_eq!(
+        pick(
+            "[kinds.readme]\nallow_split = false\nmax_chars = 3000\nsplit_dir = \"guide/parts\"\n",
+            "readme"
+        ),
+        (false, None, s("guide/parts"))
+    );
+    // DESIGN の既定は変わらない。許可しなければ統合元を持つ。
+    assert_eq!(
+        pick("[kinds.design]\nmax_chars = 3000\n", "design"),
+        (true, s("docs/design"), None)
+    );
+    assert_eq!(pick("", "design"), (true, None, None));
+    assert_eq!(
+        pick("[kinds.design]\nallow_split = false\n", "design"),
+        (false, None, s("docs/design"))
+    );
+    // CHANGELOG は分割も統合もしない。allow_split は値に関係なく書けない。
+    assert_eq!(pick("", "changelog"), (false, None, None));
+    for v in ["true", "false"] {
+        let r = invalid(&format!(
+            "schema = 2\n[kinds.changelog]\nallow_split = {v}\n"
+        ));
+        assert!(r.contains("kinds.changelog.allow_split"), "{r}");
+    }
+    // 既定の統合元が他の種類の対象・機密パターンと重なるときは持たない。
+    let k = resolve(
+        "[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
+        "\"README.md\"",
+    );
+    assert_eq!(k[0].merge_dir, None);
+    let c =
+        ok("schema = 2\n[defaults]\ndocuments = [\"README.md\"]\nexclude = [\"docs/readme/**\"]\n");
+    assert_eq!(
+        kinds::resolve_kinds(&c, &c.defaults.documents)[0].merge_dir,
+        None
+    );
+}
+
+#[test]
+fn merging_kinds_offer_their_old_split_files_and_explain_the_merge() {
+    let root = split_repo("merge-frame");
+    let readme = "# 題\n[使い方](docs/readme/usage.md)\n";
+    write(&root, "README.md", readme);
+    write(&root, "docs/readme/usage.md", "使い方\n");
+    commit_all(&root);
+    // README が上限の 80% を超えていても、分割の行は出さない。
+    let max = readme.chars().count() + 2;
+    let kinds = resolve(
+        &format!("[kinds.readme]\nmax_chars = {max}\n"),
+        "\"README.md\"",
+    );
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    assert_eq!(
+        kinds::split_candidates(&root, &scope, &kinds[0]),
+        ["docs/readme/usage.md"]
+    );
+    // 統合元は編集できるが、新規作成の許可は出ず、種類の文書としては扱わない（上限検査も受けない）。
+    let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
+    assert_eq!(plan, ["README.md", "docs/readme/usage.md"]);
+    assert_eq!(kinds::split_grant(&root, &kinds[0], &plan), None);
+    assert!(kind_of_path(&kinds, "docs/readme/usage.md").is_none());
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    for needle in [
+        "- Merging: splitting is turned off for this kind",
+        "docs/readme/usage.md",
+        "Merge only files that are in the editable paths, together with the document.",
+        "rewrite relative links and image paths",
+        "make each merged file completely empty (zero bytes); the program deletes them.",
+        "Do not delete, rename or create files there yourself.",
+        "Never empty a file before its content is in the document.",
+        "condense within the document instead of splitting",
+        "This kind is not split into other files: condense within the document",
+        "bringing it within the limit is itself a required part of this task",
+    ] {
+        assert!(frame.contains(needle), "{needle}\n{frame}");
+    }
+    for needle in [
+        "- Splitting:",
+        "- Early split:",
+        "- Split directory links:",
+        "Start by splitting",
+    ] {
+        assert!(!frame.contains(needle), "{needle}\n{frame}");
+    }
+    // 上限が無くても統合の行は出る（上限の行・縮める注記は出ない）。
+    let kinds = resolve("", "\"README.md\"");
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    assert!(
+        frame.contains("- Merging: splitting is turned off"),
+        "{frame}"
+    );
+    assert!(!frame.contains("- Limits:"), "{frame}");
+    assert!(!frame.contains("instead of splitting"), "{frame}");
+}
+
+#[test]
+fn agents_merge_is_frozen_when_the_total_would_reach_the_limit() {
+    let root = split_repo("merge-agents");
+    write(&root, "AGENTS.md", "# A\n");
+    write(&root, "docs/agents/rules.md", &"x".repeat(29_000));
+    commit_all(&root);
+    let kinds = resolve("[kinds.agents]\nallow_split = false\n", "\"AGENTS.md\"");
+    assert_eq!(kinds[0].merge_dir.as_deref(), Some("docs/agents"));
+    let scope = Scope {
+        agents: vec![root.join("AGENTS.md")],
+        ..Scope::default()
+    };
+    // 合計が 29,999 バイト以下なら統合元を候補にする。
+    assert_eq!(
+        kinds::split_candidates(&root, &scope, &kinds[0]),
+        ["docs/agents/rules.md"]
+    );
+    assert!(kinds::merge_frozen(&root, &scope, &kinds[0]).is_empty());
+    // 超える見込みなら凍結し、候補・許可パスから外して「今回は変更しない」と伝える。
+    write(&root, "AGENTS.md", &format!("# A\n{}", "y".repeat(1_000)));
+    assert!(kinds::split_candidates(&root, &scope, &kinds[0]).is_empty());
+    assert_eq!(
+        kinds::merge_frozen(&root, &scope, &kinds[0]),
+        ["docs/agents/rules.md"]
+    );
+    assert_eq!(
+        rel(&root, &plan_documents(&root, &scope, &kinds, &[])),
+        ["AGENTS.md"]
+    );
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    assert!(
+        frame.contains("docs/agents/rules.md")
+            && frame.contains("do not change these files this time"),
+        "{frame}"
+    );
+    assert!(!frame.contains("Merge only files"), "{frame}");
+    // 大きさを測れない AGENTS があるときも凍結する（fail-closed）。
+    write(&root, "AGENTS.md", "# A\n");
+    let unmeasured = Scope {
+        agents: vec![root.join("AGENTS.md"), root.join("sub/AGENTS.md")],
+        ..Scope::default()
+    };
+    assert!(kinds::split_candidates(&root, &unmeasured, &kinds[0]).is_empty());
+    assert_eq!(
+        kinds::merge_frozen(&root, &unmeasured, &kinds[0]),
+        ["docs/agents/rules.md"]
+    );
+}
+
+#[test]
+fn merged_files_must_be_emptied_and_their_links_removed() {
+    let root = git_repo("merge-check");
+    write(
+        &root,
+        "README.md",
+        "# 題\n[使い方](docs/readme/usage.md)\n[旧](./docs/readme/gone.md)\n",
+    );
+    write(&root, "docs/readme/usage.md", "使い方\n");
+    write(&root, "docs/readme/blank.md", "\u{feff} \n\t\n");
+    let kinds = resolve("", "\"README.md\"");
+    let files: Vec<String> = [
+        "README.md",
+        "docs/readme/usage.md",
+        "docs/readme/blank.md",
+        "docs/readme/gone.md",
+    ]
+    .map(String::from)
+    .to_vec();
+    let got = |found: &[kinds::Violation]| -> Vec<String> {
+        found
+            .iter()
+            .map(|v| match v {
+                kinds::Violation::UnmergedSplitFile { path, file, .. } => {
+                    format!("unmerged:{path}:{file}")
+                }
+                kinds::Violation::StaleMergeLink { path, file, .. } => {
+                    format!("stale:{path}:{file}")
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    // 中身が残る統合元と、消えた統合元への案内（空白と BOM だけのファイルは中身が無い扱い）。
+    let found = kinds::check_documents(&root, &kinds, &files);
+    assert!(found.iter().all(|v| v.is_soft()));
+    assert_eq!(
+        got(&found),
+        [
+            "unmerged:README.md:docs/readme/usage.md",
+            "stale:README.md:docs/readme/gone.md"
+        ]
+    );
+    assert!(found[0].message().contains("docs/readme/usage.md"));
+    assert!(found[1].message().contains("docs/readme/gone.md"));
+    let prompt = kinds::fixup_prompt(&kinds, &found, &[], &files, &[]);
+    for needle in [
+        "- docs/readme/usage.md: splitting is turned off for this kind",
+        "Move its content into README.md",
+        "make `docs/readme/usage.md` completely empty (zero bytes); the program deletes it.",
+        "- README.md: it still links to `docs/readme/gone.md`",
+    ] {
+        assert!(prompt.contains(needle), "{needle}\n{prompt}");
+    }
+    // 空にしたのに案内が残っていれば案内の違反になり、案内を消せば違反は無い。
+    write(&root, "docs/readme/usage.md", "");
+    assert_eq!(
+        got(&kinds::check_documents(&root, &kinds, &files)),
+        [
+            "stale:README.md:docs/readme/usage.md",
+            "stale:README.md:docs/readme/gone.md"
+        ]
+    );
+    write(&root, "README.md", "# 題\n使い方\n");
+    assert!(kinds::check_documents(&root, &kinds, &files).is_empty());
+    // 親文書が許可パスに無ければ直せないので出さない。分割を許した種類も対象外。
+    write(&root, "docs/readme/usage.md", "使い方\n");
+    assert!(kinds::check_documents(&root, &kinds, &files[1..]).is_empty());
+    let split = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
+    assert!(kinds::check_documents(&root, &split, &files).is_empty());
+}
+
+#[test]
+fn other_kinds_documents_under_a_merge_dir_are_not_merge_files() {
+    let root = split_repo("merge-other-kinds");
+    write(&root, "README.md", "# 題\n[使い方](docs/readme/usage.md)\n");
+    write(&root, "docs/readme/usage.md", "使い方\n");
+    for name in ["AGENTS.md", "AGENTS.override.md", "DESIGN.md"] {
+        write(&root, &format!("docs/readme/{name}"), "別の種類\n");
+    }
+    commit_all(&root);
+    let kinds = resolve("", "\"README.md\"");
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    // 統合元の候補・`Merging` 行・検査のどれにも、別の種類の文書は入らない。
+    assert_eq!(
+        kinds::split_candidates(&root, &scope, &kinds[0]),
+        ["docs/readme/usage.md"]
+    );
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    let merging = frame
+        .lines()
+        .find(|l| l.starts_with("- Merging:"))
+        .unwrap_or_default();
+    assert!(merging.contains("docs/readme/usage.md"), "{frame}");
+    for name in ["AGENTS.md", "AGENTS.override.md", "DESIGN.md"] {
+        assert!(!merging.contains(name), "{name}\n{frame}");
+    }
+    let files: Vec<String> = [
+        "README.md",
+        "docs/readme/usage.md",
+        "docs/readme/AGENTS.md",
+        "docs/readme/AGENTS.override.md",
+        "docs/readme/DESIGN.md",
+    ]
+    .map(String::from)
+    .to_vec();
+    let found = kinds::check_documents(&root, &kinds, &files);
+    let unmerged: Vec<&str> = found
+        .iter()
+        .filter_map(|v| match v {
+            kinds::Violation::UnmergedSplitFile { file, .. } => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unmerged, ["docs/readme/usage.md"], "{found:?}");
+    // 分割を許さない AGENTS の統合元にある AGENTS.md も、統合元の子ではない。
+    let agents = resolve("[kinds.agents]\nallow_split = false\n", "\"AGENTS.md\"");
+    write(&root, "AGENTS.md", "# 規約\n");
+    write(&root, "docs/agents/rules.md", "規則\n");
+    write(&root, "docs/agents/AGENTS.md", "入れ子の AGENTS\n");
+    commit_all(&root);
+    let scope = Scope {
+        agents: vec![root.join("AGENTS.md")],
+        ..Scope::default()
+    };
+    assert_eq!(
+        kinds::split_candidates(&root, &scope, &agents[0]),
+        ["docs/agents/rules.md"]
+    );
+}
+
+#[test]
+fn a_document_is_blank_when_only_whitespace_follows_one_leading_bom() {
+    assert!(kinds::is_blank(b""));
+    assert!(kinds::is_blank("\u{feff} \n\t".as_bytes()));
+    assert!(!kinds::is_blank("\u{feff}\u{feff}".as_bytes()));
+    assert!(!kinds::is_blank("a".as_bytes()));
+    assert!(!kinds::is_blank(&[0xff, 0xfe]));
+}
+
+#[test]
+fn fixup_prompt_tells_kinds_without_a_split_dir_to_condense_in_place() {
+    let kinds = resolve("[kinds.readme]\nmax_chars = 10\n", "\"README.md\"");
+    let violations = [kinds::Violation::MaxChars {
+        name: "README".into(),
+        path: "README.md".into(),
+        count: 20,
+        max: 10,
+    }];
+    let allowed = vec!["README.md".to_string()];
+    let prompt = kinds::fixup_prompt(&kinds, &violations, &[], &allowed, &[]);
+    assert!(
+        prompt.contains("is not split into other files: condense it within the document"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("Start by splitting right away"),
+        "{prompt}"
+    );
 }

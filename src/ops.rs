@@ -544,12 +544,23 @@ pub fn run_now_for(
     run_now_reported(store, root, documents).map(|(result, _)| result)
 }
 
+/// 止まった publication の記録を見せる／`apply` なら記録だけを消す（`recover`）。設定は読まない・書かない。
+pub fn recover(root: &Path, apply: bool) -> Result<maintenance::RecoverReport, String> {
+    if crate::app_update::update_applying() {
+        return Err(crate::t!("ops.recover_update_applying").into());
+    }
+    maintenance::recover_publication(root, apply)
+}
+
 /// `run_now_for` と同じ処理で、成功した保守の通知（上限を超えたまま commit した警告・出力を破棄した旨）も返す。
 pub fn run_now_reported(
     store: &Store,
     root: &Path,
     documents: Option<&[Document]>,
 ) -> Result<(RunNow, Vec<String>), String> {
+    if crate::app_update::update_applying() {
+        return Err(crate::t!("ops.update_applying").into());
+    }
     let config = match config::load_from(&store.config_file) {
         Loaded::Ok(c) => c,
         Loaded::Missing => {

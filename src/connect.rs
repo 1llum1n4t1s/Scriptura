@@ -63,21 +63,49 @@ pub(crate) fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// hook のコマンド文字列。Claude Code は Windows でも Git Bash で hook を実行するため、
-/// 区切りを / にした実行ファイルのパスを二重引用符で囲む。引用を壊す文字を含むパスは拒否する。
-pub fn hook_command(executable: &Path) -> Result<String, String> {
+/// hook の登録の形。Windows は exec form（`command` は実行ファイルだけ、`args` は `["hook"]`。
+/// シェルを通さないので Git Bash が要らない。Claude Code 2.1.139 以上が必要）、
+/// macOS・Linux は shell form（`"<パス>" hook` の 1 文字列。`/bin/sh` で動くので版を問わない）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookForm {
+    Exec,
+    Shell,
+}
+
+/// この OS で登録する形（`cfg!` で決めるので、どの OS でも両方の分岐がコンパイル・テストされる）。
+const REGISTERED_FORM: HookForm = if cfg!(windows) {
+    HookForm::Exec
+} else {
+    HookForm::Shell
+};
+
+/// exec form の hook に渡す引数（Windows の exec form だけで使う）。
+const HOOK_ARGS: [&str; 1] = ["hook"];
+
+/// 登録の `command` に使うパスの文字列。exec form ではそのまま、shell form では二重引用符で囲む。
+/// 区切りを / にした絶対パスで、パス中の置換記号（`$`）は Claude Code が展開するため、
+/// 引用を壊す文字と合わせて含むパスは拒否する。
+pub fn hook_program(executable: &Path) -> Result<String, String> {
     let path = executable.to_string_lossy().replace('\\', "/");
     if path.contains(['"', '$', '`', '\n', '\r', '\\']) {
         return Err("The Scriptura executable path contains characters that cannot be used in a hook command.".into());
     }
-    Ok(format!("\"{path}\" hook"))
+    Ok(path)
 }
 
-/// hook のコマンドが `<実行ファイル> hook` の形なら、その実行ファイルの部分（引用符を外したもの）。
+/// hook が指す実行ファイル。新しい exec form（`args` がちょうど `["hook"]`。`command` を trim しただけの値）と、
+/// 旧 shell form（`args` が無く、`command` が `<実行ファイル> hook`。引用符を外したもの）の両方を受け付ける。
+/// `args` があって `["hook"]` 以外なら、Scriptura の hook ではない。
 fn hook_executable(hook: &Value) -> Option<&str> {
     let command = hook["command"].as_str().unwrap_or("").trim();
+    if let Some(args) = hook.get("args") {
+        let is_hook = args
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("hook"));
+        return (is_hook && !command.is_empty()).then_some(command);
+    }
     let executable = command.strip_suffix(" hook")?.trim();
-    // `hook_command` は実行ファイルを二重引用符で囲む。引用符なしの記述も許す。
+    // 旧 shell form は実行ファイルを二重引用符で囲んでいた。引用符なしの記述も許す。
     Some(
         executable
             .strip_prefix('"')
@@ -98,7 +126,7 @@ fn normalize_executable(text: &str) -> String {
     }
 }
 
-/// この hook が、指定の実行ファイルを指すか（コマンドを解析して取り出した実行ファイルの完全パス一致）。
+/// この hook が、指定の実行ファイルを指すか（exec form・旧 shell form の両方から取り出した実行ファイルの完全パス一致）。
 /// 部分一致は使わない（`C:/x/scriptura.exe` と `C:/x/scriptura.exe.old` などを取り違えないため）。
 pub fn hook_points_at(hook: &Value, executable: &Path) -> bool {
     hook_executable(hook).is_some_and(|found| {
@@ -106,7 +134,8 @@ pub fn hook_points_at(hook: &Value, executable: &Path) -> bool {
     })
 }
 
-/// この hook が Scriptura 自身の登録か。コマンドが `<実行ファイル> hook` の形で、次のどれかのときだけ true にする。
+/// この hook が Scriptura 自身の登録か。exec form（`command` + `args: ["hook"]`）と旧 shell form
+/// （`<実行ファイル> hook`）の両方を受け付け、実行ファイルが次のどれかのときだけ true にする。
 /// - 実行ファイルのファイル名が `scriptura` / `scriptura.exe`（大小無視）。
 /// - ファイル名が `scriptura` で始まり `.appimage` で終わる（大小無視。Linux の Setup 版は AppImage 本体を
 ///   登録するため。例 `ScripturaApp.AppImage`）。
@@ -303,15 +332,27 @@ pub fn merge_hooks(settings: &mut Value, executable: &Path) -> Result<(), String
     Ok(())
 }
 
+/// shell form の `command`（`"<パス>" hook`）。
+fn shell_command(program: &str) -> String {
+    format!("\"{program}\" hook")
+}
+
 /// 登録する hook 1 つの定義。`condition` は `if`（権限ルール）で、無ければ付けない。
-fn desired_hook(command: &str, condition: Option<&str>) -> Value {
+/// shell form には `args` のキーを付けない。
+fn desired_hook(program: &str, form: HookForm, condition: Option<&str>) -> Value {
     let mut hook = json!({
         "type":"command",
-        "command": command,
         "timeout": TIMEOUT,
         "statusMessage": crate::t!("connect.status_message"),
         "async": true
     });
+    match form {
+        HookForm::Exec => {
+            hook["command"] = json!(program);
+            hook["args"] = json!(HOOK_ARGS);
+        }
+        HookForm::Shell => hook["command"] = json!(shell_command(program)),
+    }
     if let Some(condition) = condition {
         hook["if"] = json!(condition);
     }
@@ -321,16 +362,24 @@ fn desired_hook(command: &str, condition: Option<&str>) -> Value {
 /// 登録する項目（`merge_hooks` と Setup 版の登録で共有する）。イベントごとの項目の並び。
 /// PostToolUse・PostToolUseFailure はツールごとの項目に、`if` を持つ hook を 1 つ置く。
 fn desired_groups(executable: &Path) -> Result<Vec<(&'static str, Vec<Value>)>, String> {
-    let command = hook_command(executable)?;
+    desired_groups_as(executable, REGISTERED_FORM)
+}
+
+/// `desired_groups` の本体（形を指定できる）。
+fn desired_groups_as(
+    executable: &Path,
+    form: HookForm,
+) -> Result<Vec<(&'static str, Vec<Value>)>, String> {
+    let program = hook_program(executable)?;
     let push: Vec<Value> = PUSH_RULES
         .iter()
         .map(|(matcher, condition)| {
-            json!({"matcher": matcher, "hooks": [desired_hook(&command, Some(condition))]})
+            json!({"matcher": matcher, "hooks": [desired_hook(&program, form, Some(condition))]})
         })
         .collect();
     let start = vec![json!({
         "matcher": SESSION_START_MATCHER,
-        "hooks": [desired_hook(&command, None)]
+        "hooks": [desired_hook(&program, form, None)]
     })];
     Ok(vec![
         (POST_TOOL_USE, push.clone()),
@@ -392,6 +441,7 @@ pub fn register_for_setup(path: &Path, executable: &Path) -> SetupRegistration {
         Ok(settings) => settings,
         Err(error) => return SetupRegistration::Failed(error),
     };
+    let original = settings.clone();
     let scan = scan_settings(&settings, Some(executable));
     if scan.plugin_enabled {
         // プラグインの hook は `${CLAUDE_PLUGIN_ROOT}/bin/scriptura` を呼ぶプラグイン側の定義で、settings.json には
@@ -400,7 +450,7 @@ pub fn register_for_setup(path: &Path, executable: &Path) -> SetupRegistration {
         // 1 つも外さなければ何も書かない。
         return match remove_hooks_with(&mut settings, Some(executable)) {
             Ok(0) => SetupRegistration::Plugin { removed: 0 },
-            Ok(removed) => match write_settings(path, &settings) {
+            Ok(removed) => match write_settings(path, &original, &settings) {
                 Ok(_) => SetupRegistration::Plugin { removed },
                 Err(error) => SetupRegistration::Failed(error),
             },
@@ -409,7 +459,7 @@ pub fn register_for_setup(path: &Path, executable: &Path) -> SetupRegistration {
     }
     match merge_setup_hooks(&mut settings, executable) {
         Ok(false) => SetupRegistration::Registered { changed: false },
-        Ok(true) => match write_settings(path, &settings) {
+        Ok(true) => match write_settings(path, &original, &settings) {
             Ok(_) => SetupRegistration::Registered { changed: true },
             Err(error) => SetupRegistration::Failed(error),
         },
@@ -443,9 +493,10 @@ pub fn unregister_for_setup(path: &Path, executable: &Path) -> String {
             return Ok(0);
         }
         let mut settings = read_settings(path)?;
+        let original = settings.clone();
         let removed = remove_hooks_pointing_at(&mut settings, executable)?;
         if removed > 0 {
-            write_settings(path, &settings)?;
+            write_settings(path, &original, &settings)?;
         }
         Ok(removed)
     })();
@@ -466,7 +517,7 @@ pub fn unregister_for_setup(path: &Path, executable: &Path) -> String {
 /// - それ以外は、見つけた Stop hook の実行ファイルを指す新しい登録へ置き換える（`merge_setup_hooks`。`connect --apply`
 ///   と同じ結果で、他ツールの hook は残る）。
 /// - 最初の変更前の退避・一時ファイルからの rename は `write_settings` と同じ。複数セッションの Stop が同時に来ても、
-///   一時ファイルへ書いたあと rename の直前にもう一度読んで、読んだ時点から変わっていなければだけ書く（変わっていたら次の Stop に任せる。
+///   rename の直前に実体をもう一度読んで、読んだ時点から変わっていなければだけ書く（変わっていたら次の Stop に任せる。
 ///   窓を狭めるだけで完全な排他ではない）。
 /// - 移行直前の内容は、既存の退避とは別の新しい退避（`settings.json.scriptura-migration-backup[-N]`）へ必ず残す。
 /// - 新しい登録に使うのは実行中の本体で、Stop hook がそれを指すときだけ移行する（別の導入・旧版を指すものは触れない）。
@@ -492,36 +543,27 @@ fn migration_backup_path(path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// 移行用の書き込み。一時ファイル（プロセス ID つき）へ書き、rename の直前にもう一度読んで読んだ時点
-/// （`original`）から変わっていないことを確かめ（変わっていたら何も書かず None。次の Stop に任せる）、移行直前の内容を
-/// 新しい退避へ複製してから rename する。同時に書かれる窓を狭めるだけで、完全な排他ではない。退避のファイル名を返す。
+/// 移行用の書き込み。リンクなら実体を求め、実体をもう一度読んで読んだ時点（`original`）から変わっていないことを確かめ
+/// （変わっていたら何も書かず None。次の Stop に任せる）、移行直前の内容を新しい退避へ複製してから
+/// `config::write_atomic`（一時ファイルから rename）で書く。同時に書かれる窓を狭めるだけで、完全な排他ではない。
+/// 退避のファイル名を返す。
 fn write_migrated_settings(path: &Path, original: &Value, next: &Value) -> Option<String> {
     let mut bytes = serde_json::to_vec_pretty(next).ok()?;
     bytes.push(b'\n');
-    let temporary = path.with_file_name(format!(
-        ".settings.json.scriptura.{}.tmp",
-        std::process::id()
-    ));
-    let done = (|| -> Option<String> {
-        fs::write(&temporary, bytes).ok()?;
-        if &read_settings(path).ok()? != original {
-            return None;
-        }
-        let backup = migration_backup_path(path)?;
-        let mut source = fs::File::open(path).ok()?;
-        let mut target = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup)
-            .ok()?;
-        std::io::copy(&mut source, &mut target).ok()?;
-        fs::rename(&temporary, path).ok()?;
-        Some(backup.file_name()?.to_string_lossy().into_owned())
-    })();
-    if done.is_none() {
-        let _ = fs::remove_file(&temporary);
+    let target = settings_target(path).ok()?;
+    if &read_settings(&target).ok()? != original {
+        return None;
     }
-    done
+    let backup = migration_backup_path(path)?;
+    let mut source = fs::File::open(&target).ok()?;
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .ok()?;
+    std::io::copy(&mut source, &mut copy).ok()?;
+    crate::config::write_atomic(&target, &bytes).ok()?;
+    Some(backup.file_name()?.to_string_lossy().into_owned())
 }
 
 /// `migrate_old_stop_registration` の本体（settings.json の場所と、実行中の本体を引数にして単体で試せるようにしている）。
@@ -570,26 +612,59 @@ fn read_settings(path: &Path) -> Result<Value, String> {
     }
 }
 
+/// 書き込み先の実体。settings.json がリンクなら解決した先（リンクを通常のファイルで置き換えない）。
+/// 解決できないリンクは書かない。通常のファイル・まだ無いファイルは `path` のまま。
+fn settings_target(path: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(path).map_err(|_| crate::t!("connect.settings_link_unresolved").into())
+        }
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(_) => Err("Claude Code settings could not be read.".into()),
+    }
+}
+
+/// 実体を読み直し、`original`（読んだ時点の内容）から変わっていなければだけ、`backup` があれば退避を作ってから
+/// `bytes` を一時ファイル経由で書く（拒否のときは退避も作らない）。
+/// 変わっていたら書かずにエラーにする（他のプロセスの変更を上書きしない。窓を狭めるだけで完全な排他ではない）。
+/// 退避を作ったときはそのパスを返す。
+fn replace_settings(
+    path: &Path,
+    original: &Value,
+    bytes: &[u8],
+    backup: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let target = settings_target(path)?;
+    if &read_settings(&target)? != original {
+        return Err(crate::t!("connect.settings_changed").into());
+    }
+    let mut made = None;
+    if let Some(backup) = backup.filter(|b| target.exists() && !b.exists()) {
+        fs::copy(&target, backup).map_err(|e| e.to_string())?;
+        made = Some(backup.to_path_buf());
+    }
+    crate::config::write_atomic(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(made)
+}
+
 /// 変更を書き込む。最初の変更前に元の内容を `settings.json.scriptura-backup` へ退避し（既にあれば
-/// 上書きしない）、一時ファイルへ書いてから rename する。退避したときはそのパスを返す。
+/// 上書きしない）、`replace_settings`（実体の読み直しの後に退避を作り、一時ファイルからの rename で書く）で書く。退避したときはそのパスを返す。
+/// `original` は変更前に読んだ内容。
 /// Claude Code を一度も起動していないと設定フォルダー（`~/.claude` など）が無いので、先に作る
 /// （無いまま書くと登録が「No such file or directory」で失敗し続ける）。
-fn write_settings(path: &Path, settings: &Value) -> Result<Option<PathBuf>, String> {
+fn write_settings(
+    path: &Path,
+    original: &Value,
+    settings: &Value,
+) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let backup = path.with_file_name("settings.json.scriptura-backup");
-    let mut made = None;
-    if path.exists() && !backup.exists() {
-        fs::copy(path, &backup).map_err(|e| e.to_string())?;
-        made = Some(backup);
-    }
     let mut bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    let temporary = path.with_file_name(".settings.json.scriptura.tmp");
-    fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-    Ok(made)
+    replace_settings(path, original, &bytes, Some(&backup))
 }
 
 const USAGE: &str = "Usage: scriptura connect claude-code [--apply] [--executable <absolute-path>] [--json] | scriptura connect claude-code --remove [--apply] [--json]";
@@ -638,7 +713,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
         });
         if apply
             && settings != before
-            && let Some(backup) = write_settings(&path, &settings)?
+            && let Some(backup) = write_settings(&path, &before, &settings)?
         {
             result["backup"] = json!(backup);
         }
@@ -658,13 +733,17 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     let mut settings = read_settings(&path)?;
     let before = settings.clone();
     merge_hooks(&mut settings, &executable)?;
+    let registered = desired_hook(&hook_program(&executable)?, REGISTERED_FORM, None);
     let mut result = json!({
         "ok":true,"tool":"claude-code","applied":apply,"executable":executable,"settings":path,
-        "events":REGISTERED_EVENTS,"command":hook_command(&executable)?,"changed":settings != before
+        "events":REGISTERED_EVENTS,"command":registered["command"].clone(),"changed":settings != before
     });
+    if let Some(args) = registered.get("args") {
+        result["args"] = args.clone();
+    }
     if apply
         && settings != before
-        && let Some(backup) = write_settings(&path, &settings)?
+        && let Some(backup) = write_settings(&path, &before, &settings)?
     {
         result["backup"] = json!(backup);
     }
@@ -704,11 +783,67 @@ mod tests {
             stop[0]["hooks"][0]["command"],
             "\"C:/x/remnifold.exe\" hook Stop"
         );
-        assert_new_registration(&settings);
+        assert_new_registration(&settings, &exe);
+    }
+
+    /// 旧 shell form のコマンド文字列（入力の旧形式を作るための補助）。
+    fn legacy_command(exe: &Path) -> String {
+        format!("\"{}\" hook", hook_program(exe).unwrap())
+    }
+
+    /// この OS で登録する形の hook を作る（「すでに最新の登録がある」入力用）。
+    fn registered_hook(exe: &Path, condition: Option<&str>) -> Value {
+        desired_hook(&hook_program(exe).unwrap(), REGISTERED_FORM, condition)
+    }
+
+    /// この OS で登録する形の `command`。
+    fn registered_command(exe: &Path) -> String {
+        registered_hook(exe, None)["command"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// hook がこの OS の登録の形（Windows は exec form、それ以外は shell form）になっている。
+    fn assert_registered(hook: &Value, exe: &Path) {
+        match REGISTERED_FORM {
+            HookForm::Exec => {
+                assert_eq!(hook["command"], hook_program(exe).unwrap());
+                assert_eq!(hook["args"], json!(["hook"]));
+            }
+            HookForm::Shell => {
+                assert_eq!(hook["command"], legacy_command(exe));
+                assert!(hook.get("args").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn desired_groups_build_exec_and_shell_forms() {
+        let exe = Path::new("/opt/Scriptura App/scriptura");
+        let program = hook_program(exe).unwrap();
+        let exec = desired_groups_as(exe, HookForm::Exec).unwrap();
+        let shell = desired_groups_as(exe, HookForm::Shell).unwrap();
+        assert_eq!(exec.len(), shell.len());
+        for ((event, exec_entries), (shell_event, shell_entries)) in exec.iter().zip(&shell) {
+            assert_eq!(event, shell_event);
+            assert_eq!(exec_entries.len(), shell_entries.len());
+            for (e, s) in exec_entries.iter().zip(shell_entries) {
+                assert_eq!(e["matcher"], s["matcher"]);
+                let (e, s) = (&e["hooks"][0], &s["hooks"][0]);
+                assert_eq!(e["command"], program);
+                assert_eq!(e["args"], json!(["hook"]));
+                assert_eq!(s["command"], format!("\"{program}\" hook"));
+                assert!(s.get("args").is_none());
+                for key in ["type", "timeout", "statusMessage", "async", "if"] {
+                    assert_eq!(e.get(key), s.get(key), "{key}");
+                }
+            }
+        }
     }
 
     /// 新しい登録（PostToolUse・PostToolUseFailure の Bash・PowerShell と SessionStart）が 1 組だけある。
-    fn assert_new_registration(settings: &Value) {
+    fn assert_new_registration(settings: &Value, exe: &Path) {
         for event in ["PostToolUse", "PostToolUseFailure"] {
             let post = settings["hooks"][event].as_array().unwrap();
             assert_eq!(post.len(), PUSH_RULES.len(), "{event}");
@@ -717,12 +852,7 @@ mod tests {
                 let hooks = entry["hooks"].as_array().unwrap();
                 assert_eq!(hooks.len(), 1);
                 let hook = &hooks[0];
-                let command = hook["command"].as_str().unwrap();
-                // 実行ファイル名は環境で違う（Windows は scriptura.exe、非 Windows の Setup 版は AppImage 名など）。
-                assert!(
-                    command.starts_with('"') && command.ends_with("\" hook"),
-                    "{command}"
-                );
+                assert_registered(hook, exe);
                 assert_eq!(hook["if"], condition);
                 assert_eq!(hook["async"], true);
                 assert_eq!(hook["timeout"], TIMEOUT);
@@ -757,14 +887,14 @@ mod tests {
         let kept = stop[0]["hooks"].as_array().unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["command"], "other-tool");
-        assert_new_registration(&settings);
+        assert_new_registration(&settings, &exe);
     }
 
     #[test]
     fn merge_migrates_an_old_stop_registration_and_keeps_other_events() {
         let exe = std::env::temp_dir().join("bin/scriptura.exe");
         let mut settings = json!({"hooks":{
-            "Stop":[{"hooks":[{"type":"command","command":hook_command(&exe).unwrap()}]}],
+            "Stop":[{"hooks":[{"type":"command","command":legacy_command(&exe)}]}],
             "PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"fmt"}]}],
             "SessionStart":[{"hooks":[{"type":"command","command":"\"C:/x/remnifold.exe\" hook SessionStart"}]}]
         }});
@@ -793,7 +923,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .remove(0);
-        assert_new_registration(&only);
+        assert_new_registration(&only, &exe);
     }
 
     #[test]
@@ -810,6 +940,20 @@ mod tests {
         assert!(!is("\"C:/x/scriptura.exe\" status"));
         assert!(!is("bun C:/scriptura/run.ts hook"));
         assert!(!is(""));
+        // exec form は `args` がちょうど ["hook"] のときだけ。引用符は外さない。
+        let exec = |v: Value| is_scriptura_hook(&v);
+        assert!(exec(
+            json!({"command":"C:/x/scriptura.exe","args":["hook"]})
+        ));
+        assert!(!exec(
+            json!({"command":"C:/x/scriptura.exe","args":["hook","x"]})
+        ));
+        assert!(!exec(
+            json!({"command":"C:/x/scriptura.exe","args":["other"]})
+        ));
+        assert!(!exec(json!({"command":"C:/x/scriptura.exe","args":"hook"})));
+        assert!(!exec(json!({"command":"C:/x/other.exe","args":["hook"]})));
+        assert!(!exec(json!({"command":"","args":["hook"]})));
     }
 
     #[test]
@@ -818,8 +962,8 @@ mod tests {
         assert!(merge_hooks(&mut json!([]), &exe).is_err());
         assert!(merge_hooks(&mut json!({"hooks":[]}), &exe).is_err());
         assert!(merge_hooks(&mut json!({"hooks":{"Stop":{}}}), &exe).is_err());
-        assert!(hook_command(Path::new("/tmp/a\"b/scriptura")).is_err());
-        assert!(hook_command(Path::new("/tmp/$HOME/scriptura")).is_err());
+        assert!(hook_program(Path::new("/tmp/a\"b/scriptura")).is_err());
+        assert!(hook_program(Path::new("/tmp/$HOME/scriptura")).is_err());
     }
 
     #[test]
@@ -928,11 +1072,11 @@ mod tests {
         assert_eq!(found[1], "other-tool");
         assert_eq!(found.len(), 2);
         assert_eq!(settings["hooks"]["Stop"][1]["matcher"], "x");
-        assert_new_registration(&settings);
+        assert_new_registration(&settings, &exe);
         assert!(
             scriptura_commands(&settings)
                 .iter()
-                .all(|c| *c == hook_command(&exe).unwrap())
+                .all(|c| *c == registered_command(&exe))
         );
         assert_eq!(settings["model"], "keep");
         // 冪等: もう一度統合しても変わらない。
@@ -945,21 +1089,18 @@ mod tests {
     fn setup_registration_keeps_an_existing_own_hook_in_place() {
         let exe = setup_exe();
         // 自分を指す hook（大小・区切りの違いを含む）が先頭にあれば、その位置のまま定義だけを最新にする。
-        let own = hook_command(&exe)
-            .unwrap()
-            .to_uppercase()
-            .replace('/', "\\");
+        let own = legacy_command(&exe).to_uppercase().replace('/', "\\");
         let own = if cfg!(windows) {
             own
         } else {
-            hook_command(&exe).unwrap()
+            legacy_command(&exe)
         };
         let own = own.replace(" HOOK", " hook");
         let mut settings = json!({"hooks":{
             "Stop":[
                 {"hooks":[{"type":"command","command":own.clone(),"timeout":5}]},
                 {"hooks":[{"type":"command","command":"notify"}]},
-                {"hooks":[{"type":"command","command":hook_command(&exe).unwrap()}]}
+                {"hooks":[{"type":"command","command":legacy_command(&exe)}]}
             ],
             "PostToolUse":[
                 {"matcher":"Edit","hooks":[{"type":"command","command":"fmt"}]},
@@ -995,7 +1136,7 @@ mod tests {
             register_for_setup(&path, &exe),
             SetupRegistration::Registered { changed: true }
         );
-        assert_new_registration(&read(&path));
+        assert_new_registration(&read(&path), &exe);
         // 元のファイルが無かったので退避は作らない。
         assert!(
             !path
@@ -1042,7 +1183,7 @@ mod tests {
         );
         let after = read(&path);
         assert_eq!(commands(&after), ["bun other-tool.ts"]);
-        assert_new_registration(&after);
+        assert_new_registration(&after, &exe);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1062,18 +1203,18 @@ mod tests {
                     {"type":"command","command":old_programs},
                     {"type":"command","command":"other-tool"}
                 ]},
-                {"hooks":[{"type":"command","command":hook_command(exe).unwrap()}]},
+                {"hooks":[{"type":"command","command":legacy_command(exe)}]},
                 {"hooks":[{"type":"command","command":"\"C:/scriptura-tools/other.exe\" hook"}]}
             ],
             "PostToolUse":[
-                {"matcher":"Bash","hooks":[{"type":"command","command":hook_command(exe).unwrap(),"if":"Bash(* push*)"}]},
+                {"matcher":"Bash","hooks":[registered_hook(exe, Some("Bash(* push*)"))]},
                 {"matcher":"Edit","hooks":[{"type":"command","command":"fmt"}]}
             ],
             "PostToolUseFailure":[
-                {"matcher":"Bash","hooks":[{"type":"command","command":hook_command(exe).unwrap(),"if":"Bash(* push*)"}]}
+                {"matcher":"Bash","hooks":[registered_hook(exe, Some("Bash(* push*)"))]}
             ],
             "SessionStart":[
-                {"matcher":"startup|resume","hooks":[{"type":"command","command":hook_command(exe).unwrap()}]}
+                {"matcher":"startup|resume","hooks":[{"type":"command","command":legacy_command(exe)}]}
             ]}
         })
     }
@@ -1144,10 +1285,7 @@ mod tests {
         let mut disabled = read(&path);
         disabled["enabledPlugins"]["scriptura@kagayoi"] = json!(false);
         fs::write(&path, serde_json::to_vec(&disabled).unwrap()).unwrap();
-        assert_eq!(
-            refresh_for_setup(&path, &exe),
-            SetupRegistration::Absent
-        );
+        assert_eq!(refresh_for_setup(&path, &exe), SetupRegistration::Absent);
         assert_eq!(read(&path), disabled);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1161,7 +1299,7 @@ mod tests {
             SetupRegistration::Registered { changed: true, .. }
         ));
         let written = read(&path);
-        assert_new_registration(&written);
+        assert_new_registration(&written, &exe);
         assert!(written["hooks"].get("Stop").is_none());
         fs::write(&path, b"{ broken").unwrap();
         assert!(matches!(
@@ -1178,16 +1316,13 @@ mod tests {
         let path = scratch_settings(Some(&json!({"hooks":{"Stop":[
             {"hooks":[{"type":"command","command":"notify"}]}
         ]}})));
-        assert_eq!(
-            refresh_for_setup(&path, &exe),
-            SetupRegistration::Absent
-        );
+        assert_eq!(refresh_for_setup(&path, &exe), SetupRegistration::Absent);
         assert_eq!(commands(&read(&path)), vec!["notify".to_string()]);
         // 自分の hook があれば定義を最新へ直す。
         fs::write(
             &path,
             serde_json::to_vec(&json!({"hooks":{"Stop":[
-                {"hooks":[{"type":"command","command":hook_command(&exe).unwrap(),"timeout":1}]}
+                {"hooks":[{"type":"command","command":legacy_command(&exe),"timeout":1}]}
             ]}}))
             .unwrap(),
         )
@@ -1199,7 +1334,7 @@ mod tests {
         // 旧登録の Stop hook は外れ、新しい登録（PostToolUse・SessionStart）へ移る。
         let after = read(&path);
         assert!(after["hooks"].get("Stop").is_none());
-        assert_new_registration(&after);
+        assert_new_registration(&after, &exe);
         // 移行後はもう一度更新しても書き換えない。
         assert!(matches!(
             refresh_for_setup(&path, &exe),
@@ -1213,14 +1348,14 @@ mod tests {
         let exe = setup_exe();
         let prefix_only = format!("\"{}.old\" hook", exe.to_string_lossy().replace('\\', "/"));
         let original = json!({"hooks":{"Stop":[
-            {"hooks":[{"type":"command","command":hook_command(&exe).unwrap()}]},
+            {"hooks":[{"type":"command","command":legacy_command(&exe)}]},
             {"hooks":[{"type":"command","command":"\"C:/Users/u/AppData/Local/Programs/Scriptura/bin/scriptura.exe\" hook"}]},
             {"hooks":[{"type":"command","command":prefix_only}]},
             {"hooks":[{"type":"command","command":"bun other-tool.ts"}]}
         ],
-        "PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":hook_command(&exe).unwrap(),"if":"Bash(* push*)"}]}],
-        "PostToolUseFailure":[{"matcher":"Bash","hooks":[{"type":"command","command":hook_command(&exe).unwrap(),"if":"Bash(* push*)"}]}],
-        "SessionStart":[{"matcher":"startup|resume","hooks":[{"type":"command","command":hook_command(&exe).unwrap()}]}]
+        "PostToolUse":[{"matcher":"Bash","hooks":[registered_hook(&exe, Some("Bash(* push*)"))]}],
+        "PostToolUseFailure":[{"matcher":"Bash","hooks":[registered_hook(&exe, Some("Bash(* push*)"))]}],
+        "SessionStart":[{"matcher":"startup|resume","hooks":[registered_hook(&exe, None)]}]
         }});
         let mut settings = original.clone();
         // 旧登録の Stop と新しい登録（PostToolUse・SessionStart）の自分の hook を外す。
@@ -1256,7 +1391,7 @@ mod tests {
                 "Stop":[
                     {"hooks":[{"type":"command","command":"bun other-tool.ts"}]},
                     {"matcher":"x","hooks":[
-                        {"type":"command","command":hook_command(exe).unwrap(),"timeout":1800,"async":true},
+                        {"type":"command","command":legacy_command(exe),"timeout":1800,"async":true},
                         {"type":"command","command":"other-tool"}
                     ]}
                 ],
@@ -1291,16 +1426,13 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp"))
         );
-        assert_eq!(
-            commands(&after),
-            ["bun other-tool.ts", "other-tool"]
-        );
+        assert_eq!(commands(&after), ["bun other-tool.ts", "other-tool"]);
         assert_eq!(after["model"], "keep");
         assert_eq!(
             after["hooks"]["Notification"],
             original["hooks"]["Notification"]
         );
-        assert_new_registration(&after);
+        assert_new_registration(&after, &exe);
         // `connect --apply`（merge_hooks）と同じ形になる。
         let mut applied = original.clone();
         merge_hooks(&mut applied, &exe).unwrap();
@@ -1371,7 +1503,7 @@ mod tests {
         };
         // 別のパスを指す Stop hook・前置き付きの記述・チルダ付きは、実行中の本体と一致しないので何もしない。
         for command in [
-            hook_command(&other).unwrap(),
+            legacy_command(&other),
             format!("env {} hook", exe.to_string_lossy().replace('\\', "/")),
             "~/bin/scriptura hook".to_string(),
         ] {
@@ -1391,16 +1523,16 @@ mod tests {
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
         // Stop hook が 2 本（旧版・別導入が先）でも、実行中の本体を指すものがあれば、実行中のパスで登録し直す。
-        let value = stop(&[hook_command(&other).unwrap(), hook_command(&exe).unwrap()]);
+        let value = stop(&[legacy_command(&other), legacy_command(&exe)]);
         let path = scratch_settings(Some(&value));
         assert!(migrate_old_stop_registration_at(&path, &exe).is_some());
         let after = read(&path);
         assert!(after["hooks"].get("Stop").is_none());
-        assert_new_registration(&after);
+        assert_new_registration(&after, &exe);
         assert!(
             scriptura_commands(&after)
                 .iter()
-                .all(|c| *c == hook_command(&exe).unwrap())
+                .all(|c| *c == registered_command(&exe))
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1414,10 +1546,7 @@ mod tests {
         assert!(migrate_old_stop_registration_at(&path, &exe).is_some());
         let after = read(&path);
         // 新しい登録は足さず、Scriptura の hook だけを外す。
-        assert_eq!(
-            commands(&after),
-            ["bun other-tool.ts", "other-tool"]
-        );
+        assert_eq!(commands(&after), ["bun other-tool.ts", "other-tool"]);
         assert!(after["hooks"].get("PostToolUse").is_none());
         assert!(after["hooks"].get("SessionStart").is_none());
         assert_eq!(after["enabledPlugins"], original["enabledPlugins"]);
@@ -1453,5 +1582,172 @@ mod tests {
         assert!(!plugin_enabled(
             &json!({"enabledPlugins":{"scriptura-x@m":true}})
         ));
+    }
+
+    #[test]
+    fn setup_refresh_rewrites_an_incomplete_legacy_hook_into_the_registered_form() {
+        let exe = setup_exe();
+        let legacy = |extra: Value| {
+            let mut hook = json!({"type":"command","command":legacy_command(&exe)});
+            hook["if"] = extra;
+            hook
+        };
+        let path = scratch_settings(Some(&json!({"hooks":{
+            "PostToolUse":[
+                {"matcher":"Edit","hooks":[{"type":"command","command":"fmt"}]},
+                {"matcher":"Bash","hooks":[legacy(json!("Bash(* push*)"))]},
+                {"matcher":"Edit","hooks":[{"type":"command","command":"lint"}]}
+            ]
+        }})));
+        assert!(matches!(
+            refresh_for_setup(&path, &exe),
+            SetupRegistration::Registered { changed: true, .. }
+        ));
+        let after = read(&path);
+        let post = after["hooks"]["PostToolUse"].as_array().unwrap();
+        // 旧 hook の位置へこの OS の形が入り、他ツールの hook の並びは変わらない。
+        assert_eq!(post.len(), 2 + PUSH_RULES.len());
+        assert_eq!(post[0]["hooks"][0]["command"], "fmt");
+        assert_eq!(post[1]["matcher"], "Bash");
+        assert_registered(&post[1]["hooks"][0], &exe);
+        assert_eq!(post[3]["hooks"][0]["command"], "lint");
+        if cfg!(windows) {
+            assert!(
+                event_commands(&after, "PostToolUse")
+                    .iter()
+                    .all(|c| !c.ends_with(" hook"))
+            );
+        }
+        assert_new_registration(
+            &{
+                let mut only = after.clone();
+                let list = only["hooks"]["PostToolUse"].as_array_mut().unwrap();
+                list.retain(|e| e["matcher"] != "Edit");
+                only
+            },
+            &exe,
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_shell_form_is_replaced_only_on_windows() {
+        let exe = setup_exe();
+        let mut settings = json!({"hooks":{}});
+        for (event, entries) in desired_groups_as(&exe, HookForm::Shell).unwrap() {
+            settings["hooks"][event] = json!(entries);
+        }
+        let path = scratch_settings(Some(&settings));
+        let before = fs::read(&path).unwrap();
+        let result = refresh_for_setup(&path, &exe);
+        if cfg!(windows) {
+            assert_eq!(result, SetupRegistration::Registered { changed: true });
+            assert_new_registration(&read(&path), &exe);
+            assert!(
+                event_commands(&read(&path), "PostToolUse")
+                    .iter()
+                    .all(|c| !c.ends_with(" hook"))
+            );
+        } else {
+            assert_eq!(result, SetupRegistration::Registered { changed: false });
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn remove_drops_both_shell_and_exec_forms() {
+        let mut settings = json!({"hooks":{"PostToolUse":[
+            {"hooks":[{"type":"command","command":"\"C:/app/scriptura.exe\" hook"}]},
+            {"hooks":[{"type":"command","command":"C:/app/scriptura.exe","args":["hook"]}]},
+            {"hooks":[{"type":"command","command":"C:/app/scriptura.exe","args":["status"]}]},
+            {"hooks":[{"type":"command","command":"C:/app/other.exe","args":["hook"]}]}
+        ]}});
+        assert_eq!(remove_hooks(&mut settings).unwrap(), 2);
+        let left = settings["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0]["hooks"][0]["args"], json!(["status"]));
+        assert_eq!(left[1]["hooks"][0]["command"], "C:/app/other.exe");
+    }
+
+    /// ファイルへのシンボリックリンクを作る。作れない環境（権限なし）では false。
+    fn make_file_link(link: &Path, target: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    fn temporary_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_settings_keeps_a_symlink_and_writes_its_target() {
+        let original = json!({"model":"keep"});
+        let real = scratch_settings(Some(&original));
+        let link = real.with_file_name("link.json");
+        if !make_file_link(&link, &real) {
+            return;
+        }
+        let mut next = original.clone();
+        next["added"] = json!(true);
+        write_settings(&link, &original, &next).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(read(&real), next);
+        assert_eq!(read(&link), next);
+        assert!(temporary_files(real.parent().unwrap()).is_empty());
+        let _ = fs::remove_dir_all(real.parent().unwrap());
+    }
+
+    #[test]
+    fn write_settings_refuses_a_dangling_link() {
+        let dir = scratch_settings(None);
+        let link = dir.with_file_name("link.json");
+        if !make_file_link(&link, &dir.with_file_name("missing.json")) {
+            return;
+        }
+        let original = json!({});
+        let error = write_settings(&link, &original, &json!({"a":1})).unwrap_err();
+        assert_eq!(error, crate::t!("connect.settings_link_unresolved"));
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dir.with_file_name("missing.json").exists());
+        assert!(temporary_files(dir.parent().unwrap()).is_empty());
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn write_settings_refuses_when_the_file_changed_after_reading() {
+        let read_at_first = json!({"model":"old"});
+        let path = scratch_settings(Some(&read_at_first));
+        // 読んだあとに他のプロセスが書き換えた。
+        let changed = json!({"model":"changed-by-someone-else"});
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let error = write_settings(&path, &read_at_first, &json!({"model":"mine"})).unwrap_err();
+        assert_eq!(error, crate::t!("connect.settings_changed"));
+        assert_eq!(read(&path), changed);
+        assert!(temporary_files(path.parent().unwrap()).is_empty());
+        // 拒否したときは退避も作らない。
+        assert!(
+            !path
+                .with_file_name("settings.json.scriptura-backup")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

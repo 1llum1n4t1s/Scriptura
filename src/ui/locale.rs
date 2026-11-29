@@ -93,24 +93,72 @@ pub fn accept_language(headers: &HeaderMap) -> Option<Language> {
     best.map(|(language, _)| language)
 }
 
+tokio::task_local! {
+    /// 描画する GET 画面のパスとクエリ（言語の選択欄の hidden `back` に出す）。
+    static PAGE: Option<String>;
+}
+
+/// 戻り先として安全なパスだけを通す（`/` で始まり、`//`・`\`・制御文字・2048 バイト超を含まない）。
+fn safe_back(raw: &str) -> Option<&str> {
+    let ok = raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.contains('\\')
+        && !raw.chars().any(char::is_control)
+        && raw.len() <= 2048;
+    ok.then_some(raw)
+}
+
+/// 戻り先に使える画面か。GET の画面だけで、`/auth`（鍵がクエリに載る）・`/activity`・`/assets/` は除く。
+fn page_of(req: &Request) -> Option<String> {
+    if req.method() != axum::http::Method::GET {
+        return None;
+    }
+    let path = req.uri().path();
+    if ["/auth", "/activity", "/assets/"]
+        .iter()
+        .any(|p| path.starts_with(p))
+    {
+        return None;
+    }
+    req.uri()
+        .path_and_query()
+        .and_then(|pq| safe_back(pq.as_str()))
+        .map(str::to_string)
+}
+
+/// 現在の要求が GET 画面なら、そのパスとクエリ（テンプレートの hidden `back` 用）。
+pub fn current_page() -> Option<String> {
+    PAGE.try_with(Clone::clone).ok().flatten()
+}
+
+/// spawn_blocking など task-local が引き継がれない処理へ、同じ画面のパスを渡す。
+pub(crate) fn scoped_page<R>(page: Option<String>, f: impl FnOnce() -> R) -> R {
+    PAGE.sync_scope(page, f)
+}
+
 /// 表示言語のミドルウェア。guard より外側に置き、拒否ページ（401・403）も同じ言語にする。
 pub async fn localize(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let detected = detect(req.headers(), state.port());
-    let fut = CURRENT.scope(detected, next.run(req));
+    let page = page_of(&req);
+    let fut = PAGE.scope(page, CURRENT.scope(detected, next.run(req)));
     locale::scope_request(detected.language, fut).await
 }
 
 /// `POST /language`。言語の明示選択を Cookie に保存して、元の画面へ戻す。
-/// `language` は対応言語のタグか `auto`（Cookie を消して自動判定へ戻す）。戻り先は Referer のうち
-/// この画面自身のオリジン（`http://127.0.0.1:<port>` など）から始まるものの、パス以降だけ
-/// （別サイトや `//host` へは飛ばさない。取れなければ概要へ戻す）。
+/// `language` は対応言語のタグか `auto`（Cookie を消して自動判定へ戻す）。戻り先はフォームの `back`
+/// （選択欄を描いた GET 画面のパスとクエリ）。安全なパスでなければ（別サイトや `//host` を含む）
+/// 概要へ戻す。
 pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
     let form = req
         .extensions()
         .get::<FormData>()
         .cloned()
         .unwrap_or_default();
-    let back = back_path(&state, req.headers());
+    let back = form
+        .get("back")
+        .and_then(safe_back)
+        .unwrap_or("/")
+        .to_string();
     let name = cookie_name(state.port());
     let cookie = match form.get("language") {
         Some("auto") => format!("{name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
@@ -128,20 +176,4 @@ pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
-}
-
-/// 言語を切り替えた後の戻り先（Referer が同一オリジンなら、そのパスとクエリ。それ以外は `/`）。
-fn back_path(state: &AppState, headers: &HeaderMap) -> String {
-    headers
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|referer| {
-            state
-                .origins
-                .iter()
-                .find_map(|origin| referer.strip_prefix(origin.as_str()))
-        })
-        .filter(|rest| rest.starts_with('/') && !rest.starts_with("//") && !rest.contains('\\'))
-        .unwrap_or("/")
-        .to_string()
 }

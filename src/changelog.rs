@@ -3,7 +3,7 @@
 //! # 役割
 //! - **リリース済みエントリ不変の検査**（`released_entries_error`。純粋関数）: worker の保守前後で、
 //!   `Unreleased` 以外の版の節が 1 バイトも変わっていないことを Rust が確かめる。違反した変更は
-//!   commit せず（phase は `ready` のまま）に止める。
+//!   commit せず、worker の出力を破棄して完了する（phase は `complete`）。
 //!   どちらも上限超過（`kinds::limit_error`）と同じ経路・同じ扱いで、権限モードに関係なく通る。
 //! - **履歴の収集**（`prompt_parts`）: restricted の worker は `git log` を実行できないので、
 //!   CHANGELOG を最後に変更したコミット（起点）から今回 push までのコミット件名・変更パス・範囲内のタグを
@@ -25,7 +25,7 @@
 //! 場合も範囲に含めるため（`base..rev` だとそのタグは永久に promote されない）。
 //! 起点より前のタグは見ないので、「古いタグの節が無いだけで毎 push 期限到来」にはならない。
 //! 3 か所（`timing::release_due_in_repo`、`prompt_parts`、`check_released_entries`）は必ず
-//! `range_tags` を通し、判定がずれないようにする（ずれると push モードが `ready` のまま止まり続ける）。
+//! `range_tags` を通し、判定がずれないようにする（ずれると promote した節が毎回違反になり、出力を破棄し続ける）。
 //!
 //! # 注意
 //! - 節の分割は「フェンス付きコードブロックの外にある `## ` 行」（先頭 3 文字までのインデント可）。
@@ -219,14 +219,83 @@ pub fn heading_version(heading: &str) -> Option<String> {
     (!version.is_empty()).then(|| version.to_string())
 }
 
+/// 語が「版らしい」か: 先頭の `v`/`V` を 1 つ除いた後が `数字(.数字)+` で始まり、その後ろが空か
+/// `-` / `+` で始まる（`1.2.0`、`v1.2.0-beta`。`2026-01-01` や `v12` は違う）。
+fn is_version_like(word: &str) -> bool {
+    let rest = word.strip_prefix(['v', 'V']).unwrap_or(word);
+    let mut groups = 0usize;
+    let mut tail = rest;
+    loop {
+        let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return false;
+        }
+        groups += 1;
+        tail = &tail[digits..];
+        match tail.strip_prefix('.') {
+            Some(next) if next.starts_with(|c: char| c.is_ascii_digit()) => tail = next,
+            _ => break,
+        }
+    }
+    groups >= 2 && (tail.is_empty() || tail.starts_with(['-', '+']))
+}
+
+/// 版の照合に使う見出しの候補（最大 2 件、重複なし）。
+///
+/// 1. `heading_version` の値（角括弧の中身、または最初の語）。
+/// 2. 角括弧があればその中身、なければ見出しの本文を空白で区切り、各語の前後の括弧・句読点を除いた語
+///    （英数字を含まない語は捨てる）の先頭 2 語のうち、最初の版らしい語（`is_version_like`）。
+///    `## Version 1.2.0`・`## 2026-01-01 (v1.2.0)` などの既存書式に合わせた節をタグと対応付けるため。
+///    最初の語が未リリースの名前（`未リリース 1.2.0` など）なら取らない。
+pub fn heading_versions(heading: &str) -> Vec<String> {
+    const TRIM: &[char] = &[
+        '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '"', '\'', '（', '）', '【', '】',
+        '「', '」', '、', '，',
+    ];
+    let Some(first) = heading_version(heading) else {
+        return Vec::new();
+    };
+    let rest = heading
+        .trim_start_matches(' ')
+        .strip_prefix("## ")
+        .unwrap_or("")
+        .trim();
+    let target = rest
+        .strip_prefix('[')
+        .and_then(|r| r.split_once(']'))
+        .map_or(rest, |(inner, _)| inner);
+    let words: Vec<&str> = target
+        .split_whitespace()
+        .map(|w| w.trim_matches(TRIM))
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .collect();
+    let mut out = vec![first];
+    if words.first().is_some_and(|w| is_unreleased_name(w)) {
+        return out;
+    }
+    if let Some(word) = words.iter().take(2).find(|w| is_version_like(w))
+        && *word != out[0]
+    {
+        out.push(word.to_string());
+    }
+    out
+}
+
 /// 版の名前がタグに対応するか（タグ名そのもの、またはタグ名から先頭の `v`/`V` を除いたもの）。
+/// 版の側も、直後が数字の先頭の `v`/`V` を 1 つ除いた形で比べる（タグ `1.2.0` と `## [v1.2.0]`）。
 /// タグ glob の固定接頭辞（`release-*` の `release-` など）も考慮するときは `version_matches_tag_for`。
 pub fn version_matches_tag(version: &str, tag: &str) -> bool {
     let bare = tag
         .strip_prefix('v')
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag);
-    version == tag || version == bare
+    let version_bare = version
+        .strip_prefix(['v', 'V'])
+        .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(version);
+    [version, version_bare]
+        .iter()
+        .any(|v| *v == tag || *v == bare)
 }
 
 /// タグ glob の固定接頭辞（最初のメタ文字 `* ? [ {` と `\` より前の部分）。`v*` → `v`、
@@ -263,6 +332,8 @@ pub fn version_matches_tag_for(version: &str, tag: &str, glob: &str) -> bool {
 /// CHANGELOG を節に分割する（改行は LF に揃えてから）。
 pub fn parse(text: &str) -> Parsed {
     let text = normalize(text);
+    // 先頭の UTF-8 BOM は 1 行目の見出しの認識を妨げるので除く。
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let mut parsed = Parsed::default();
     let mut fence: Option<char> = None;
     for line in text.split('\n') {
@@ -311,7 +382,7 @@ pub fn has_version_section_for(text: &str, tag: &str, glob: &str) -> bool {
         .sections
         .iter()
         .filter(|s| !s.is_unreleased())
-        .filter_map(Section::version)
+        .flat_map(|s| heading_versions(&s.heading))
         .any(|v| version_matches_tag_for(&v, tag, glob))
 }
 
@@ -426,10 +497,10 @@ pub fn released_entries_error_for(
         if matched[index] || section.is_unreleased() {
             continue;
         }
-        let allowed = section.version().is_some_and(|v| {
+        let allowed = heading_versions(&section.heading).iter().any(|v| {
             allowed_tags
                 .iter()
-                .any(|t| version_matches_tag_for(&v, t, glob))
+                .any(|t| version_matches_tag_for(v, t, glob))
         });
         if !allowed {
             problems.push(crate::t!("changelog.section_added", number = index + 1));

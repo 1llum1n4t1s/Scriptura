@@ -118,8 +118,14 @@ pub struct ResolvedKind {
     /// changelog 種類のときだけ Some。
     pub changelog: Option<ResolvedChangelog>,
     /// 上限を超える詳細を移してよい分割先ディレクトリ（リポジトリルート相対・`/` 区切り）。
-    /// 上限（`max_chars` / `max_bytes`）を設定した CHANGELOG 以外の種類だけが持ち、既定は `docs/<id>`。
+    /// 上限（`max_chars` / `max_bytes`）を設定し、分割を許した CHANGELOG 以外の種類だけが持ち、既定は `docs/<id>`。
     pub split_dir: Option<String>,
+    /// 分割を許すか（`allow_split`。省略時は README・CHANGELOG 以外で true。CHANGELOG は常に false）。
+    pub allow_split: bool,
+    /// 分割を許さない種類の統合元ディレクトリ（既存の分割ファイルを親文書へ統合する）。CHANGELOG 以外で
+    /// `allow_split` が false のときだけ持つ。明示の `split_dir` があればそれ、無ければ `docs/<id>`
+    /// （既定は機密パターン・他の種類と重なるときは持たない）。上限の有無には関係しない。
+    pub merge_dir: Option<String>,
 }
 
 impl ResolvedKind {
@@ -136,7 +142,15 @@ pub fn builtin_kind(document: &Document) -> Option<ResolvedKind> {
         Document::Changelog => (TemplateSpec::Builtin, Some(ResolvedChangelog::default())),
         Document::Custom(_) => return None,
     };
-    Some(blank_kind(document, template, changelog))
+    let mut kind = blank_kind(document, template, changelog);
+    // 分割しない組み込み（README）の統合元は、設定が無くても既定の `docs/<id>`（既定の機密パターンに
+    // 当たるときは持たない）。設定から解決した結果（`resolve_kind`）と同じにする。
+    if !kind.allow_split && kind.document != Document::Changelog {
+        let dir = default_split_dir(kind.id());
+        let sensitive = sensitive_matcher(&config::effective_exclude(&[]));
+        kind.merge_dir = (!is_sensitive(&sensitive, &format!("{dir}/x.md"))).then_some(dir);
+    }
+    Some(kind)
 }
 
 /// 既定値だけの種類を作る（組み込み・カスタム共通の土台）。
@@ -162,6 +176,8 @@ fn blank_kind(
         timing: ResolvedTiming::default(),
         changelog,
         split_dir: None,
+        allow_split: !matches!(document, Document::Readme | Document::Changelog),
+        merge_dir: None,
     }
 }
 
@@ -198,11 +214,26 @@ fn split_dir_conflicts(config: &Config, id: &str, dir: &str) -> bool {
 /// `docs/<id>`。ただし既定は、他の種類の対象・分割先や機密パターンと重なるときは持たない
 /// （明示した値の衝突は設定の検証が拒否する）。
 fn resolve_split_dir(config: &Config, kind: &ResolvedKind) -> Option<String> {
-    if kind.document == Document::Changelog
+    if !kind.allow_split
+        || kind.document == Document::Changelog
         || (kind.max_chars.is_none() && kind.max_bytes.is_none())
     {
         return None;
     }
+    explicit_or_default_dir(config, kind)
+}
+
+/// 分割を許さない種類の統合元。CHANGELOG 以外で `allow_split` が false のときだけ持つ。
+/// 明示（`split_dir`）が無ければ `docs/<id>`（既定は分割先と同じ判定で、重なるときは持たない）。
+fn resolve_merge_dir(config: &Config, kind: &ResolvedKind) -> Option<String> {
+    if kind.allow_split || kind.document == Document::Changelog {
+        return None;
+    }
+    explicit_or_default_dir(config, kind)
+}
+
+/// 明示の `split_dir`、無ければ既定の `docs/<id>`（機密パターン・他の種類と重なるときは None）。
+fn explicit_or_default_dir(config: &Config, kind: &ResolvedKind) -> Option<String> {
     if let Some(dir) = config
         .kinds
         .get(kind.id())
@@ -254,6 +285,11 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
         }
         kind.language = s.language.clone().or(kind.language);
         kind.required_headings = s.required_headings.clone();
+        if let Some(v) = s.allow_split
+            && kind.document != Document::Changelog
+        {
+            kind.allow_split = v;
+        }
         if let Some(t) = &s.timing {
             kind.timing = ResolvedTiming {
                 when: t.when.unwrap_or(kind.timing.when),
@@ -292,6 +328,7 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
         kind.language = global_language;
     }
     kind.split_dir = resolve_split_dir(config, &kind);
+    kind.merge_dir = resolve_merge_dir(config, &kind);
     Some(kind)
 }
 
@@ -778,6 +815,12 @@ pub fn validate_kinds(config: &Config) -> Result<(), String> {
         if let Some(dir) = &s.split_dir {
             validate_split_dir(config, id, &format!("{at}.split_dir"), dir, &sensitive)?;
         }
+        if s.allow_split.is_some() && id == "changelog" {
+            return Err(crate::t!(
+                "kinds.allow_split_changelog",
+                field = format!("{at}.allow_split")
+            ));
+        }
         if let Some(t) = &s.timing {
             validate_timing(id, t)?;
         }
@@ -965,21 +1008,39 @@ pub fn plan_documents(
 /// 呼び出し側が保守 1 回ごとに新しく作り、worker の実行などをまたいで持ち越さない。
 #[derive(Default)]
 pub struct SplitMemo {
-    by_kind: BTreeMap<String, Vec<String>>,
+    /// 種類 → (候補, 凍結した統合元)。
+    by_kind: BTreeMap<String, (Vec<String>, Vec<String>)>,
 }
 
 impl SplitMemo {
     pub fn candidates(&mut self, root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+        self.lookup(root, scope, kind).0
+    }
+
+    /// AGENTS の合計が 30,000 バイト未満に収まらない（または測れない）ため、今回は統合しない統合元
+    /// （空なら凍結していない）。凍結した統合元は候補（`candidates`）に入らない。
+    pub fn merge_frozen(&mut self, root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+        self.lookup(root, scope, kind).1
+    }
+
+    fn lookup(
+        &mut self,
+        root: &Path,
+        scope: &Scope,
+        kind: &ResolvedKind,
+    ) -> (Vec<String>, Vec<String>) {
         if let Some(found) = self.by_kind.get(kind.id()) {
             return found.clone();
         }
         let mut complete = true;
-        let found = split_candidates_checked(root, scope, kind, &mut complete);
+        let mut frozen = Vec::new();
+        let found = split_candidates_checked(root, scope, kind, &mut complete, &mut frozen);
         // 取得に失敗した結果（空候補）は保持しない。
         if complete {
-            self.by_kind.insert(kind.id().to_string(), found.clone());
+            self.by_kind
+                .insert(kind.id().to_string(), (found.clone(), frozen.clone()));
         }
-        found
+        (found, frozen)
     }
 }
 
@@ -1288,19 +1349,67 @@ fn added_names(grant: &SplitGrant, allowed: &[String], names: Vec<String>) -> Ve
 
 /// 種類の分割先に既にある、worker が編集してよいファイル（リポジトリルート相対）。分割先の直下に追跡されて
 /// いる安全な名前の `*.md` を `MAX_SPLIT_FILES` 件まで。分割先が無い種類・リンクなどの危険な実体は含めない。
+/// 分割を許さない種類では、統合元（`merge_dir`）の同じ条件のファイルを候補にする（AGENTS で合計が
+/// 30,000 バイト未満に収まらない見込みなら凍結して含めない。`merge_frozen`）。
 pub fn split_candidates(root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
-    split_candidates_checked(root, scope, kind, &mut true)
+    split_candidates_checked(root, scope, kind, &mut true, &mut Vec::new())
+}
+
+/// AGENTS の統合元のうち、凍結したもの（空なら凍結していない）。`SplitMemo::merge_frozen` と同じ。
+pub fn merge_frozen(root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+    let mut frozen = Vec::new();
+    split_candidates_checked(root, scope, kind, &mut true, &mut frozen);
+    frozen
+}
+
+/// AGENTS の統合元を候補に入れると、scope 内の全 AGENTS 文書と統合元の合計が `AGENTS_MAX_BYTES` を超えるか
+/// （どれかの大きさを測れないときも true。fail-closed）。
+fn agents_merge_would_exceed(root: &Path, scope: &Scope, merge: &[String]) -> bool {
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut total: u64 = 0;
+    let paths = scope
+        .agents
+        .iter()
+        .chain(&scope.size_only)
+        .cloned()
+        .chain(merge.iter().map(|m| root.join(m)));
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) => total = total.saturating_add(m.len()),
+            Err(_) => return true,
+        }
+    }
+    total > AGENTS_MAX_BYTES
 }
 
 /// `split_candidates` と同じ。追跡ファイルの取得（`git ls-files`）に失敗したときは `*complete` を false にする
-/// （`SplitMemo` は失敗した結果を保持せず、次の問い合わせで取り直す）。
+/// （`SplitMemo` は失敗した結果を保持せず、次の問い合わせで取り直す）。AGENTS の統合元を凍結したときは
+/// 候補を空にし、`*frozen` にその統合元を入れる。
 fn split_candidates_checked(
     root: &Path,
-    _scope: &Scope,
+    scope: &Scope,
     kind: &ResolvedKind,
     complete: &mut bool,
+    frozen: &mut Vec<String>,
 ) -> Vec<String> {
-    let Some(dir) = &kind.split_dir else {
+    let found = dir_candidates(root, kind, complete);
+    if kind.split_dir.is_none()
+        && kind.document == Document::Agents
+        && !found.is_empty()
+        && agents_merge_would_exceed(root, scope, &found)
+    {
+        *frozen = found;
+        return Vec::new();
+    }
+    found
+}
+
+/// 分割先（無ければ統合元）の直下に追跡されている安全な名前の `*.md`（`MAX_SPLIT_FILES` 件まで）。
+fn dir_candidates(root: &Path, kind: &ResolvedKind, complete: &mut bool) -> Vec<String> {
+    let Some(dir) = kind.split_dir.as_ref().or(kind.merge_dir.as_ref()) else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -1335,7 +1444,9 @@ fn split_candidates_checked(
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !windows_reserved(rest)
             && !rest.ends_with('.');
+        // 統合元（分割先を持たない種類）では、他の種類の組み込み文書の名前を候補にしない。
         if safe
+            && (kind.split_dir.is_some() || merge_name_ok(rest))
             && matches!(path_state(root, &name), PathState::File)
             && out.len() < MAX_SPLIT_FILES
             && seen.insert(name.to_ascii_lowercase())
@@ -1375,7 +1486,25 @@ pub fn kind_of_path<'a>(kinds: &'a [ResolvedKind], rel: &str) -> Option<&'a Reso
 
 /// 相対パス（小文字・`/` 区切り）が、種類の分割先の直下にある Markdown か。
 pub fn is_split_child(kind: &ResolvedKind, lower_rel: &str) -> bool {
-    kind.split_dir.as_deref().is_some_and(|d| {
+    dir_child(kind.split_dir.as_deref(), lower_rel)
+}
+
+/// 相対パス（小文字・`/` 区切り）が、種類の統合元（`merge_dir`）の直下にある Markdown か。
+/// 組み込みの対象名（AGENTS・AGENTS.override・DESIGN・README・CHANGELOG）の文書は、別の種類の文書なので
+/// 統合元の子に数えない。統合元の候補・`Merging` 行・検査・削除はすべてこの判定を通る。
+pub fn is_merge_child(kind: &ResolvedKind, lower_rel: &str) -> bool {
+    dir_child(kind.merge_dir.as_deref(), lower_rel) && merge_name_ok(lower_rel)
+}
+
+/// 統合元の直下のファイル名（小文字でなくてもよい）が、他の種類の組み込み文書の名前でないか。
+fn merge_name_ok(rel: &str) -> bool {
+    let file = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    let stem = file.strip_suffix(".md").unwrap_or(&file);
+    stem != "agents.override" && !SPLIT_RESERVED_STEMS.contains(&stem)
+}
+
+fn dir_child(dir: Option<&str>, lower_rel: &str) -> bool {
+    dir.is_some_and(|d| {
         lower_rel
             .strip_prefix(&format!("{}/", d.to_ascii_lowercase()))
             .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".md"))
@@ -1492,6 +1621,7 @@ pub fn load_templates(
 /// `wanted` が `#` 始まり（`## 概要`）なら階層も一致を要求し、見出し文字列だけ（`概要`）なら階層は問わない。
 /// 見出しの末尾の閉じ `#` は無視する。比較は前後の空白を除いた完全一致（大文字小文字は区別）。
 pub fn has_heading(text: &str, wanted: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let wanted = wanted.trim();
     let hashes = wanted.chars().take_while(|c| *c == '#').count();
     let (level, want_text) = if hashes > 0 && wanted[hashes..].starts_with([' ', '\t']) {
@@ -1569,6 +1699,18 @@ pub enum Violation {
         path: String,
         file: String,
     },
+    /// 分割を許さない種類の統合元 `file` に中身（空白・BOM 以外）が残っている。`path` は統合先の親文書。
+    UnmergedSplitFile {
+        name: String,
+        path: String,
+        file: String,
+    },
+    /// 統合元 `file` は消えた（または空になった）が、文書 `path` にその案内が残っている。
+    StaleMergeLink {
+        name: String,
+        path: String,
+        file: String,
+    },
     /// 状態・読み取りを確認できない、UTF-8 ではない（検査不能。fail-closed）。
     Unverifiable { path: String, why: &'static str },
 }
@@ -1624,6 +1766,18 @@ impl Violation {
                     file = file
                 )
             }
+            Violation::UnmergedSplitFile { name, path, file } => crate::t!(
+                "kinds.limit_unmerged_split",
+                name = name,
+                path = path,
+                file = file
+            ),
+            Violation::StaleMergeLink { name, path, file } => crate::t!(
+                "kinds.limit_stale_merge_link",
+                name = name,
+                path = path,
+                file = file
+            ),
             Violation::Unverifiable { path, why } => match *why {
                 "stat" => crate::t!("kinds.limit_stat", path = path),
                 "read" => crate::t!("kinds.limit_read", path = path),
@@ -1730,7 +1884,84 @@ pub fn check_documents(root: &Path, kinds: &[ResolvedKind], files: &[String]) ->
         }
     }
     problems.extend(check_split_links(root, kinds, files));
+    problems.extend(
+        kinds
+            .iter()
+            .filter(|k| k.merge_dir.is_some())
+            .flat_map(|kind| merge_problems(root, kinds, kind, files)),
+    );
     problems
+}
+
+/// 本文が空か。先頭の BOM 1 つを除いた残りが UTF-8 の空白だけのとき真（検査側と削除側で共通）。
+pub fn is_blank(data: &[u8]) -> bool {
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    std::str::from_utf8(data).is_ok_and(|t| t.trim().is_empty())
+}
+
+/// 統合元の保守後検査（1 種類分）。`files` にある統合元のうち、中身が残るものは `UnmergedSplitFile`
+/// （宛先は `files` の中で最も浅い同じ種類の親文書。無ければ直せないので検査しない）。無い・空になった
+/// ものは、`files` にある同じ種類の文書に案内が残っていれば `StaleMergeLink`。
+fn merge_problems(
+    root: &Path,
+    kinds: &[ResolvedKind],
+    kind: &ResolvedKind,
+    files: &[String],
+) -> Vec<Violation> {
+    let parents: Vec<&String> = files
+        .iter()
+        .filter(|f| {
+            !is_merge_child(kind, &f.to_lowercase())
+                && kind_of_path(kinds, f).is_some_and(|k| k.id() == kind.id())
+        })
+        .collect();
+    let Some(dest) = parents
+        .iter()
+        .filter(|f| !f.to_lowercase().ends_with("agents.override.md"))
+        .min_by_key(|f| (f.matches('/').count(), f.len()))
+    else {
+        return Vec::new();
+    };
+    let name = kind.document.name().to_string();
+    let mut texts: Option<Vec<(&String, String)>> = None;
+    let mut out = Vec::new();
+    for file in files
+        .iter()
+        .filter(|f| is_merge_child(kind, &f.to_lowercase()))
+    {
+        let filled = match fs::symlink_metadata(root.join(file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(m) if m.is_file() && !crate::maintenance::linked(&m) => {
+                fs::read(root.join(file)).map_or(true, |d| !is_blank(&d))
+            }
+            // 読めない・通常ファイルでないものは、統合が済んでいない側に倒す。
+            _ => true,
+        };
+        if filled {
+            out.push(Violation::UnmergedSplitFile {
+                name: name.clone(),
+                path: (*dest).clone(),
+                file: file.clone(),
+            });
+            continue;
+        }
+        let texts = texts.get_or_insert_with(|| {
+            parents
+                .iter()
+                .filter_map(|p| Some((*p, read_plain_text_normalized(root, p)?)))
+                .collect()
+        });
+        for (parent, text) in texts.iter() {
+            if links_to_split_file(parent, text, file) {
+                out.push(Violation::StaleMergeLink {
+                    name: name.clone(),
+                    path: (*parent).clone(),
+                    file: file.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// 通常ファイル（リンクでない）か。中身は読まない。
@@ -2068,6 +2299,18 @@ pub fn fixup_prompt(
                     ),
                 )
             }
+            Violation::UnmergedSplitFile { path, file, .. } => (
+                path,
+                format!(
+                    "- {file}: splitting is turned off for this kind, but this file still has content. Move its content into {path} (or the document that points to it) at the place of that pointer, rewrite relative links and image paths in the moved part so they resolve from that document's folder, and remove the pointer to `{file}`. Then make `{file}` completely empty (zero bytes); the program deletes it. Do not delete, rename or create files there yourself, and never empty it before its content is in the document."
+                ),
+            ),
+            Violation::StaleMergeLink { path, file, .. } => (
+                path,
+                format!(
+                    "- {path}: it still links to `{file}`, which has been merged into the document and is removed. Remove that link or point it to the merged section instead."
+                ),
+            ),
             Violation::Unverifiable { .. } => continue,
         };
         lines.push(line);
@@ -2075,11 +2318,17 @@ pub fn fixup_prompt(
             if kind.document == Document::Changelog {
                 note("Only the Unreleased section of the CHANGELOG may change; never edit released version sections.".into());
             }
+            let over = matches!(v, Violation::MaxChars { .. } | Violation::MaxBytes { .. });
             if let Some(dir) = &kind.split_dir
-                && matches!(v, Violation::MaxChars { .. } | Violation::MaxBytes { .. })
+                && over
             {
                 note(format!(
                     "Start by splitting right away, without trimming first: move detail into files under `{dir}/` that are in the editable paths below or that you are allowed to create (see the end), one topic per file, and decide what to condense or drop only while splitting, leaving a one- or two-sentence summary and a relative link in the main document."
+                ));
+            } else if over && kind.document != Document::Changelog {
+                note(format!(
+                    "{} is not split into other files: condense it within the document instead of moving content out.",
+                    display_name(kind)
                 ));
             }
         }
@@ -2110,6 +2359,36 @@ fn split_creation_sentence(dir: &str, count: usize) -> String {
             "You may also create at most {count} new files directly under `{dir}/` (no subfolders)."
         )
     }
+}
+
+/// 分割を許さない種類の `Merging` 行（worker が読む文なので英語に固定）。統合元が無ければ None。
+/// AGENTS で凍結したときは「今回は変更しない」の行にする。
+fn merging_line(
+    root: &Path,
+    scope: &Scope,
+    kind: &ResolvedKind,
+    memo: &mut SplitMemo,
+) -> Option<String> {
+    let frozen = memo.merge_frozen(root, scope, kind);
+    if !frozen.is_empty() {
+        return Some(format!(
+            "- Merging: splitting is turned off for this kind, but merging {} into the AGENTS files would bring them to 30000 bytes or more, so do not change these files this time.",
+            frozen.join(", ")
+        ));
+    }
+    let files = memo.candidates(root, scope, kind);
+    if files.is_empty() {
+        return None;
+    }
+    let limit = if kind.max_chars.is_some() || kind.max_bytes.is_some() {
+        " If the document would exceed its limit, condense within the document instead of splitting."
+    } else {
+        ""
+    };
+    Some(format!(
+        "- Merging: splitting is turned off for this kind, so merge these files back into this kind's documents: {}. Merge only files that are in the editable paths, together with the document. Move each file's content into the document that points to it (or, if none does, the one closest to the repository root) at the place of that pointer, rewrite relative links and image paths in the moved part so they resolve from that document's folder, and remove the pointer to the merged file. Then make each merged file completely empty (zero bytes); the program deletes them. Do not delete, rename or create files there yourself. Never empty a file before its content is in the document.{limit}",
+        files.join(", ")
+    ))
 }
 
 /// 種類の表示名（カスタムは id とパスを併記する）。プロンプト・メッセージ用。
@@ -2189,8 +2468,13 @@ pub fn settings_frame_with(
             } else {
                 format!(" (currently: {})", now.join("; "))
             };
+            let approach = if kind.split_dir.is_some() {
+                "Start by splitting detail out into the split directory (see the Splitting line, when present) right away, without first trying to cut text; decide what to remove (duplication, outdated statements, low-value detail) while you split"
+            } else {
+                "This kind is not split into other files: condense within the document by removing duplication, outdated statements and low-value detail and tightening wording"
+            };
             lines.push(format!(
-                "- Limits: {}{current}. These are requirements that the program checks after maintenance. If a file already exceeds a limit, bringing it within the limit is itself a required part of this task. Start by splitting detail out into the split directory (see the Splitting line, when present) right away, without first trying to cut text; decide what to remove (duplication, outdated statements, low-value detail) while you split, and aim for at most {FIXUP_TARGET_PERCENT}% of the limit.",
+                "- Limits: {}{current}. These are requirements that the program checks after maintenance. If a file already exceeds a limit, bringing it within the limit is itself a required part of this task. {approach}, and aim for at most {FIXUP_TARGET_PERCENT}% of the limit.",
                 limits.join(", ")
             ));
             let split = memo.candidates(root, scope, kind);
@@ -2235,6 +2519,9 @@ pub fn settings_frame_with(
                     ));
                 }
             }
+        }
+        if kind.merge_dir.is_some() {
+            lines.extend(merging_line(root, scope, kind, memo));
         }
         if let Some(dir) = &kind.split_dir {
             let pointer = if kind.document == Document::Agents {

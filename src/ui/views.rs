@@ -491,6 +491,8 @@ pub struct KindForm {
     pub instructions: String,
     pub required_headings: String,
     pub split_dir: String,
+    /// 分割を許すか（設定の値、無ければ種類の既定）。
+    pub allow_split: bool,
     pub timing_when: Vec<Choice>,
     pub timing_paths: String,
     pub timing_min_interval: String,

@@ -401,6 +401,7 @@ impl Fixture {
                 "HOOK_GIT_UNCERTAIN_OPERATION",
                 "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
                 "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
+                "SCRIPTURA_TEST_WORKER_QUIESCENCE",
                 "SCRIPTURA_HOME",
             ] {
                 env::remove_var(key);
@@ -826,25 +827,15 @@ fn python_worker_running_and_legacy_missing_fields_recovers() {
     fs::write(f.root.join("README.md"), "half written").unwrap();
     state["after"]["README.md"] = json!(document_hash(&f.root, "README.md").unwrap());
     f.save(&mut state);
-    // 中断した worker の終了確認（`worker_quiescence_error`）は Windows でだけ行える。
-    #[cfg(windows)]
-    {
-        assert_eq!(f.maintain(), None);
-        assert_eq!(f.state()["phase"], "complete");
-        assert_eq!(
-            fs::read_to_string(f.root.join("README.md")).unwrap(),
-            "half written",
-            "旧形式の記録は復旧するが、書きかけは触らない"
-        );
-    }
-    // Windows 以外では終了を確認できないので、fail-closed で再開を見送り、worker も起動しない。
-    #[cfg(not(windows))]
-    {
-        let message = f.maintain().expect("再開を見送る理由を返す");
-        assert!(message.contains("中断 worker"), "{message}");
-        assert_eq!(f.state()["phase"], "worker_running");
-        assert!(!f.base.join("prompt.json").exists());
-    }
+    // 中断した worker の終了確認（`worker_quiescence_error`。Windows は Win32_Process、それ以外は `ps`）で
+    // worker が残っていなければ、どの OS でも復旧へ進む。
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        "half written",
+        "旧形式の記録は復旧するが、書きかけは触らない"
+    );
 }
 #[test]
 fn interrupted_ignored_checkpoints_are_fail_closed() {
@@ -2103,6 +2094,196 @@ fn legacy_state_without_config_migrates_once_and_behaves_as_before() {
         .unwrap();
     assert_eq!(version, STATE_SCHEMA_VERSION);
 }
+impl Fixture {
+    /// 止まった記録（error 付き）を置く。
+    fn stuck(&self, phase: &str, edit: impl FnOnce(&mut Value)) {
+        let mut state = self.checkpoint(phase);
+        state["error"] = json!("stopped for the test");
+        edit(&mut state);
+        self.save(&mut state);
+    }
+    fn publication_bytes(&self) -> Vec<u8> {
+        fs::read(publication_paths(&self.root).0).unwrap()
+    }
+    /// リポジトリの観測可能な状態（HEAD・作業ツリー・index・ref・remote の先端）。
+    fn repo_snapshot(&self) -> Vec<String> {
+        vec![
+            self.git(&["rev-parse", "HEAD"]),
+            self.git(&["status", "--porcelain"]),
+            self.git(&["diff", "--cached"]),
+            self.git(&["for-each-ref"]),
+            self.git(&["ls-remote", "origin"]),
+        ]
+    }
+}
+#[test]
+fn recover_preview_reports_record_without_writing() {
+    let f = Fixture::new();
+    f.stuck("committing", |s| s["unverified_commit"] = json!("abc123"));
+    fs::write(f.root.join("README.md"), "edited by the worker").unwrap();
+    let before = f.publication_bytes();
+    let report = recover_publication(&f.root, false).unwrap();
+    assert_eq!(report.phase, "committing");
+    assert_eq!(report.error.as_deref(), Some("stopped for the test"));
+    assert_eq!(
+        report.commits,
+        vec![("unverified_commit", "abc123".to_string())]
+    );
+    assert_eq!(report.changed_paths, vec!["README.md".to_string()]);
+    assert!(report.index_paths.is_empty());
+    assert!(!report.applied);
+    assert_eq!(f.publication_bytes(), before);
+}
+#[test]
+fn recover_apply_clears_record_without_touching_repo() {
+    let f = Fixture::new();
+    let head = f.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    // 記録の送信先がいまと違うので、recover しないと maintain() は同じ理由で止まり続ける。
+    f.stuck("push_pending", |s| {
+        s["commit"] = json!(head);
+        s["branch"] = json!("elsewhere");
+    });
+    let stopped = scriptura::t!("maint.destination_changed").to_string();
+    assert_eq!(f.maintain().as_deref(), Some(stopped.as_str()));
+    assert_eq!(f.maintain().as_deref(), Some(stopped.as_str()));
+    f.stuck("push_pending", |s| {
+        s["commit"] = json!(head);
+        s["branch"] = json!("elsewhere");
+    });
+    let snapshot = f.repo_snapshot();
+    let report = recover_publication(&f.root, true).unwrap();
+    assert!(report.applied);
+    assert_eq!(report.phase, "push_pending");
+    assert_eq!(report.record_head.as_deref(), Some(head.as_str()));
+    assert_eq!(report.current_head.as_deref(), Some(head.as_str()));
+    let state = f.state();
+    assert_eq!(state["phase"], "complete");
+    assert_eq!(state["error"], Value::Null);
+    assert_eq!(state["recovered"]["phase"], "push_pending");
+    assert_eq!(state["recovered"]["error"], "stopped for the test");
+    assert_eq!(state["recovered"]["commits"][0]["kind"], "commit");
+    assert!(state.get("commit").is_none() && state.get("head").is_none());
+    let history = state["history"].as_array().unwrap();
+    assert_eq!(history.last().unwrap()["phase"], "complete");
+    assert_eq!(f.repo_snapshot(), snapshot);
+    assert_ne!(
+        f.maintain().as_deref(),
+        Some(stopped.as_str()),
+        "the cleared record must not stop the next maintenance"
+    );
+}
+#[test]
+fn recover_refuses_while_locks_are_held() {
+    let f = Fixture::new();
+    f.stuck("committing", |_| {});
+    let before = f.publication_bytes();
+    let poll_path = state_db_path().with_extension("poll-lock.sqlite3");
+    {
+        fs::create_dir_all(poll_path.parent().unwrap()).unwrap();
+        let held = Connection::open(&poll_path).unwrap();
+        held.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = recover_publication(&f.root, true).unwrap_err();
+        assert_eq!(e, scriptura::t!("maint.busy").to_string());
+    }
+    assert_eq!(f.publication_bytes(), before);
+    {
+        let held = Connection::open(publication_paths(&f.root).1).unwrap();
+        held.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = recover_publication(&f.root, true).unwrap_err();
+        assert_eq!(e, scriptura::t!("maint.repo_busy").to_string());
+    }
+    assert_eq!(f.publication_bytes(), before);
+}
+#[test]
+fn recover_checks_worker_quiescence() {
+    let f = Fixture::new();
+    f.stuck("worker_running", |_| {});
+    let before = f.publication_bytes();
+    unsafe { env::set_var("SCRIPTURA_TEST_WORKER_QUIESCENCE", "running") };
+    let e = recover_publication(&f.root, true).unwrap_err();
+    assert_eq!(e, scriptura::t!("ops.recover_worker_running").to_string());
+    assert_eq!(f.publication_bytes(), before);
+    let preview = recover_publication(&f.root, false).unwrap();
+    assert_eq!(preview.worker, Some(Quiescence::Running));
+    assert_eq!(
+        preview.refusal,
+        Some(scriptura::t!("ops.recover_worker_running").to_string())
+    );
+    unsafe { env::set_var("SCRIPTURA_TEST_WORKER_QUIESCENCE", "unknown") };
+    let preview = recover_publication(&f.root, false).unwrap();
+    assert_eq!(preview.worker, Some(Quiescence::Unknown));
+    assert_eq!(preview.refusal, None);
+    assert_eq!(f.publication_bytes(), before);
+    let applied = recover_publication(&f.root, true).unwrap();
+    assert!(applied.applied);
+    assert_eq!(f.state()["phase"], "complete");
+    unsafe { env::remove_var("SCRIPTURA_TEST_WORKER_QUIESCENCE") };
+}
+#[test]
+fn recover_without_record_writes_nothing() {
+    let f = Fixture::new();
+    let (record, lock) = publication_paths(&f.root);
+    for apply in [false, true] {
+        let report = recover_publication(&f.root, apply).unwrap();
+        assert!(report.phase.is_empty() && !report.applied);
+        assert!(!record.parent().unwrap().exists() && !lock.exists());
+    }
+    let mut finished = f.checkpoint("complete");
+    finished["superseded"] = json!("push_pending");
+    finished["superseded_commit"] = json!("abc123");
+    f.save(&mut finished);
+    let before = f.publication_bytes();
+    for apply in [false, true] {
+        let report = recover_publication(&f.root, apply).unwrap();
+        assert!(report.phase.is_empty() && !report.applied);
+        assert_eq!(f.publication_bytes(), before);
+        // 完了済みの記録でもロックファイルは作らない。
+        assert!(!lock.exists());
+    }
+    // 空のオブジェクトも「記録なし」。
+    fs::write(&record, "{}").unwrap();
+    for apply in [false, true] {
+        let report = recover_publication(&f.root, apply).unwrap();
+        assert!(report.phase.is_empty() && !report.applied);
+        assert_eq!(f.publication_bytes(), b"{}");
+        assert!(!lock.exists());
+    }
+}
+#[test]
+fn recover_treats_a_record_without_phase_as_unknown() {
+    let f = Fixture::new();
+    let record = publication_paths(&f.root).0;
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, r#"{"error":"stopped for the test"}"#).unwrap();
+    let before = f.publication_bytes();
+    let preview = recover_publication(&f.root, false).unwrap();
+    assert_eq!(preview.phase, "(none)");
+    assert_eq!(preview.error.as_deref(), Some("stopped for the test"));
+    assert!(preview.refusal.is_some() && !preview.applied);
+    let e = recover_publication(&f.root, true).unwrap_err();
+    let none = scriptura::t!("ops.recover_phase_none").to_string();
+    assert!(e.contains(&none) && !e.contains("(none)"), "{e}");
+    assert_eq!(
+        preview.refusal,
+        Some(scriptura::t!("ops.recover_unknown_phase", phase = none).to_string())
+    );
+    assert_eq!(f.publication_bytes(), before);
+}
+#[test]
+fn recover_refuses_an_unknown_phase_and_a_non_object_record() {
+    let f = Fixture::new();
+    f.stuck("future_phase", |_| {});
+    let before = f.publication_bytes();
+    let preview = recover_publication(&f.root, false).unwrap();
+    assert_eq!(preview.phase, "future_phase");
+    assert!(preview.refusal.as_deref().is_some_and(|r| r.contains("future_phase")));
+    let e = recover_publication(&f.root, true).unwrap_err();
+    assert!(e.contains("future_phase"), "{e}");
+    assert_eq!(f.publication_bytes(), before);
+    fs::write(publication_paths(&f.root).0, "[1]").unwrap();
+    assert!(recover_publication(&f.root, true).is_err());
+    assert_eq!(f.publication_bytes(), b"[1]");
+}
 #[test]
 fn unenrolled_repositories_are_ignored_silently() {
     let mut unenrolled = Config::legacy_all_push();
@@ -2494,6 +2675,7 @@ fn restricted_worker_argument_contract_and_settings() {
             claude_path: alt.join(exe("claude")).to_string_lossy().into_owned(),
         },
         kinds: Vec::new(),
+        deadline: None,
     };
     // ANTHROPIC_BASE_URL は、Claude デスクトップから起動されたとき（CLAUDE_CODE_ENTRYPOINT がある）だけ
     // 親セッション由来として取り除く仕様（src/maintenance.rs の scrub_host_env）。利用者が自分で設定した
@@ -2911,6 +3093,290 @@ fn deleted_custom_document_is_reported_as_previously_existing() {
     );
 }
 
+impl Fixture {
+    /// リポジトリ専用の hooks フォルダーを使い（利用者の全体設定の `core.hooksPath` を効かせない）、hook を置く。
+    fn install_hook(&self, name: &str, body: &str) {
+        let dir = self.root.join(".git").join("hooks");
+        fs::create_dir_all(&dir).unwrap();
+        self.git(&[
+            "config",
+            "core.hooksPath",
+            &dir.to_string_lossy().replace('\\', "/"),
+        ]);
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    fn remove_hook(&self, name: &str) {
+        fs::remove_file(self.root.join(".git").join("hooks").join(name)).unwrap();
+    }
+    /// remote の main の件名一覧。
+    fn remote_subjects(&self) -> String {
+        let r = Command::new("git")
+            .arg("-C")
+            .arg(&self.remote)
+            .args(["log", "--format=%s", "main"])
+            .output()
+            .unwrap();
+        String::from_utf8(r.stdout).unwrap()
+    }
+    fn remote_head(&self) -> String {
+        let r = Command::new("git")
+            .arg("-C")
+            .arg(&self.remote)
+            .args(["rev-parse", "main"])
+            .output()
+            .unwrap();
+        String::from_utf8(r.stdout).unwrap()
+    }
+    fn own_commits_on_remote(&self) -> usize {
+        self.remote_subjects()
+            .lines()
+            .filter(|l| *l == scriptura::changelog::OWN_COMMIT_SUBJECT)
+            .count()
+    }
+    /// README.md を `body` に書き換えた `ready` の記録を保存する（worker を通さずに公開の段階だけ試す）。
+    fn ready_readme(&self, body: &[u8]) {
+        let mut state = self.checkpoint("ready");
+        fs::write(self.root.join("README.md"), body).unwrap();
+        state["after"]["README.md"] = json!(document_hash(&self.root, "README.md").unwrap());
+        self.save(&mut state);
+    }
+    fn staged_names(&self) -> String {
+        self.git(&["diff", "--cached", "--name-only"])
+    }
+    /// README.md の内容を `body` で commit・push する（CRLF のバイト列をそのまま残す）。
+    fn commit_readme(&self, body: &[u8]) {
+        fs::write(self.root.join("README.md"), body).unwrap();
+        self.git(&["add", "README.md"]);
+        self.git(&["commit", "-m", "readme"]);
+        self.git(&["push"]);
+    }
+    fn notes(&self) -> Vec<String> {
+        self.state()["notes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn add_failure_returns_to_ready_and_retries() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    let lock = f.root.join(".git").join("index.lock");
+    fs::write(&lock, "").unwrap();
+    let remote = f.remote_head();
+    let error = f.maintain().unwrap();
+    assert!(error.contains("add"), "{error}");
+    let state = f.state();
+    assert_eq!(state["phase"], "ready", "{state}");
+    assert!(state.get("index").is_none(), "{state}");
+    assert!(state.get("index_unrestored").is_none(), "{state}");
+    assert_eq!(f.staged_names(), "");
+    assert_eq!(f.remote_head(), remote);
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+#[test]
+fn index_unrestored_resumes_after_unstage() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("committing");
+    fs::write(f.root.join("README.md"), "changed").unwrap();
+    state["after"]["README.md"] = json!(document_hash(&f.root, "README.md").unwrap());
+    state["index_unrestored"] = json!(["README.md"]);
+    state["index_unrestored_from"] = json!("ready");
+    state["error"] = json!("index left behind");
+    f.save(&mut state);
+    f.git(&["add", "README.md"]);
+    let recorded = f.state();
+    // 文書がまだ stage されている間は、記録を書き換えずに同じ理由を返す。
+    assert_eq!(f.maintain().as_deref(), Some("index left behind"));
+    assert_eq!(f.state(), recorded);
+    assert_eq!(f.maintain().as_deref(), Some("index left behind"));
+    assert_eq!(f.state(), recorded);
+    f.git(&["reset", "-q", "README.md"]);
+    assert_eq!(f.maintain(), None);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert!(state.get("index_unrestored").is_none(), "{state}");
+    assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+/// `staged` で止める（commit を pre-commit hook で失敗させる）。README.md は stage されたまま残る。
+fn staged_stopped_fixture() -> Fixture {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    f.install_hook("pre-commit", "exit 1");
+    let error = f.maintain().unwrap();
+    assert!(error.contains("commit"), "{error}");
+    assert_eq!(f.state()["phase"], "staged");
+    assert_eq!(f.staged_names(), "README.md\n");
+    f.remove_hook("pre-commit");
+    f
+}
+
+#[test]
+fn staged_record_is_superseded_when_head_advances() {
+    let f = staged_stopped_fixture();
+    // 利用者が別のファイルを commit・push して HEAD を進める（README.md の stage は残る）。
+    fs::write(f.root.join("source.txt"), "user change").unwrap();
+    f.git(&["commit", "-m", "user", "--", "source.txt"]);
+    f.git(&["push"]);
+    assert_eq!(f.maintain(), None);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    let notes = f.notes().join("\n");
+    assert!(
+        notes.contains("HEAD が進んだ") && notes.contains("README.md"),
+        "{notes}"
+    );
+    assert_eq!(f.own_commits_on_remote(), 0);
+    assert_eq!(f.staged_names(), "README.md\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        "changed"
+    );
+}
+
+#[test]
+fn unstaged_staged_record_restages_on_same_head() {
+    let f = staged_stopped_fixture();
+    f.git(&["reset", "-q", "README.md"]);
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+#[test]
+fn unverified_commit_is_recorded_and_not_pushed() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    // commit 後に文書を書き換える hook（commit の内容と作業ツリーが食い違う）。
+    f.install_hook("post-commit", "echo extra >> README.md");
+    let remote = f.remote_head();
+    let error = f.maintain().unwrap();
+    assert!(
+        error.contains("commit") || error.contains("検査"),
+        "{error}"
+    );
+    let head = f.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let state = f.state();
+    assert_eq!(state["phase"], "staged", "{state}");
+    assert_eq!(state["unverified_commit"], json!(head), "{state}");
+    assert_eq!(f.remote_head(), remote);
+    // 利用者が HEAD を進めて push した後は、新しい保守として完了し、検証できなかったコミットを知らせる。
+    f.remove_hook("post-commit");
+    fs::write(f.root.join("source.txt"), "user change").unwrap();
+    f.git(&["commit", "-m", "user", "--", "source.txt"]);
+    f.git(&["push"]);
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    let notes = f.notes().join("\n");
+    assert!(notes.contains(&head), "{notes}");
+}
+
+#[test]
+fn crlf_documents_pass_diff_check() {
+    let f = Fixture::new();
+    f.commit_readme(b"a\r\nb\r\n");
+    f.ready_readme(b"a\r\nc\r\n");
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.own_commits_on_remote(), 1);
+    // core.whitespace の既存の設定は保たれ、その設定（行末の空白を許す）が CRLF の文書にも効く。
+    f.git(&["config", "core.whitespace", "-blank-at-eol"]);
+    f.ready_readme(b"a\r\nc \r\n");
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.own_commits_on_remote(), 2);
+    assert_eq!(
+        f.git(&["config", "--get", "core.whitespace"]).trim(),
+        "-blank-at-eol"
+    );
+}
+
+#[test]
+fn lf_document_with_crlf_lines_fails_diff_check() {
+    let f = Fixture::new();
+    f.commit_readme(b"a\nb\n");
+    f.ready_readme(b"a\nb\r\nc\r\n");
+    let error = f.maintain().unwrap();
+    assert!(error.contains("diff-check"), "{error}");
+    assert_eq!(f.state()["phase"], "ready");
+    assert_eq!(f.own_commits_on_remote(), 0);
+}
+
+#[test]
+fn a_mostly_lf_document_with_one_crlf_line_is_checked_as_lf() {
+    let f = Fixture::new();
+    f.commit_readme(b"a\nb\nc\r\nd\n");
+    f.ready_readme(b"a\nb\r\nc\r\nd\n");
+    let error = f.maintain().unwrap();
+    assert!(error.contains("diff-check"), "{error}");
+    assert_eq!(f.own_commits_on_remote(), 0);
+}
+
+#[test]
+fn crlf_trailing_space_still_fails_diff_check() {
+    let f = Fixture::new();
+    f.commit_readme(b"a\r\nb\r\n");
+    f.ready_readme(b"a \r\nb\r\n");
+    let error = f.maintain().unwrap();
+    assert!(error.contains("diff-check"), "{error}");
+    assert_eq!(f.own_commits_on_remote(), 0);
+}
+
+#[test]
+fn push_note_is_not_duplicated_on_retry() {
+    let mut config = kinds_config(|_| {});
+    config.kinds.insert(
+        "readme".into(),
+        config::KindSettings {
+            max_chars: Some(5),
+            allow_split: Some(true),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::with_config(Some(config.clone()));
+    f.ready_readme(b"far too long for the limit");
+    let options = MaintenanceOptions {
+        documents: vec![Document::Readme],
+        kinds: scriptura::kinds::resolve_kinds(&config, &[Document::Readme]),
+        ..options_with(Permission::Bypass)
+    };
+    let run = || {
+        maintain_and_publish_with(
+            &f.root,
+            "",
+            &[f.root.join("README.md")],
+            Some("fixture"),
+            &[f.root.clone()],
+            &options,
+        )
+    };
+    f.install_hook("pre-push", "exit 1");
+    let error = run().unwrap();
+    assert!(error.contains("push"), "{error}");
+    assert_eq!(f.state()["phase"], "push_pending");
+    assert_eq!(f.notes().len(), 1, "{:?}", f.notes());
+    f.remove_hook("pre-push");
+    assert_eq!(run(), None);
+    assert_eq!(f.state()["phase"], "complete");
+    let warning = f.state()["limit_warning"].as_str().unwrap().to_owned();
+    assert_eq!(f.notes(), vec![warning]);
+}
+
 #[test]
 fn limit_violation_is_classified_again_when_a_ready_checkpoint_resumes() {
     // 中断復旧（ready の記録から再開）でも、同じ検査を通ってから（警告つきで）commit する。
@@ -2919,6 +3385,7 @@ fn limit_violation_is_classified_again_when_a_ready_checkpoint_resumes() {
         "readme".into(),
         config::KindSettings {
             max_chars: Some(5),
+            allow_split: Some(true),
             ..Default::default()
         },
     );
@@ -3484,6 +3951,7 @@ fn run_now_processes_every_kind_including_manual_and_records_them() {
         exclude: config::effective_exclude(&[]),
         worker: config.worker.clone(),
         kinds: scriptura::kinds::resolve_kinds(&config, &config.defaults.documents),
+        deadline: None,
     };
     assert_eq!(run_now(&f.root, options).unwrap(), None);
     let prompt = f.prompt_text();
@@ -3840,6 +4308,7 @@ fn no_active_kind_never_starts_a_worker_even_when_every_push_is_due_or_forced() 
         exclude: config::effective_exclude(&[]),
         worker: config.worker.clone(),
         kinds: scriptura::kinds::resolve_kinds(&config, &config.defaults.documents),
+        deadline: None,
     };
     assert_eq!(run_now(&f.root, options).unwrap(), None);
     assert!(!f.base.join("prompt.json").exists());
@@ -4382,6 +4851,7 @@ fn readme_limit_config(permission: Permission, max_chars: u64) -> Config {
         "readme".into(),
         config::KindSettings {
             max_chars: Some(max_chars),
+            allow_split: Some(true),
             ..Default::default()
         },
     );
@@ -4474,6 +4944,7 @@ fn an_unverifiable_kind_document_is_a_hard_violation_and_the_output_is_discarded
         "readme".into(),
         config::KindSettings {
             max_chars: Some(5),
+            allow_split: Some(true),
             ..Default::default()
         },
     );
@@ -5742,7 +6213,12 @@ fn a_timeout_on_non_windows_reverts_nothing_and_stops() {
         fs::read_to_string(f.root.join("README.md")).unwrap(),
         "partial"
     );
-    assert_eq!(f.state()["phase"], "worker_running");
+    let state = f.state();
+    assert_eq!(state["phase"], "worker_running");
+    assert_eq!(state["worker_timed_out"], true);
+    // 同じ対象コミットでは、hook から長い worker を繰り返し起動しない（run-now か新しい push で再試行）。
+    assert_eq!(f.hook("Stop"), None);
+    assert_eq!(f.worker_runs(), 1);
 }
 
 #[test]
@@ -6132,4 +6608,609 @@ fn a_fixup_run_is_visible_as_fixup_one_in_the_real_loop() {
         assert_eq!(run.join().unwrap(), None);
     });
     assert!(scriptura::activity::list().is_empty());
+}
+
+const MERGE_README: &str = "# 題\n[詳細](docs/readme/a.md)\n";
+const MERGE_BODY: &str = "詳細な説明\n";
+
+impl Fixture {
+    /// 分割を許さない README（既定）と、統合元 `docs/readme/a.md` を push した直後の環境。
+    fn merge_fixture(permission: Permission, edit: impl FnOnce(&mut Config)) -> Fixture {
+        let mut config = Config::legacy_all_push();
+        config.worker.permission = permission;
+        config.defaults.documents = vec![Document::Readme];
+        edit(&mut config);
+        let f = Fixture::with_config(Some(config));
+        f.commit_push_file("README.md", MERGE_README);
+        f.commit_push_file("docs/readme/a.md", MERGE_BODY);
+        f.hook("UserPromptSubmit");
+        f.push_change("later");
+        f
+    }
+    fn merge_path(&self, name: &str) -> String {
+        self.split_path(name)
+    }
+    fn tracked(&self, path: &str) -> String {
+        self.git(&["ls-files", "--", path])
+    }
+}
+
+const BOTH: [Permission; 2] = [Permission::Bypass, Permission::Restricted];
+
+#[test]
+fn an_emptied_merge_file_is_deleted_and_committed_with_the_readme() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |_| {});
+        let head = f.head();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "\u{feff} \n",
+        }]));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        assert_ne!(f.head(), head);
+        let files = f.head_files();
+        assert!(
+            files.contains(&"README.md".to_string())
+                && files.contains(&"docs/readme/a.md".to_string()),
+            "{files:?}"
+        );
+        assert!(!f.root.join("docs/readme").exists());
+        assert_eq!(f.tracked("docs/readme"), "");
+        assert_eq!(f.git(&["status", "--porcelain"]), "");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete");
+        assert!(state.get("limit_warning").is_none(), "{state}");
+        assert!(state["after"]["docs/readme/a.md"].is_null());
+        assert_eq!(f.worker_runs(), 1);
+        if permission == Permission::Restricted {
+            let rules = f.allowed_rules();
+            assert!(
+                rules.contains(&"Edit(./docs/readme/a.md)".to_string())
+                    && !rules.contains(&"Edit(./docs/readme/*.md)".to_string()),
+                "{rules:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_emptied_merge_file_without_a_parent_change_is_discarded() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |_| {});
+        let head = f.head();
+        f.writes(json!([{f.merge_path("a.md"): ""}]));
+        f.hook("Stop");
+        assert_eq!(f.head(), head, "{permission:?}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+            MERGE_BODY
+        );
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        let discarded = state["discarded"].as_str().unwrap();
+        assert!(
+            discarded.contains("docs/readme/a.md") && discarded.contains("失われる"),
+            "{discarded}"
+        );
+    }
+}
+
+#[test]
+fn an_unmerged_file_gets_a_fixup_and_is_committed_with_a_warning() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |_| {});
+        let head = f.head();
+        f.writes(json!([
+            {f.readme_path(): format!("{MERGE_README}更新\n")},
+            {f.readme_path(): format!("{MERGE_README}追い修正 1\n")},
+            {f.readme_path(): format!("{MERGE_README}追い修正 2\n")},
+        ]));
+        f.hook("Stop");
+        let second = f.prompt_of_run(2);
+        assert!(
+            second.contains("docs/readme/a.md: splitting is turned off for this kind"),
+            "{second}"
+        );
+        assert_ne!(f.head(), head, "{permission:?}");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete");
+        assert!(
+            state["limit_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("docs/readme/a.md")),
+            "{state}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+            MERGE_BODY
+        );
+    }
+}
+
+#[test]
+fn a_link_left_after_the_merge_file_is_deleted_gets_a_fixup() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |_| {});
+        f.writes(json!([
+            {
+                f.readme_path(): format!("{MERGE_README}{MERGE_BODY}"),
+                f.merge_path("a.md"): "",
+            },
+            {f.readme_path(): format!("# 題\n{MERGE_BODY}")},
+        ]));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        assert_eq!(f.worker_runs(), 2);
+        let second = f.prompt_of_run(2);
+        assert!(second.contains("docs/readme/a.md"), "{second}");
+        assert!(!f.root.join("docs/readme").exists());
+        assert_eq!(f.tracked("docs/readme"), "");
+        assert!(f.state().get("limit_warning").is_none());
+    }
+}
+
+#[test]
+fn changed_and_untracked_merge_files_are_left_alone() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |_| {});
+        f.commit_push_file("docs/readme/b.md", "B\n");
+        fs::write(f.root.join("docs/readme/b.md"), "B を編集中\n").unwrap();
+        fs::write(f.root.join("docs/readme/c.md"), "").unwrap();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "",
+        }]));
+        f.hook("Stop");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{permission:?} {state}");
+        assert!(state["before"].get("docs/readme/b.md").is_none());
+        assert!(!f.root.join("docs/readme/a.md").exists());
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/b.md")).unwrap(),
+            "B を編集中\n"
+        );
+        assert!(f.root.join("docs/readme/c.md").exists());
+    }
+}
+
+#[test]
+fn frozen_agents_merge_files_are_not_editable_and_a_note_is_shown() {
+    for permission in BOTH {
+        let mut config = Config::legacy_all_push();
+        config.worker.permission = permission;
+        config.defaults.documents = vec![Document::Agents];
+        config.kinds.insert(
+            "agents".into(),
+            config::KindSettings {
+                allow_split: Some(false),
+                ..Default::default()
+            },
+        );
+        let f = Fixture::with_config(Some(config));
+        f.commit_push_file("AGENTS.md", &format!("# 規約\n{}", "a".repeat(29_000)));
+        f.commit_push_file("docs/agents/a.md", &"b".repeat(2_000));
+        f.hook("UserPromptSubmit");
+        f.push_change("later");
+        let agents = f.root.join("AGENTS.md").to_str().unwrap().to_owned();
+        f.writes(json!([{agents: format!("# 規約\n{}", "c".repeat(29_000))}]));
+        let reply = f.hook("Stop").unwrap_or_default();
+        assert!(reply.contains("統合していません"), "{permission:?} {reply}");
+        let state = f.state();
+        assert!(state["before"].get("docs/agents/a.md").is_none(), "{state}");
+        assert!(f.root.join("docs/agents/a.md").exists());
+        if permission == Permission::Restricted {
+            assert!(
+                !f.allowed_rules().iter().any(|r| r.contains("docs/agents")),
+                "{:?}",
+                f.allowed_rules()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explicit_split_dir_is_merged_when_splitting_is_off() {
+    for permission in BOTH {
+        let mut config = Config::legacy_all_push();
+        config.worker.permission = permission;
+        config.defaults.documents = vec![Document::Readme];
+        config.kinds.insert(
+            "readme".into(),
+            config::KindSettings {
+                split_dir: Some("docs/guide".into()),
+                allow_split: Some(false),
+                ..Default::default()
+            },
+        );
+        let f = Fixture::with_config(Some(config));
+        f.commit_push_file("README.md", "# 題\n[詳細](docs/guide/a.md)\n");
+        f.commit_push_file("docs/guide/a.md", MERGE_BODY);
+        f.hook("UserPromptSubmit");
+        f.push_change("later");
+        let a = f.root.join("docs/guide/a.md").to_str().unwrap().to_owned();
+        f.writes(json!([{f.readme_path(): format!("# 題\n{MERGE_BODY}"), a: ""}]));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        assert!(f.head_files().contains(&"docs/guide/a.md".to_string()));
+        assert!(!f.root.join("docs/guide").exists());
+    }
+}
+
+/// 最初の worker のプロンプトの `Merging` 行。
+fn merging_line(f: &Fixture) -> String {
+    f.prompt_of_run(1)
+        .lines()
+        .find(|l| l.starts_with("- Merging:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn other_kinds_documents_in_a_merge_dir_are_never_merged_or_deleted() {
+    let f = Fixture::merge_fixture(Permission::Bypass, |_| {});
+    let extras = ["AGENTS.md", "AGENTS.override.md", "DESIGN.md"];
+    for name in extras {
+        f.commit_push_file(&format!("docs/readme/{name}"), "別の種類\n");
+    }
+    f.push_change("again");
+    let mut writes = serde_json::Map::new();
+    writes.insert(f.readme_path(), json!(format!("# 題\n{MERGE_BODY}")));
+    writes.insert(f.merge_path("a.md"), json!(""));
+    for name in extras {
+        writes.insert(f.merge_path(name), json!(""));
+    }
+    f.writes(json!([writes]));
+    assert_eq!(f.hook("Stop"), None);
+    let merging = merging_line(&f);
+    assert!(merging.contains("docs/readme/a.md"), "{merging}");
+    for name in extras {
+        assert!(!merging.contains(name), "{name} {merging}");
+        // 別の種類の文書は、worker が空にしても Rust は消さず、commit にも入れない。
+        assert!(f.root.join("docs/readme").join(name).exists(), "{name}");
+        assert!(f.tracked(&format!("docs/readme/{name}")) != "", "{name}");
+    }
+    let files = f.head_files();
+    assert!(
+        files.contains(&"docs/readme/a.md".to_string())
+            && !files.iter().any(|p| extras.iter().any(|n| p.ends_with(n))),
+        "{files:?}"
+    );
+    assert!(!f.root.join("docs/readme/a.md").exists());
+}
+
+#[test]
+fn an_agents_file_in_the_agents_merge_dir_is_not_a_merge_file() {
+    let mut config = Config::legacy_all_push();
+    config.worker.permission = Permission::Bypass;
+    config.defaults.documents = vec![Document::Agents];
+    config.kinds.insert(
+        "agents".into(),
+        config::KindSettings {
+            allow_split: Some(false),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::with_config(Some(config));
+    f.commit_push_file("AGENTS.md", "# 規約\n[詳細](docs/agents/a.md)\n");
+    f.commit_push_file("docs/agents/a.md", MERGE_BODY);
+    f.commit_push_file("docs/agents/AGENTS.md", "入れ子\n");
+    f.hook("UserPromptSubmit");
+    f.push_change("later");
+    let agents = agents_path(&f);
+    let nested = f.root.join("docs/agents/AGENTS.md");
+    f.writes(json!([{
+        agents: format!("# 規約\n{MERGE_BODY}"),
+        f.root.join("docs/agents/a.md").to_str().unwrap(): "",
+        nested.to_str().unwrap(): "",
+    }]));
+    assert_eq!(f.hook("Stop"), None);
+    let merging = merging_line(&f);
+    assert!(
+        merging.contains("docs/agents/a.md") && !merging.contains("docs/agents/AGENTS.md"),
+        "{merging}"
+    );
+    assert!(nested.exists());
+    assert!(!f.root.join("docs/agents/a.md").exists());
+}
+
+#[test]
+fn a_deleted_agents_file_does_not_make_the_merge_look_frozen() {
+    let mut config = Config::legacy_all_push();
+    config.worker.permission = Permission::Bypass;
+    config.defaults.documents = vec![Document::Agents];
+    config.kinds.insert(
+        "agents".into(),
+        config::KindSettings {
+            allow_split: Some(false),
+            ..Default::default()
+        },
+    );
+    let f = Fixture::with_config(Some(config));
+    f.commit_push_file("AGENTS.md", "# 規約\n[詳細](docs/agents/a.md)\n");
+    f.commit_push_file("docs/agents/a.md", MERGE_BODY);
+    f.commit_push_file("sub/AGENTS.md", "# 子\n");
+    f.hook("UserPromptSubmit");
+    // push で削除された AGENTS.md は `documents` に入るが、実在しないので凍結の判定には入れない。
+    f.git(&["rm", "-q", "sub/AGENTS.md"]);
+    f.git(&["commit", "-m", "remove sub"]);
+    f.git(&["push"]);
+    f.writes(json!([{
+        agents_path(&f): format!("# 規約\n{MERGE_BODY}"),
+        f.root.join("docs/agents/a.md").to_str().unwrap(): "",
+    }]));
+    assert_eq!(f.hook("Stop"), None);
+    let notes = f.notes().join("\n");
+    assert!(!notes.contains("統合していません"), "{notes}");
+    assert!(f.head_files().contains(&"docs/agents/a.md".to_string()));
+    assert!(!f.root.join("docs/agents/a.md").exists());
+}
+
+#[test]
+fn a_deleted_merge_file_is_restored_when_another_hard_violation_discards_the_output() {
+    for permission in BOTH {
+        let f = Fixture::merge_fixture(permission, |c| {
+            c.defaults.documents = vec![Document::Readme, Document::Agents];
+        });
+        f.commit_push_file("AGENTS.md", "# 規約\n");
+        f.push_change("agents");
+        let head = f.head();
+        let agents = f.root.join("AGENTS.md").to_str().unwrap().to_owned();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "",
+            agents: "x".repeat(31_000),
+        }]));
+        f.hook("Stop");
+        assert_eq!(f.head(), head, "{permission:?}");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        assert!(state["discarded"].is_string(), "{state}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+            MERGE_BODY
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("README.md")).unwrap(),
+            MERGE_README
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hook の締め切り（worker の期限・公開の前の残り時間）と、push 待ちコミットの扱い
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// remote に `commit` が入っているか。
+    fn remote_has(&self, commit: &str) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.remote)
+            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+}
+
+#[test]
+fn superseded_push_pending_commit_is_not_pushed() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let original = f.head();
+    f.writes(json!({agents_path(&f): "changed"}));
+    f.install_hook("pre-push", "exit 1");
+    assert!(f.hook("Stop").unwrap().contains("push"));
+    let state = f.state();
+    assert_eq!(state["phase"], "push_pending");
+    let commit = state["commit"].as_str().unwrap().to_owned();
+    // 利用者が保守コミットを捨てて別のコミットを push した（保守コミットは push された履歴に無い）。
+    f.git(&["reset", "--hard", &original]);
+    f.remove_hook("pre-push");
+    f.push_change("two");
+    fs::remove_file(f.base.join("prompt.json")).unwrap();
+    let message = f.hook("Stop").expect("破棄の通知があるはず");
+    assert!(
+        message.contains(&commit) && message.contains("含まれないため"),
+        "{message}"
+    );
+    assert!(!f.remote_has(&commit));
+    assert_ne!(f.cursor().unwrap().1, commit);
+    // 新しい push から保守をやり直した（worker が起動した）。
+    assert!(f.base.join("prompt.json").exists());
+    assert_ne!(f.state()["commit"], commit.as_str());
+    assert_eq!(f.state()["phase"], "complete");
+}
+
+#[test]
+fn unprovable_commit_stays_stopped_when_head_differs_from_remote() {
+    let f = Fixture::new();
+    f.ready_readme(b"new readme");
+    let options = MaintenanceOptions {
+        documents: vec![Document::Readme],
+        ..options_with(Permission::Bypass)
+    };
+    let run = || {
+        maintain_and_publish_with(
+            &f.root,
+            "",
+            &[f.root.join("README.md")],
+            Some("fixture"),
+            &[f.root.clone()],
+            &options,
+        )
+    };
+    f.install_hook("pre-push", "exit 1");
+    assert!(run().unwrap().contains("push"));
+    let state = f.state();
+    assert_eq!(state["phase"], "push_pending");
+    let original = state["head"].as_str().unwrap().to_owned();
+    // HEAD を戻して別のコミットを足し（未 push）、remote はさらに別のコミットへ進んでいる。
+    f.git(&["reset", "--hard", &original]);
+    fs::write(f.root.join("source.txt"), "local").unwrap();
+    f.git(&["add", "source.txt"]);
+    f.git(&["commit", "-m", "local"]);
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    let other = f
+        .git(&["commit-tree", &tree, "-p", &original, "-m", "elsewhere"])
+        .trim()
+        .to_owned();
+    f.remove_hook("pre-push");
+    f.git(&["push", "origin", &format!("{other}:refs/heads/main")]);
+    let message = run().expect("止まるはず");
+    assert!(message.contains("証明できない"), "{message}");
+    assert_eq!(f.state()["phase"], "push_pending");
+    assert!(!f.remote_has(state["commit"].as_str().unwrap()));
+}
+
+#[test]
+fn resumed_push_records_kind_runs() {
+    let config = kinds_config(|c| {
+        arch(c).timing = timing(config::When::Push, &[], Some(1));
+        set_timing(c, "readme", timing(config::When::Push, &[], Some(1)));
+    });
+    let f = Fixture::with_config(Some(config));
+    f.commit_push_file("docs/ARCHITECTURE.md", "# 構成");
+    f.hook("UserPromptSubmit");
+    f.push_change("first");
+    f.writes(json!({f.root.join("README.md").to_str().unwrap(): "maintained"}));
+    f.install_hook("pre-push", "exit 1");
+    assert!(f.hook("Stop").unwrap().contains("push"));
+    assert_eq!(f.state()["phase"], "push_pending");
+    let commit = f.state()["commit"].as_str().unwrap().to_owned();
+    assert!(f.kind_runs().is_empty());
+    // push が通れば、worker を起動せずに再開して完了する。
+    f.remove_hook("pre-push");
+    unsafe { env::set_var("HOOK_STUB_EXIT", "9") };
+    fs::remove_file(f.base.join("prompt.json")).unwrap();
+    assert_eq!(f.hook("Stop"), None);
+    assert!(!f.base.join("prompt.json").exists());
+    let runs = f.kind_runs();
+    assert_eq!(runs.keys().collect::<Vec<_>>(), ["architecture", "readme"]);
+    assert_eq!(runs["readme"].last_commit, commit);
+    assert_eq!(runs["architecture"].last_commit, commit);
+    // 間隔内の次の push では、どの種類も期限前なので worker は起動しない。
+    f.push_change("second");
+    assert_eq!(f.hook("Stop"), None);
+    assert!(!f.base.join("prompt.json").exists());
+}
+
+#[test]
+fn hook_budget_postpones_worker() {
+    let f = Fixture::new();
+    f.writes(json!({agents_path(&f): "changed"}));
+    let record = publication_paths(&f.root).0;
+    let before_record = fs::read(&record).ok();
+    let options = MaintenanceOptions {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(PUBLISH_RESERVE_SECS + 60)),
+        ..options_with(Permission::Bypass)
+    };
+    let message = maintain_and_publish_with(
+        &f.root,
+        "reason",
+        &f.docs(),
+        Some("fixture"),
+        &[f.root.clone()],
+        &options,
+    )
+    .expect("見送りの通知があるはず");
+    assert!(message.contains("worker の起動"), "{message}");
+    // 見送るときは記録を作らない（残した記録は、利用者の編集や HEAD の進みで以後の保守を止めうる）。
+    assert_eq!(fs::read(&record).ok(), before_record);
+    assert!(!f.base.join("prompt.json").exists());
+    // 次の hook（締め切りに余裕あり）では、通常どおり worker を起動して完了する。
+    f.writes(json!({agents_path(&f): "changed"}));
+    assert_eq!(f.maintain_with(Permission::Bypass), None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert!(f.base.join("prompt.json").exists());
+}
+
+#[test]
+fn hook_budget_postpones_a_fix_rerun_without_changing_the_record() {
+    let f = Fixture::with_config(Some(Config::legacy_all_push()));
+    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
+    let mut state = f.checkpoint("ready");
+    f.save(&mut state);
+    let record = publication_paths(&f.root).0;
+    let before_record = fs::read(&record).unwrap();
+    let options = MaintenanceOptions {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(PUBLISH_RESERVE_SECS + 60)),
+        ..options_with(Permission::Bypass)
+    };
+    let message = maintain_and_publish_with(
+        &f.root,
+        "reason",
+        &f.docs(),
+        Some("fixture"),
+        &[f.root.clone()],
+        &options,
+    )
+    .expect("見送りの通知があるはず");
+    assert!(message.contains("worker の起動"), "{message}");
+    assert_eq!(fs::read(&record).unwrap(), before_record);
+    assert_eq!(f.worker_runs(), 0);
+    // 次の回は、違反だけを直す再実行になる（再実行の記録 `agents_resumed` はこのとき付く）。
+    f.writes(json!({agents_path(&f): "short"}));
+    assert_eq!(f.maintain_with(Permission::Bypass), None);
+    assert_eq!(f.worker_runs(), 1);
+    let first = f.prompt_of_run(1);
+    assert!(first.contains("Remove at least"), "{first}");
+    assert_eq!(f.state()["phase"], "complete");
+}
+
+#[test]
+fn publish_postponed_near_deadline() {
+    let f = Fixture::new();
+    f.ready_readme(b"new readme");
+    let remote = f.remote_head();
+    let options = MaintenanceOptions {
+        documents: vec![Document::Readme],
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(60)),
+        ..options_with(Permission::Bypass)
+    };
+    let message = maintain_and_publish_with(
+        &f.root,
+        "",
+        &[f.root.join("README.md")],
+        Some("fixture"),
+        &[f.root.clone()],
+        &options,
+    )
+    .expect("見送りの通知があるはず");
+    assert!(
+        message.contains("add") && message.contains("見送りました"),
+        "{message}"
+    );
+    assert_eq!(f.state()["phase"], "ready");
+    assert_eq!(f.remote_head(), remote);
+    assert_eq!(f.staged_names(), "");
+}
+
+#[cfg(windows)]
+#[test]
+fn budget_limited_timeout_is_retried() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    short_worker_deadline(30);
+    unsafe { env::set_var("HOOK_STUB_SLEEP", "30") };
+    let plan = PollPlan::Process(MaintenanceOptions {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(PUBLISH_RESERVE_SECS + 20)),
+        ..options_with(Permission::Bypass)
+    });
+    let message = poll_repository_with(&f.root, PollOptions::default(), None, &plan).unwrap();
+    assert!(message.is_some());
+    let state = f.state();
+    assert_eq!(state["worker_timed_out"], true);
+    assert_eq!(state["worker_budget_limited"], true);
+    // 期限を短くした回の期限切れは、同じ HEAD の次の hook で見送らずに再試行する。
+    normal_worker_deadline();
+    unsafe { env::remove_var("HOOK_STUB_SLEEP") };
+    fs::remove_file(f.base.join("prompt.json")).unwrap();
+    f.writes(json!({agents_path(&f): "changed"}));
+    assert_eq!(f.hook("Stop"), None);
+    assert!(f.base.join("prompt.json").exists());
+    assert_eq!(f.state()["phase"], "complete");
+    assert_ne!(f.head(), head);
 }

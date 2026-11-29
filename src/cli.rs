@@ -36,6 +36,7 @@ pub const COMMANDS: &[&str] = &[
     "status",
     "doctor",
     "run-now",
+    "recover",
     // 廃止（更新案の廃止）。専用のエラーを返す。
     "review",
     "apply",
@@ -75,6 +76,7 @@ fn spec(command: &str) -> (&'static [&'static str], &'static [&'static str], usi
         "enable" => (&["repo", "branches", "documents"], &[], 0),
         "disable" | "pause" | "resume" => (&["repo"], &[], 0),
         "run-now" => (&["repo", "documents"], &[], 0),
+        "recover" => (&["repo"], &["apply"], 0),
         // docs <list|show> [<id>]
         "docs" => (&["repo"], &[], 2),
         "doctor" => (&[], &["verify"], 0),
@@ -154,6 +156,7 @@ pub fn run(command: &str, args: &[String]) -> Reply {
                 "status" => Ok(status()),
                 "doctor" => Ok(doctor::run(p.flags.contains("verify"))),
                 "run-now" => run_now(&p),
+                "recover" => recover(&p),
                 "docs" => docs(&p),
                 "update" => update(&p),
                 "uninstall-setup" => Ok(app_update::uninstall_setup(p.flags.contains("apply"))),
@@ -501,6 +504,97 @@ fn run_now(p: &Parsed) -> R {
 }
 
 // ---------------------------------------------------------------------------
+// recover（止まった保守の記録を見せる／--apply で記録だけを消す）
+// ---------------------------------------------------------------------------
+
+fn recover(p: &Parsed) -> R {
+    use crate::maintenance::Quiescence;
+    // 記録を消す操作の対象は明示のリポジトリだけ。cwd からの暗黙の対象にはしない（preview も同じ）。
+    if !p.values.contains_key("repo") {
+        return Err(crate::t!("cli.repo.required").into());
+    }
+    let root = repo_root(p)?;
+    let apply = p.flags.contains("apply");
+    let report = ops::recover(&root, apply)?;
+    // `phase` は機械向けの識別子。人向けの文では「(none)」を辞書の訳にする。
+    let shown_phase = if report.phase == "(none)" {
+        crate::t!("ops.recover_phase_none").to_string()
+    } else {
+        report.phase.clone()
+    };
+    let message = if report.phase.is_empty() {
+        crate::t!("cli.recover.nothing").to_string()
+    } else if report.applied {
+        crate::t!("cli.recover.applied", phase = shown_phase).to_string()
+    } else if let Some(refusal) = &report.refusal {
+        refusal.clone()
+    } else {
+        crate::t!("cli.recover.preview", phase = shown_phase).to_string()
+    };
+    let worker = report.worker.map(|w| match w {
+        Quiescence::Stopped => "stopped",
+        Quiescence::Running => "running",
+        Quiescence::Unknown => "unknown",
+    });
+    Ok(json!({
+        "ok": true,
+        "repo": root.to_string_lossy(),
+        "phase": report.phase,
+        "error": report.error,
+        "commits": report.commits.iter().map(|(kind, sha)| json!({"kind": kind, "sha": sha})).collect::<Vec<_>>(),
+        "changedPaths": report.changed_paths,
+        "indexPaths": report.index_paths,
+        "workerCheck": worker,
+        "recordHead": report.record_head,
+        "currentHead": report.current_head,
+        "applied": report.applied,
+        "message": message,
+    }))
+}
+
+fn render_recover(v: &Value) -> String {
+    let mut lines = vec![text(v, "message").to_string()];
+    if let Some(error) = v["error"].as_str() {
+        lines.push(crate::t!("cli.recover.label_error", value = error).to_string());
+    }
+    let commits: Vec<String> = v["commits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| format!("{} {}", text(c, "kind"), text(c, "sha")))
+        .collect();
+    let joined = |key: &str| {
+        v[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !commits.is_empty() {
+        lines.push(crate::t!("cli.recover.label_commits", value = commits.join(", ")).to_string());
+    }
+    let (changed, index) = (joined("changedPaths"), joined("indexPaths"));
+    if !changed.is_empty() {
+        lines.push(crate::t!("cli.recover.label_paths", value = changed).to_string());
+    }
+    if !index.is_empty() {
+        lines.push(crate::t!("cli.recover.label_index", value = index).to_string());
+    }
+    if let Some(sha) = v["recordHead"].as_str() {
+        lines.push(crate::t!("cli.recover.label_record_head", value = sha).to_string());
+    }
+    if let Some(sha) = v["currentHead"].as_str() {
+        lines.push(crate::t!("cli.recover.label_head", value = sha).to_string());
+    }
+    if v["workerCheck"] == json!("unknown") && v["applied"] != json!(true) {
+        lines.push(crate::t!("cli.recover.check_unknown").to_string());
+    }
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
 // docs list / docs show（読み取り専用。設定・状態・リポジトリは書き換えない）
 // ---------------------------------------------------------------------------
 
@@ -542,6 +636,7 @@ fn kind_json(v: &ops::KindView, detail: bool) -> Value {
         "template": template,
         "maxChars": k.max_chars,
         "maxBytes": k.max_bytes,
+        "allowSplit": k.allow_split,
         "splitDir": k.split_dir,
         "timing": {
             "when": when_str(k.timing.when),
@@ -978,6 +1073,7 @@ fn render(command: &str, v: &Value) -> String {
         "run-now" => match text(v, "outcome") {
             _ => text(v, "message").to_string(),
         },
+        "recover" => render_recover(v),
         "docs" => render_docs(v),
         _ => pretty(v),
     }

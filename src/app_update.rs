@@ -72,6 +72,12 @@ pub const LOCK_FILE: &str = "app-update.lock";
 pub const LOG_FILE: &str = "app-update.log";
 /// ログがこの大きさを超えたら作り直す。
 const LOG_LIMIT: u64 = 64 * 1024;
+/// 更新の適用中を示す印のファイル名（状態フォルダー直下）。
+const APPLYING_FILE: &str = "app-update-applying.json";
+/// 印が有効な時間（秒）。更新器の待機（60 秒）と適用の所要より十分長く、残った印で保守が止まり続けない長さ。
+const APPLYING_TTL_SECS: u64 = 600;
+/// 印として読むファイルの最大バイト数。
+const APPLYING_MAX_BYTES: u64 = 4096;
 /// 前回の確認（成功・失敗のどちらも）からこの時間が過ぎるまでは、ネットワークへ出ない。
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -199,7 +205,7 @@ pub fn set_tray_autostart(on: bool) -> Result<bool, String> {
 fn resident_restart_args() -> Option<Vec<String>> {
     #[cfg(all(feature = "ui", any(windows, target_os = "macos")))]
     if tray_autostart() == Some(true) {
-        return Some(crate::ui::resident_args(None, false));
+        return Some(crate::ui::resident_args(None, false, false));
     }
     None
 }
@@ -214,7 +220,7 @@ fn resident_restart_args() -> Option<Vec<String>> {
 pub fn start_resident_after_logon_apply() {
     #[cfg(all(feature = "ui", any(windows, target_os = "macos")))]
     if tray_autostart() == Some(true) {
-        let _ = crate::ui::spawn_resident(None, false);
+        let _ = crate::ui::spawn_resident(None, false, false);
     }
 }
 
@@ -314,6 +320,117 @@ fn try_lock_named(state_dir: &Path, name: &str) -> Option<fs::File> {
 
 fn try_lock(state_dir: &Path) -> Option<fs::File> {
     try_lock_named(state_dir, LOCK_FILE)
+}
+
+/// 適用中の印の中身。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyingMarker {
+    /// 印を書いたプロセス。
+    pid: u32,
+    /// 導入先（Velopack の root。Linux は AppImage 本体）。
+    root: String,
+    /// 適用を始めたときの版。
+    from: String,
+    /// 適用する版。
+    to: String,
+    /// 書いた時刻（UNIX 秒）。
+    created_at: u64,
+}
+
+/// 印を読む。無い・大きすぎる・壊れている・未知のキーがあるときは None。
+fn read_marker(state_dir: &Path) -> Option<ApplyingMarker> {
+    let path = state_dir.join(APPLYING_FILE);
+    if fs::metadata(&path).ok()?.len() > APPLYING_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// 導入先の識別に使うパス文字列（区切りを `/` に揃え、Windows は大小を無視する）。
+fn normalize_root(root: &str) -> String {
+    let unified = root.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_lowercase()
+    } else {
+        unified
+    }
+}
+
+fn install_root(locator: &VelopackLocator) -> PathBuf {
+    #[cfg(not(target_os = "linux"))]
+    let root = locator.get_root_dir();
+    #[cfg(target_os = "linux")]
+    let root = locator.get_appimage_path();
+    root
+}
+
+/// 有効な適用中の印が、この導入先について保守を止めるべきものか。読むだけで、偽でも印を消さない
+/// （消すと、別プロセスが書いたばかりの新しい印を消す競合になる）。
+fn applying_blocks(state_dir: &Path, root: &Path, now: u64, version: &str) -> bool {
+    let Some(marker) = read_marker(state_dir) else {
+        return false;
+    };
+    normalize_root(&marker.root) == normalize_root(&root.to_string_lossy())
+        && marker.created_at <= now
+        && now - marker.created_at < APPLYING_TTL_SECS
+        && marker.to != version
+}
+
+fn applying_now(state_dir: &Path) -> bool {
+    if !state_dir.join(APPLYING_FILE).is_file() {
+        return false;
+    }
+    let Some(locator) = locate() else {
+        return false;
+    };
+    applying_blocks(
+        state_dir,
+        &install_root(&locator),
+        now_unix(),
+        crate::app::VERSION,
+    )
+}
+
+/// 更新の適用中か（適用の依頼から、新しい版の after-update まで）。hook の入口・run-now・自動の確認で見る。
+/// 状態フォルダーを作らず、管理外のビルドでは常に false。
+pub fn update_applying() -> bool {
+    applying_now(&paths::state_dir())
+}
+
+/// 適用中の印を書く。`app-update.lock` を持つ呼び出し元だけが使う。
+fn write_marker(state_dir: &Path, root: &Path, to: &str) -> std::io::Result<()> {
+    fs::create_dir_all(state_dir)?;
+    let marker = ApplyingMarker {
+        pid: std::process::id(),
+        root: root.to_string_lossy().into_owned(),
+        from: crate::app::VERSION.to_string(),
+        to: to.to_string(),
+        created_at: now_unix(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(std::io::Error::other)?;
+    crate::config::write_atomic(&state_dir.join(APPLYING_FILE), &bytes)
+}
+
+/// 自分が書いた印（pid と適用先の版が一致）だけを消す。
+fn remove_own_marker(state_dir: &Path, to: &str) {
+    if read_marker(state_dir).is_some_and(|m| m.pid == std::process::id() && m.to == to) {
+        let _ = fs::remove_file(state_dir.join(APPLYING_FILE));
+    }
+}
+
+/// 適用先の版に到達した（after-update）後に印を消す。ロックを取れたときだけ。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clear_reached_marker(state_dir: &Path) {
+    if !state_dir.join(APPLYING_FILE).is_file() {
+        return;
+    }
+    let Some(_lock) = try_lock(state_dir) else {
+        return;
+    };
+    if read_marker(state_dir).is_some_and(|m| m.to == crate::app::VERSION) {
+        let _ = fs::remove_file(state_dir.join(APPLYING_FILE));
+    }
 }
 
 /// 登録が使う導入情報（登録する実行ファイル・packId・版）。
@@ -439,6 +556,7 @@ pub fn startup() -> Startup {
             })
             .on_after_update_fast_callback(|_| {
                 guarded(Some(&paths::state_dir()), "updated", || {
+                    clear_reached_marker(&paths::state_dir());
                     register_everything("updated", false)
                 })
             })
@@ -568,6 +686,10 @@ fn background_cycle(state_dir: &Path, label: &str) {
     if !should_check(&load_settings(state_dir), now_unix()) {
         return;
     }
+    // 更新の適用中は、確認・取得も始めない（更新器が導入先のプロセスを終了するため）。
+    if applying_now(state_dir) {
+        return;
+    }
     let _ = checked_cycle(state_dir, label);
 }
 
@@ -635,7 +757,8 @@ impl ApplyOutcome {
 /// 保留中の更新を、安全な場合だけ適用する。強制終了も再起動もしない。
 ///
 /// 順序: 登録の確認 → `auto_update` の判定 → 時期なら確認・取得（失敗しても取得済みの分の適用は続ける）→
-/// 保留の有無 → 導入先の他プロセス（busy）→ 署名者の検証（untrusted）→ 適用。
+/// `app-update.lock` を取る → 保留の有無 → 適用中の印の確認 → 印を書く → 導入先の他プロセス（busy）→
+/// 署名者の検証（untrusted）→ 適用の依頼。
 pub fn update_apply() -> Result<ApplyOutcome, String> {
     let Some(locator) = locate() else {
         return Ok(ApplyOutcome::Unmanaged);
@@ -651,6 +774,14 @@ pub fn update_apply() -> Result<ApplyOutcome, String> {
     guarded(Some(&state_dir), "logon-check", || {
         background_cycle(&state_dir, "logon-check")
     });
+    // 確認・取得の後、適用の依頼まで `app-update.lock` を持つ（パネルのインストールなど他の適用と直列にする）。
+    let Some(_lock) = try_lock(&state_dir) else {
+        log_line(
+            &state_dir,
+            "update-apply: skipped, another update is in progress",
+        );
+        return Ok(ApplyOutcome::Busy(Vec::new()));
+    };
     let manager = manager()?;
     let Some(pending) = manager.get_update_pending_restart() else {
         return Ok(ApplyOutcome::NothingPending);
@@ -677,7 +808,8 @@ pub struct ApplyHooks<'a> {
 }
 
 /// 取得済みの更新を、安全な場合だけ適用する共通の処理（ログオン時の `update-apply` と管理画面の
-/// 「更新をインストール」が使う）。導入先の他プロセス（busy）→ 署名者の検証（untrusted）→ 適用の依頼。
+/// 「更新をインストール」が使う）。呼び出し側が `app-update.lock` を持った状態で、適用中の印の確認 → 印を書く →
+/// 導入先の他プロセス（busy）→ 署名者の検証（untrusted）→ 適用の依頼。
 /// 適用は `WaitPid(自分)`: 更新器はこのプロセスの終了を待って入れ替える（呼び出し元が速やかに終了すること）。
 /// `restart_args` が Some のときだけ、入れ替えの後に更新器がその引数で再起動する。
 fn apply_pending(
@@ -690,12 +822,33 @@ fn apply_pending(
     hooks: Option<&ApplyHooks>,
 ) -> Result<ApplyOutcome, String> {
     // 導入先から動いている自分以外のプロセスが 1 つでもあれば、適用しない。Windows の適用はそれらを強制終了する。
-    #[cfg(not(target_os = "linux"))]
-    let root = locator.get_root_dir();
-    #[cfg(target_os = "linux")]
-    let root = locator.get_appimage_path();
-    let others = processes::others_in(&root, std::process::id()).map_err(|e| e.to_string())?;
+    let root = install_root(locator);
+    // 他のプロセスが適用中の印を持っているあいだは、重ねて適用しない。
+    if applying_blocks(state_dir, &root, now_unix(), crate::app::VERSION)
+        && read_marker(state_dir).is_some_and(|m| m.pid != std::process::id())
+    {
+        log_line(
+            state_dir,
+            &format!("{label}: skipped, another update is being applied"),
+        );
+        return Ok(ApplyOutcome::Busy(Vec::new()));
+    }
+    if let Err(error) = write_marker(state_dir, &root, &pending.Version) {
+        log_line(
+            state_dir,
+            &format!("{label}: could not write marker: {error}"),
+        );
+        return Err("could not record the update in progress".into());
+    }
+    let others = match processes::others_in(&root, std::process::id()) {
+        Ok(others) => others,
+        Err(error) => {
+            remove_own_marker(state_dir, &pending.Version);
+            return Err(error.to_string());
+        }
+    };
     if !others.is_empty() {
+        remove_own_marker(state_dir, &pending.Version);
         log_line(
             state_dir,
             &format!(
@@ -707,9 +860,11 @@ fn apply_pending(
     }
     let package = locator.get_packages_dir().join(&pending.FileName);
     if !package.is_file() {
+        remove_own_marker(state_dir, &pending.Version);
         return Err("The pending update package is missing.".into());
     }
     if let Err(error) = trust::verify_package(&package) {
+        remove_own_marker(state_dir, &pending.Version);
         log_line(state_dir, &format!("{label}: refused: {error}"));
         return Ok(ApplyOutcome::Untrusted(error.to_string()));
     }
@@ -724,6 +879,7 @@ fn apply_pending(
         restart_args.is_some(),
         restart_args.unwrap_or_default(),
     ) {
+        remove_own_marker(state_dir, &pending.Version);
         if let Some(hooks) = hooks {
             (hooks.failed)();
         }
@@ -863,6 +1019,7 @@ pub fn panel_install(
         hooks,
     ) {
         Ok(ApplyOutcome::Applied(version)) => PanelInstall::Applying(version),
+        Ok(ApplyOutcome::Busy(pids)) if pids.is_empty() => PanelInstall::Busy,
         Ok(ApplyOutcome::Busy(_)) => PanelInstall::OthersRunning,
         Ok(ApplyOutcome::Untrusted(_)) => PanelInstall::Untrusted,
         Ok(_) => PanelInstall::UpToDate,
@@ -1142,7 +1299,7 @@ pub fn welcome(first_run: bool) -> bool {
     #[cfg(all(feature = "ui", any(windows, target_os = "macos")))]
     if std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
-        && crate::ui::spawn_resident(None, true)
+        && crate::ui::spawn_resident(None, true, false)
     {
         println!("{}", crate::t!("setup.welcome_tray"));
     }
@@ -1165,6 +1322,65 @@ mod tests {
             std::env::temp_dir().join(format!("scriptura-app-update-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    fn marker_body(root: &str, to: &str, created_at: u64) -> String {
+        json!({"pid": 1, "root": root, "from": "1.0.0", "to": to, "created_at": created_at})
+            .to_string()
+    }
+
+    #[test]
+    fn applying_marker_blocks_only_while_fresh_for_this_install() {
+        let dir = scratch();
+        let file = dir.join(APPLYING_FILE);
+        let root = Path::new("C:/Apps/ScripturaApp");
+        let now = 10_000;
+        let blocks = || applying_blocks(&dir, root, now, "1.0.1");
+        assert!(!blocks(), "no file");
+        let write = |body: &str| fs::write(&file, body).unwrap();
+        write("{");
+        assert!(!blocks(), "broken json");
+        let mut padded = marker_body("C:/Apps/ScripturaApp", "1.0.2", now - 1);
+        padded.push_str(&" ".repeat(4097));
+        write(&padded);
+        assert!(!blocks(), "too large");
+        write(
+            &json!({"pid":1,"root":"C:/Apps/ScripturaApp","from":"1","to":"2","created_at":now,"x":1})
+                .to_string(),
+        );
+        assert!(!blocks(), "unknown key");
+        write(&marker_body("C:/Other", "1.0.2", now - 1));
+        assert!(!blocks(), "other root");
+        write(&marker_body("C:/Apps/ScripturaApp", "1.0.2", now + 1));
+        assert!(!blocks(), "future");
+        write(&marker_body("C:/Apps/ScripturaApp", "1.0.2", now - 600));
+        assert!(!blocks(), "expired");
+        write(&marker_body("C:/Apps/ScripturaApp", "1.0.1", now - 1));
+        assert!(!blocks(), "target version reached");
+        write(&marker_body("C:/Apps/ScripturaApp", "1.0.2", now - 599));
+        assert!(blocks(), "fresh");
+        assert!(file.is_file(), "reading never removes the marker");
+        if cfg!(windows) {
+            write(&marker_body(r"c:\apps\scripturaapp", "1.0.2", now - 1));
+            assert!(blocks(), "case and separators are ignored on Windows");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn own_marker_is_removed_only_by_its_writer() {
+        let dir = scratch();
+        let file = dir.join(APPLYING_FILE);
+        // pid 1 は別プロセスの印（この試験プロセスの pid ではない）。
+        fs::write(&file, marker_body("C:/Apps/ScripturaApp", "1.0.2", 1)).unwrap();
+        remove_own_marker(&dir, "1.0.2");
+        assert!(file.is_file());
+        write_marker(&dir, Path::new("C:/Apps/ScripturaApp"), "1.0.2").unwrap();
+        remove_own_marker(&dir, "9.9.9");
+        assert!(file.is_file(), "different target version");
+        remove_own_marker(&dir, "1.0.2");
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

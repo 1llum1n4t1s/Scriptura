@@ -9,6 +9,9 @@ updates:
       time: "09:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
+    # velopack は vpk と揃えて =1.2.161 に固定する契約のため、自動で上げない（auto-merge させない）。
+    ignore:
+      - dependency-name: "velopack"
     groups:
       cargo-minor-patch:
         patterns: ["*"]
@@ -23,6 +26,9 @@ updates:
       time: "09:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
+    # velopack は =1.2.161 に固定する契約のため、xtask 側でも自動で上げない。
+    ignore:
+      - dependency-name: "velopack"
     groups:
       cargo-minor-patch:
         patterns: ["*"]

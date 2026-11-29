@@ -30,6 +30,8 @@ pub struct MaintenanceOptions {
     pub worker: Worker,
     /// 種類ごとの実効設定。空のときは「`documents` から組み込み既定を解決」の意味（従来どおり）。
     pub kinds: Vec<ResolvedKind>,
+    /// hook が強制終了される時刻。None は期限なし（run-now・管理画面）。
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl MaintenanceOptions {
@@ -56,6 +58,7 @@ impl Default for MaintenanceOptions {
                 ..Worker::default()
             },
             kinds: Vec::new(),
+            deadline: None,
         }
     }
 }
@@ -67,6 +70,7 @@ impl From<&Decision> for MaintenanceOptions {
             exclude: d.exclude.clone(),
             worker: d.worker.clone(),
             kinds: d.kinds.clone(),
+            deadline: None,
         }
     }
 }
@@ -275,6 +279,69 @@ fn rt(root: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(run_git(root, args)?)
         .ok()
         .map(|v| v.trim().to_string())
+}
+/// `paths` の index への変更（HEAD との差）が無いことを確かめる。確定しない・git が失敗したときは false。
+fn staged_paths_clear(root: &Path, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let mut args = vec!["diff", "--cached", "--name-only", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    matches!(run_git_settled(root, &args), Some(Some(v)) if v.is_empty())
+}
+/// `paths` の index への変更を HEAD の内容へ戻す（作業ツリーには触れない）。戻ったことを `diff --cached` で確かめる
+/// （git の版で reset の終了コードが 1 になることがあるため、終了コードは見ない）。
+fn unstage_paths(root: &Path, paths: &[String]) -> bool {
+    if staged_paths_clear(root, paths) {
+        return true;
+    }
+    let mut args = vec!["reset", "-q", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    if run_git_settled(root, &args).is_none() {
+        return false;
+    }
+    staged_paths_clear(root, paths)
+}
+/// `\n` が 1 つ以上あり、すべての `\n` の直前が `\r` か（混在は偽）。
+fn all_line_ends_crlf(bytes: &[u8]) -> bool {
+    let mut seen = false;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            if i == 0 || bytes[i - 1] != b'\r' {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
+}
+/// `diff --check` を、HEAD の版のすべての行末が CRLF のパスだけ `cr-at-eol` を足して行う（CRLF の文書が
+/// 行末の CR で誤って失敗しないように。LF の文書や混在した文書に混じった CR は従来どおり失敗させる）。
+fn whitespace_check(root: &Path, head: &str, changed: &[String]) -> Result<()> {
+    let (mut crlf, mut lf) = (vec![], vec![]);
+    for relative in changed {
+        let object = format!("{head}:{relative}");
+        match run_git_settled(root, &["cat-file", "blob", &object]) {
+            Some(Some(bytes)) if all_line_ends_crlf(&bytes) => crlf.push(relative),
+            _ => lf.push(relative),
+        }
+    }
+    if !lf.is_empty() {
+        let mut a = vec!["diff", "--check", "--"];
+        a.extend(lf.iter().map(|p| p.as_str()));
+        git(root, &a)?;
+    }
+    if !crlf.is_empty() {
+        let whitespace = match rt(root, &["config", "--get", "core.whitespace"]) {
+            Some(v) if !v.is_empty() => format!("{v},cr-at-eol"),
+            _ => "cr-at-eol".to_string(),
+        };
+        let setting = format!("core.whitespace={whitespace}");
+        let mut a = vec!["-c", setting.as_str(), "diff", "--check", "--"];
+        a.extend(crlf.iter().map(|p| p.as_str()));
+        git(root, &a)?;
+    }
+    Ok(())
 }
 pub fn instruction_has_content(data: &[u8]) -> bool {
     !String::from_utf8_lossy(data).trim().is_empty()
@@ -2053,10 +2120,12 @@ fn poll_repository_inner(
     };
     // worker が期限切れになり、出力を戻して止まった対象コミットは、hook のたびに長い worker を繰り返し
     // 起動しない。新しい push（HEAD が進むと下の古い記録の解消で新しい保守になる）か run-now（force）で
-    // 再試行する。処理済み位置は進めず、記録も変えない（失敗は最初の回で通知済み）。
+    // 再試行する。処理済み位置は進めず、記録も変えない（失敗は最初の回で通知済み）。終了を確認できない
+    // 期限切れ（worker_running のまま止まる）も同じ扱いにする。
     if !opts.force
-        && s(&state, "phase") == "worker_failed"
+        && ["worker_failed", "worker_running"].contains(&s(&state, "phase").as_str())
         && state["worker_timed_out"] == json!(true)
+        && state["worker_budget_limited"] != json!(true)
         && s(&state, "head") == head
     {
         return Ok(None);
@@ -2131,24 +2200,51 @@ fn poll_repository_inner(
         if let Some(e) = resumed {
             return save_error(e, &prior_fingerprint, &prior_commit);
         }
-        let resumed_commit = s(&state, "commit");
-        let resumed_base = std::mem::replace(&mut prior_commit, resumed_commit.clone());
-        save_cursor(&db, &snapshot, &prior_fingerprint, None, &prior_commit)?;
-        // 保守履歴（処理済み位置の保存の後。再開した commit の対象は publication 状態の head）。
-        drafts.borrow_mut().push(draft(
-            &snapshot,
-            &resumed_base,
-            &s(&state, "head"),
-            "committed",
-            &resumed_commit,
-            crate::runlog::Detail {
-                kinds: state_kind_ids(&state),
-                documents: commit_changes(root, &resumed_commit),
-                ..Default::default()
-            },
-            None,
-        ));
-        state = json!({});
+        let finished = read_state(&path).unwrap_or_else(|_| json!({}));
+        let finished_notes = || -> Vec<String> {
+            finished["notes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        if !s(&finished, "superseded").is_empty() {
+            // push 待ちだったコミットは push された履歴に含まれないため、push せずに諦めた。カーソルは
+            // 進めず（完了としない）、通知を残して、そのまま新しい保守へ進む。
+            notes.borrow_mut().extend(finished_notes());
+            state = finished.clone();
+        } else {
+            let resumed_commit = s(&state, "commit");
+            let resumed_base = std::mem::replace(&mut prior_commit, resumed_commit.clone());
+            save_cursor(&db, &snapshot, &prior_fingerprint, None, &prior_commit)?;
+            // 再開で完了した保守も、今回対象になった種類の最終完了を記録する。
+            crate::timing::record_kind_runs(
+                &db,
+                &s(&snapshot, "repo_root"),
+                &recorded_kinds(&state, run),
+                &resumed_commit,
+                crate::timing::now_secs(),
+            )?;
+            if s(&finished, "phase") == "complete" {
+                notes.borrow_mut().extend(finished_notes());
+            }
+            // 保守履歴（処理済み位置の保存の後。再開した commit の対象は publication 状態の head）。
+            drafts.borrow_mut().push(draft(
+                &snapshot,
+                &resumed_base,
+                &s(&state, "head"),
+                "committed",
+                &resumed_commit,
+                crate::runlog::Detail {
+                    kinds: state_kind_ids(&state),
+                    documents: commit_changes(root, &resumed_commit),
+                    ..Default::default()
+                },
+                None,
+            ));
+            state = json!({});
+        }
     }
     let complete_recovery = !opts.force
         && s(&state, "phase") == "complete"
@@ -2581,6 +2677,7 @@ pub fn payload_may_push(payload: &Value) -> bool {
 }
 
 pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
+    let started = std::time::Instant::now();
     let event = canonical_event(
         payload
             .get("hook_event_name")
@@ -2694,7 +2791,10 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
         return Ok(notice);
     };
     let decision = config::resolve(&config, &root, &urls, &branch);
-    let plan = plan_for_decision(&decision);
+    let mut plan = plan_for_decision(&decision);
+    if let PollPlan::Process(run) = &mut plan {
+        run.deadline = Some(started + Duration::from_secs(HOOK_TIMEOUT_SECS));
+    }
     if matches!(plan, PollPlan::Silent) {
         return Ok(notice);
     }
@@ -2801,6 +2901,50 @@ pub(crate) fn acquire_poll_lock() -> Result<Option<Connection>> {
 /// その前後の処理が終わるまで待てる長さ。ロックは全リポジトリ共通で worker の終了まで保持されるので、待たずに
 /// 見送ると、次の SessionStart まで push が拾われない（旧 Stop は次のターンで再試行されていた）。
 const HOOK_LOCK_WAIT: Duration = Duration::from_secs(1500);
+/// hook の timeout（秒。hooks.json と `connect` の登録が同じ値を使う）。
+pub const HOOK_TIMEOUT_SECS: u64 = 1800;
+/// worker の後の公開（add・commit・push）に残す時間（秒）。
+pub const PUBLISH_RESERVE_SECS: u64 = 300;
+/// 公開の各 git を始めてよい最小の残り時間（秒。`git` の期限 120 秒と同じ）。
+const PUBLISH_GIT_MIN_SECS: u64 = 120;
+const _: () =
+    assert!(HOOK_TIMEOUT_SECS - PUBLISH_RESERVE_SECS >= *crate::config::TIMEOUT_RANGE.end());
+/// 追い修正・期限を縮めた worker を起動できる最小の残り秒数。テスト用に環境変数で変えられる
+/// （`fixup_budget` と同じ変数）。
+fn fixup_min_secs() -> u64 {
+    #[cfg(feature = "test-support")]
+    if let Some(minimum) = env::var("SCRIPTURA_TEST_FIXUP_MIN_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return minimum;
+    }
+    crate::kinds::MIN_FIXUP_SECS
+}
+/// hook の締め切りに合わせた worker の期限。`(期限, 設定より縮めたか)`。残りが足りなければ None（見送り）。
+/// 締め切りが無ければ設定のまま。
+fn worker_budget(options: &MaintenanceOptions, configured: Duration) -> Option<(Duration, bool)> {
+    let Some(deadline) = options.deadline else {
+        return Some((configured, false));
+    };
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(Duration::from_secs(PUBLISH_RESERVE_SECS));
+    if remaining >= configured {
+        Some((configured, false))
+    } else if remaining.as_secs() >= fixup_min_secs() {
+        Some((remaining, true))
+    } else {
+        None
+    }
+}
+/// 公開の各 git の前に、hook の残り時間が足りなければ見送る理由を返す。
+fn publish_budget_error(options: &MaintenanceOptions, operation: &str) -> Option<String> {
+    let deadline = options.deadline?;
+    (deadline.saturating_duration_since(std::time::Instant::now())
+        < Duration::from_secs(PUBLISH_GIT_MIN_SECS))
+    .then(|| crate::t!("maint.publish_postponed", operation = operation).to_string())
+}
 /// `acquire_poll_lock` と同じだが、実行中なら `wait` まで待つ（待つあいだは SQLite の busy ハンドラが再試行する）。
 /// 待っても取れなければ None。
 pub(crate) fn acquire_poll_lock_waiting(wait: Duration) -> Result<Option<Connection>> {
@@ -2878,6 +3022,9 @@ pub fn run() {
     if env::var(WORKER_ENV).as_deref() == Ok("1") {
         return;
     }
+    if crate::app_update::update_applying() {
+        return;
+    }
     let work = || -> Result<Option<String>> {
         let mut raw = String::new();
         io::stdin().read_to_string(&mut raw).map_err(err)?;
@@ -2923,42 +3070,122 @@ pub fn run() {
         _ => {}
     }
 }
+// worker 固有の起動フラグ。Windows の条件式（`worker_command_filter`）と非 Windows の行判定
+// （`is_worker_command_line`）が同じ文字列を使うよう、リテラルをマクロで共有する（`concat!` に渡すため）。
+macro_rules! worker_session_flag {
+    () => {
+        "--no-session-persistence"
+    };
+}
+macro_rules! worker_permission_flag_a {
+    () => {
+        "dangerously-skip-permissions"
+    };
+}
+macro_rules! worker_permission_flag_b {
+    () => {
+        "safe-mode"
+    };
+}
 /// Scriptura の worker のコマンドラインを選ぶ pwsh の条件式（`$_.CommandLine` に対する）。
 /// `--no-session-persistence` と、権限フラグ（`--dangerously-skip-permissions` / `--safe-mode`）の
 /// 両方を持つもの。順序・引用符・間の別引数に依存しない（`.cmd` シム経由でも一致させるため）。
 /// stop-review フックの `claude -p`（権限フラグが無い）は選ばない。`worker_quiescence_error` とテストが共用する。
 pub fn worker_command_filter() -> &'static str {
-    "$_.CommandLine -match '--no-session-persistence' -and $_.CommandLine -match '--(dangerously-skip-permissions|safe-mode)'"
+    concat!(
+        "$_.CommandLine -match '",
+        worker_session_flag!(),
+        "' -and $_.CommandLine -match '--(",
+        worker_permission_flag_a!(),
+        "|",
+        worker_permission_flag_b!(),
+        ")'"
+    )
 }
-/// 中断した worker が残っていないかの確認。
-///
-/// 既知の制約（未対応）: 非 Windows では終了を確認する手段が無く、常に「見送り」を返すため、
-/// worker 実行中に中断した保守の再開が止まったままになる。ここでは意図的に変更していない。
+/// 1 行のコマンドラインが Scriptura の worker か（`worker_command_filter` と同じ条件）。
+#[cfg_attr(windows, allow(dead_code))]
+fn is_worker_command_line(line: &str) -> bool {
+    line.contains(worker_session_flag!())
+        && (line.contains(concat!("--", worker_permission_flag_a!()))
+            || line.contains(concat!("--", worker_permission_flag_b!())))
+}
+/// 中断した worker が残っていないかの確認。残っていない（`None`）、実行中、確認できない（fail-closed）の
+/// どれか。Windows は Win32_Process、それ以外は `ps -A -ww -o args=` の全プロセスの引数で数える。
 pub fn worker_quiescence_error() -> Option<String> {
-    if !cfg!(windows) {
-        return Some(crate::t!("maint.quiescence_unsupported").into());
+    match worker_quiescence() {
+        Quiescence::Stopped => None,
+        Quiescence::Running => Some(crate::t!("maint.quiescence_running").into()),
+        Quiescence::Unknown => Some(crate::t!("maint.quiescence_unknown").into()),
     }
-    let mut c = command("pwsh");
+}
+/// 中断した worker の終了確認の結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiescence {
+    Stopped,
+    Running,
+    Unknown,
+}
+/// `worker_quiescence_error` の 3 値版。
+pub fn worker_quiescence() -> Quiescence {
+    #[cfg(feature = "test-support")]
+    if let Ok(forced) = env::var("SCRIPTURA_TEST_WORKER_QUIESCENCE") {
+        match forced.as_str() {
+            "stopped" => return Quiescence::Stopped,
+            "running" => return Quiescence::Running,
+            "unknown" => return Quiescence::Unknown,
+            _ => {}
+        }
+    }
+    match worker_process_count() {
+        Some(0) => Quiescence::Stopped,
+        Some(_) => Quiescence::Running,
+        None => Quiescence::Unknown,
+    }
+}
+/// 終了確認の期限。
+const QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(15);
+/// worker のプロセス数。数えられなければ `None`。
+#[cfg(not(windows))]
+fn worker_process_count() -> Option<usize> {
+    let mut c = command("ps");
+    c.args(["-A", "-ww", "-o", "args="]);
+    let r = capture(c, None, QUIESCENCE_TIMEOUT, false).ok()?;
+    if r.code != Some(0) {
+        return None;
+    }
+    // `ps` 自身と Scriptura 自身の引数は worker のフラグを持たないので数えない。
+    Some(
+        String::from_utf8_lossy(&r.stdout)
+            .lines()
+            .filter(|l| is_worker_command_line(l))
+            .count(),
+    )
+}
+#[cfg(windows)]
+fn worker_process_count() -> Option<usize> {
     // Scriptura の worker（`worker_command_filter`）の終了を待つ。
     // stop-review フックの `claude -p` など、`--no-session-persistence` だけを持つ他のプロセスは数えない。
+    // スクリプト自身（条件の文字列を引数に持つ）は `Get-CimInstance` を含む行として除く。
     let filter = worker_command_filter();
     let script = format!(
         "$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match '^(claude|node|cmd)(\\.exe)?$' -and {filter} -and $_.CommandLine -notmatch 'Get-CimInstance' }}).Count"
     );
-    c.args(["-NoProfile", "-Command", script.as_str()]);
-    match capture(c, None, Duration::from_secs(15), false) {
-        Ok(r) if r.code == Some(0) && String::from_utf8_lossy(&r.stdout).trim() == "0" => None,
-        Ok(r)
-            if r.code == Some(0)
-                && String::from_utf8_lossy(&r.stdout)
-                    .trim()
-                    .parse::<u64>()
-                    .is_ok() =>
-        {
-            Some(crate::t!("maint.quiescence_running").into())
+    // PowerShell 7 が無ければ Windows PowerShell 5.1 で同じスクリプトを実行する。次へ進むのは起動できない
+    // （NotFound）ときだけで、終了コード 0 以外や期限切れは確認できないとする（待ち時間を重ねない）。
+    let root = env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let legacy = format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    for program in ["pwsh", legacy.as_str()] {
+        let mut c = command(program);
+        c.args(["-NoProfile", "-Command", script.as_str()]);
+        match capture(c, None, QUIESCENCE_TIMEOUT, false) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(r) if r.code == Some(0) => {
+                return String::from_utf8_lossy(&r.stdout).trim().parse().ok();
+            }
+            _ => return None,
         }
-        _ => Some(crate::t!("maint.quiescence_unknown").into()),
     }
+    None
 }
 /// `PATH` から実行ファイルを探す（`which` 相当）。Windows は存在するファイル、それ以外は
 /// 実行ビットのあるファイルだけを対象にする。`path` は PATH 形式の文字列（テストで差し替えられる）。
@@ -3497,7 +3724,9 @@ fn push_note(state: &mut Value, note: String) {
     if !state["notes"].is_array() {
         state["notes"] = json!([]);
     }
-    if let Some(list) = state["notes"].as_array_mut() {
+    if let Some(list) = state["notes"].as_array_mut()
+        && !list.iter().any(|v| v.as_str() == Some(note.as_str()))
+    {
         list.push(json!(note));
     }
 }
@@ -3683,6 +3912,140 @@ fn align_after_to_before(state: &mut Value, kept: &[String]) {
         }
     }
     state["after"] = json!(merged);
+}
+/// 相対パスが統合元（分割を許さない種類の `merge_dir` の直下の Markdown）なら、その種類。
+fn merge_kind_of<'a>(kinds: &'a [ResolvedKind], relative: &str) -> Option<&'a ResolvedKind> {
+    let lower = relative.replace('\\', "/").to_lowercase();
+    kinds
+        .iter()
+        .find(|k| crate::kinds::is_merge_child(k, &lower))
+}
+/// `paths` のうち、`kind` の親文書（統合元を除く、同じ種類の文書）。
+fn merge_parents<'a>(
+    kinds: &[ResolvedKind],
+    kind: &ResolvedKind,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Vec<&'a String> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            merge_kind_of(kinds, p).is_none()
+                && crate::kinds::kind_of_path(kinds, p).is_some_and(|k| k.id() == kind.id())
+        })
+        .collect()
+}
+/// 通常ファイルで、中身が空白だけ（先頭の BOM 1 つは許す。`kinds::is_blank`）か。読めない・UTF-8 でないときは偽。
+fn blank_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && fs::read(path).is_ok_and(|data| crate::kinds::is_blank(&data))
+}
+/// 記録（`state[key]`）で、相対パスの内容が変更前（`before`）と違うか。
+fn recorded_changed(state: &Value, key: &str, relative: &str) -> bool {
+    state[key].get(relative) != state["before"].get(relative)
+}
+/// worker が空にした統合元を消す（restricted の worker は削除できないため）。対象は、許可パスにある統合元の
+/// うち変更前が「ある」通常ファイルで中身が空白だけのもの、かつ同じ種類の親文書のどれかが変更前と違うもの。
+/// 空になった親フォルダーも消す（`discard_outputs` と同じ）。記録は呼び出し側の測定で null になる。
+fn remove_merged_files(root: &Path, kinds: &[ResolvedKind], state: &Value, allowed: &[String]) {
+    let parent_changed = |p: &&String| {
+        document_hash(root, p).is_ok_and(|v| Some(&json!(v)) != state["before"].get(p.as_str()))
+    };
+    for relative in allowed {
+        let Some(kind) = merge_kind_of(kinds, relative) else {
+            continue;
+        };
+        let target = root.join(relative);
+        if state["before"][relative.as_str()].is_null()
+            || !blank_regular_file(&target)
+            || !merge_parents(kinds, kind, allowed)
+                .iter()
+                .any(parent_changed)
+        {
+            continue;
+        }
+        if fs::remove_file(&target).is_ok()
+            && let Some(parent) = target.parent()
+            && parent != root
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+/// 編集できる統合元が無くなったか空白だけになったのに、同じ種類の親文書がどれも変更前から変わっていない
+/// （中身が失われる）なら、その統合元を挙げたハード違反の文。統合元そのものが変更前と同じなら数えない
+/// （もともと空のファイルを worker が触らなかった場合）。
+fn merge_parent_unchanged(
+    root: &Path,
+    kinds: &[ResolvedKind],
+    state: &Value,
+    editable: &[String],
+) -> Option<String> {
+    let lost: Vec<&str> = editable
+        .iter()
+        .filter(|p| {
+            merge_kind_of(kinds, p).is_some_and(|kind| {
+                let target = root.join(p);
+                (fs::symlink_metadata(&target).is_err() || blank_regular_file(&target))
+                    && recorded_changed(state, "after", p)
+                    && !merge_parents(kinds, kind, editable)
+                        .iter()
+                        .any(|q| recorded_changed(state, "after", q))
+            })
+        })
+        .map(String::as_str)
+        .collect();
+    (!lost.is_empty()).then(|| {
+        crate::t!(
+            "maint.merge_parent_unchanged",
+            paths = lost.join(crate::t!("list.separator"))
+        )
+        .to_string()
+    })
+}
+/// 親文書が `before` に 1 つも無い種類の統合元（親を直せないのに空にされるのを防ぐため編集を許さない）。
+fn orphan_merge_files(
+    kinds: &[ResolvedKind],
+    before: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    before
+        .keys()
+        .filter(|p| {
+            merge_kind_of(kinds, p)
+                .is_some_and(|kind| merge_parents(kinds, kind, before.keys()).is_empty())
+        })
+        .cloned()
+        .collect()
+}
+/// AGENTS の統合元を合計の大きさのために凍結したときの通知（凍結していなければ None）。
+fn merge_skipped_note(
+    root: &Path,
+    kinds: &[ResolvedKind],
+    documents: &[PathBuf],
+) -> Option<String> {
+    // 指示側（`settings_frame` の `Merging` 行）の scope は実在する AGENTS だけなので、作成予定・削除済みの
+    // パス（`documents` には入る。測れず常に「凍結」になる）を外して同じ集合にする。
+    let scope = Scope {
+        agents: documents
+            .iter()
+            .filter(|p| is_agents(p) && fs::symlink_metadata(p).is_ok())
+            .cloned()
+            .collect(),
+        ..Scope::default()
+    };
+    let frozen: Vec<String> = kinds
+        .iter()
+        .filter(|k| {
+            k.document == Document::Agents && k.merge_dir.is_some() && k.split_dir.is_none()
+        })
+        .flat_map(|k| crate::kinds::merge_frozen(root, &scope, k))
+        .collect();
+    (!frozen.is_empty()).then(|| {
+        crate::t!(
+            "maint.merge_skipped_size",
+            paths = frozen.join(crate::t!("list.separator"))
+        )
+        .to_string()
+    })
 }
 /// 追い修正が書き始める前に中断した場合に、直前の起動の出力（`after` に測定値が保存されたもの）を
 /// 変更前へ戻す。追い修正が書き始めていれば触らない。最初の起動中の中断（`after`＝`before`）も触らない。
@@ -3979,6 +4342,155 @@ fn ancestor(root: &Path, a: &str, b: &str) -> &'static str {
         _ => "unknown",
     }
 }
+/// リポジトリごとの publication ロックを待たずに取る。取れなければ None。
+fn acquire_publication_lock(lock_path: &Path) -> Result<Option<Connection>> {
+    let lock = Connection::open(lock_path).map_err(err)?;
+    lock.busy_timeout(Duration::ZERO).map_err(err)?;
+    Ok(lock
+        .execute_batch("BEGIN IMMEDIATE")
+        .is_ok()
+        .then_some(lock))
+}
+/// `recover_publication` の結果。
+#[derive(Debug)]
+pub struct RecoverReport {
+    /// 記録の段階。記録が無いときは空。
+    pub phase: String,
+    pub error: Option<String>,
+    /// `("commit" | "unverified_commit" | "superseded_commit", sha)`。
+    pub commits: Vec<(&'static str, String)>,
+    pub changed_paths: Vec<String>,
+    pub index_paths: Vec<String>,
+    /// `worker_running` のときだけ。
+    pub worker: Option<Quiescence>,
+    pub applied: bool,
+    /// 記録の `head`（あれば）。
+    pub record_head: Option<String>,
+    /// いまの HEAD（`git rev-parse HEAD` の読み取りだけ。取れなければ `None`）。
+    pub current_head: Option<String>,
+    /// `--apply` が拒否される理由（未知の段階・worker が動いている）。preview の案内に使う。
+    pub refusal: Option<String>,
+}
+/// 記録が無い・空・complete のいずれか（`recover` が何も取らずに返す状態）。
+fn recover_settled(state: &Value) -> bool {
+    state.as_object().is_none_or(|m| m.is_empty()) || s(state, "phase") == "complete"
+}
+/// 止まった publication の記録を見せ、`apply` なら記録だけを消して complete にする。
+/// git・作業ツリー・index・カーソル・設定には触れない。
+pub fn recover_publication(root: &Path, apply: bool) -> Result<RecoverReport> {
+    let (path, lock_path) = publication_paths(root);
+    let mut report = RecoverReport {
+        phase: String::new(),
+        error: None,
+        commits: Vec::new(),
+        changed_paths: Vec::new(),
+        index_paths: Vec::new(),
+        worker: None,
+        applied: false,
+        record_head: None,
+        current_head: None,
+        refusal: None,
+    };
+    // 記録なし・空・complete なら、ロックもロックファイルも作らずに返す。
+    if recover_settled(&read_state(&path)?) {
+        return Ok(report);
+    }
+    let Some(_poll) = acquire_poll_lock()? else {
+        return Err(crate::t!("maint.busy").into());
+    };
+    let Some(_lock) = acquire_publication_lock(&lock_path)? else {
+        return Err(crate::t!("maint.repo_busy").into());
+    };
+    // ロックを取る間に変わりうるので、読み直して判定する。
+    let mut state = read_state(&path)?;
+    if recover_settled(&state) {
+        return Ok(report);
+    }
+    let phase = s(&state, "phase");
+    report.record_head = Some(s(&state, "head")).filter(|h| !h.is_empty());
+    report.current_head = rt(root, &["rev-parse", "HEAD"]).filter(|h| !h.is_empty());
+    report.error = Some(s(&state, "error")).filter(|e| !e.is_empty());
+    for kind in ["commit", "unverified_commit", "superseded_commit"] {
+        let sha = s(&state, kind);
+        if !sha.is_empty() {
+            report.commits.push((kind, sha));
+        }
+    }
+    report.changed_paths = state["before"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            let now = document_hash(root, k).ok();
+            now.is_none_or(|h| h.map(Value::from).unwrap_or(Value::Null) != **v)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    report.index_paths = state["index_unrestored"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let known = [
+        "worker_pending",
+        "worker_running",
+        "ready",
+        "worker_failed",
+        "interrupted_recovered",
+        "committing",
+        "staged",
+        "push_pending",
+    ];
+    if !known.contains(&phase.as_str()) {
+        // phase が無い・空の記録も未知の段階として扱う。`report.phase` は機械向けの識別子
+        // 「(none)」、人向けの文では辞書の訳を使う。
+        let shown = if phase.is_empty() {
+            crate::t!("ops.recover_phase_none").to_string()
+        } else {
+            phase.clone()
+        };
+        report.phase = if phase.is_empty() {
+            "(none)".to_string()
+        } else {
+            phase
+        };
+        let refusal = crate::t!("ops.recover_unknown_phase", phase = shown);
+        if apply {
+            return Err(refusal);
+        }
+        report.refusal = Some(refusal);
+        return Ok(report);
+    }
+    if phase == "worker_running" {
+        report.worker = Some(worker_quiescence());
+        if report.worker == Some(Quiescence::Running) {
+            let refusal = crate::t!("ops.recover_worker_running").to_string();
+            if apply {
+                return Err(refusal);
+            }
+            report.refusal = Some(refusal);
+        }
+    }
+    if apply {
+        let recovered = json!({
+            "phase": phase,
+            "error": report.error,
+            "commits": report.commits.iter().map(|(k, v)| json!({"kind": k, "sha": v})).collect::<Vec<_>>(),
+            "at": crate::timing::now_secs(),
+        });
+        let mut next = json!({
+            "phase": "complete",
+            "error": null,
+            "history": state["history"].take(),
+            "recovered": recovered,
+        });
+        save_publication(&path, &mut next)?;
+        report.applied = true;
+    }
+    report.phase = phase;
+    Ok(report)
+}
 /// 旧来の呼び出し口（互換動作: 3 文書・権限バイパス）。
 pub fn maintain_and_publish(
     root: &Path,
@@ -4009,11 +4521,9 @@ pub fn maintain_and_publish_with(
     let work = || -> Result<Option<String>> {
         let (path, lock_path) = publication_paths(root);
         fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
-        let lock = Connection::open(lock_path).map_err(err)?;
-        lock.busy_timeout(Duration::ZERO).map_err(err)?;
-        if lock.execute_batch("BEGIN IMMEDIATE").is_err() {
+        let Some(_lock) = acquire_publication_lock(&lock_path)? else {
             return Ok(Some(crate::t!("maint.repo_busy").into()));
-        }
+        };
         publish_locked_with(
             root,
             reason,
@@ -4084,6 +4594,9 @@ fn hard_violation(
         && let Some(v) = violations.iter().find(|v| !v.is_soft())
     {
         hard = Some(crate::kinds::violations_message(std::slice::from_ref(v)));
+    }
+    if hard.is_none() {
+        hard = merge_parent_unchanged(root, &resolved, state, editable);
     }
     // CHANGELOG のリリース済みエントリ不変の検査（権限モードに関係なく通る）。
     // 編集前の内容は保守開始時の HEAD（`state.head`）の CHANGELOG.md。記録のハッシュが null なら新規作成で、
@@ -4212,6 +4725,32 @@ pub fn publish_locked_with(
             return Ok(None);
         }
         if head != commit {
+            // 送信を証明できない。HEAD がリモートの先端と同じで、コミットがその履歴に含まれないと
+            // 確かめられたときだけ（利用者が戻して別の push をした場合）、push せずに諦める。
+            // 確かめられなければ今までどおり止める（コミットは reflog とオブジェクトに残る）。
+            let missing =
+                run_git_settled(root, &["cat-file", "-e", &format!("{commit}^{{commit}}")])
+                    == Some(None);
+            let relation = if missing {
+                "no"
+            } else {
+                ancestor(root, &commit, &head)
+            };
+            if head == remote_head && relation == "no" {
+                state["phase"] = json!("complete");
+                state["superseded"] = json!("push_pending");
+                state["superseded_commit"] = json!(commit);
+                if let Some(m) = state.as_object_mut() {
+                    m.remove("commit");
+                }
+                state["error"] = Value::Null;
+                push_note(
+                    &mut state,
+                    crate::t!("maint.pending_commit_superseded", commit = commit).to_string(),
+                );
+                save_publication(path, &mut state)?;
+                return Ok(None);
+            }
             return fail(path, &mut state, crate::t!("maint.sent_unprovable"));
         }
     }
@@ -4243,10 +4782,55 @@ pub fn publish_locked_with(
     }
     // 分割先の記録（`split_dirs`）をこの呼び出しで作ったか。前の呼び出しの記録は起動前に取り直す。
     let mut split_recorded_now = false;
+    // worker の期限（`worker_budget`）。新しい保守の記録・違反だけを直す再実行の記録を書く前に 1 回だけ
+    // 判定し、見送るなら何も保存せず返す。判定した値は worker の起動でそのまま使う。
+    let mut early_budget: Option<(Duration, bool)> = None;
     // 検査に違反して止まったままの記録（ready・worker_failed）は、HEAD が進んだ（新しい push や利用者の
     // commit があった）ら、worker の出力のうち現在も記録どおりのものだけを戻して、新しい保守として処理する
     // （そのまま失敗にすると以後ずっと保守されない）。
     let mut stale_note: Option<String> = None;
+    // commit 前の `staged` で止まった記録は、HEAD が進んだら破棄して新しい保守にする。index・作業ツリー・ref には
+    // 触れない（commit・push の方向へは倒さず、触らずに知らせる）。commit 後の検査で止めた印があれば併せて知らせる。
+    if s(&state, "phase") == "staged"
+        && head
+            != state
+                .get("commit")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| state["head"].as_str().unwrap_or(""))
+    {
+        // 新しい保守として worker を起動する記録なので、残り時間が足りなければ、破棄の前に（記録も作業ツリーも
+        // 変えずに）見送る。
+        early_budget = worker_budget(options, Duration::from_secs(loop_timeout_secs(options)));
+        if early_budget.is_none() {
+            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+        }
+        let paths: Vec<String> = state["before"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, v)| state["after"].get(k.as_str()) != Some(*v))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut note = crate::t!(
+            "maint.stale_staged_left",
+            paths = paths.join(crate::t!("list.separator"))
+        )
+        .to_string();
+        let unverified = s(&state, "unverified_commit");
+        if !unverified.is_empty() {
+            note = crate::t!(
+                "maint.join_sentences",
+                first = note,
+                second = crate::t!("maint.stale_unverified_commit", commit = unverified)
+            )
+            .to_string();
+        }
+        stale_note = Some(note);
+        state["phase"] = json!("complete");
+        state["error"] = Value::Null;
+    }
     if ["ready", "worker_failed"].contains(&s(&state, "phase").as_str())
         && head
             != state
@@ -4254,6 +4838,10 @@ pub fn publish_locked_with(
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| state["head"].as_str().unwrap_or(""))
     {
+        early_budget = worker_budget(options, Duration::from_secs(loop_timeout_secs(options)));
+        if early_budget.is_none() {
+            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+        }
         let kept = discard_outputs(root, &state);
         // 期限切れで出力を戻し済みの記録は、違反の出力を破棄した旨の通知を出さない（既に戻して通知済み）。
         // 追い修正の期限切れは最初の起動の出力が残る（`after`≠`before`）ので、破棄を通知する。
@@ -4278,6 +4866,31 @@ pub fn publish_locked_with(
     {
         if !destination_matches(&state) {
             return fail(path, &mut state, crate::t!("maint.destination_changed"));
+        }
+        // add／write-tree の失敗で index に文書の変更が残り、戻せなかった記録は、利用者が unstage して
+        // HEAD も記録のままのときだけ、止める前の段階へ戻して続ける。それ以外は同じ理由を返す。
+        if let Some(list) = state["index_unrestored"].as_array() {
+            let paths: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if head == s(&state, "head") && staged_paths_clear(root, &paths) {
+                let from = s(&state, "index_unrestored_from");
+                state["phase"] = json!(if from.is_empty() {
+                    "ready"
+                } else {
+                    from.as_str()
+                });
+                if let Some(m) = state.as_object_mut() {
+                    for key in ["index_unrestored", "index_unrestored_from", "index"] {
+                        m.remove(key);
+                    }
+                }
+                state["error"] = Value::Null;
+                save_publication(path, &mut state)?;
+            } else {
+                return Ok(Some(s(&state, "error")));
+            }
         }
         if s(&state, "phase") == "committing" {
             // 実行結果が未確定で止めた記録は、そのまま同じ理由を返す（再処理しない）。判定は文言ではなく
@@ -4415,11 +5028,29 @@ pub fn publish_locked_with(
                     .is_some_and(|ids| ids.iter().any(|id| id == k.id()))
             })
             .collect();
+        // 親文書を直せない種類の統合元は、空にされて中身を失わないよう編集を許さない。
+        for orphan in orphan_merge_files(&split_kinds, &before) {
+            before.remove(&orphan);
+        }
         let editable: Vec<String> = before.keys().cloned().collect();
         let split_dirs = split_grants(root, &split_kinds, documents, &editable);
         split_recorded_now = true;
+        // 記録（`worker_pending`）を書く前に期限を判定する。見送るときは何も保存しない（残した記録は、利用者の
+        // 編集や HEAD の進みで以後の保守を止めうるため）。
+        early_budget = early_budget
+            .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))));
+        if early_budget.is_none() {
+            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+        }
         state = json!({"phase":"worker_pending","head":head,"branch":branch,"remote":remote,"ref":reference,"destination":destination,"before":before,"after":before,"ignored_before":ignored,"error":null,"history":history,"poll_fingerprint":fingerprint,"validation_dirs":validations,"kinds":kind_ids,"split_dirs":split_dirs});
         if let Some(note) = stale_note {
+            push_note(&mut state, note);
+        }
+        if let Some(note) = merge_skipped_note(root, &split_kinds, documents)
+            && !state["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| n == &json!(note)))
+        {
             push_note(&mut state, note);
         }
         save_publication(path, &mut state)?;
@@ -4437,6 +5068,11 @@ pub fn publish_locked_with(
             Vec::new()
         };
     if !resume_fix.is_empty() {
+        early_budget = early_budget
+            .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))));
+        if early_budget.is_none() {
+            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+        }
         state["agents_resumed"] = json!(true);
         state["phase"] = json!("worker_failed");
         save_publication(path, &mut state)?;
@@ -4538,10 +5174,22 @@ pub fn publish_locked_with(
             split_creation_note(&grants, &allowed),
             crate::kinds::agents_required_note(&existing_agents)
         );
+        // hook の残り時間が足りなければ、publication 状態を変えずに次の hook へ見送る（段階は
+        // worker_pending／worker_failed のまま。`fail` で書くと期限切れの理由を上書きする）。新しい記録と
+        // 違反だけを直す再実行は、記録の前に判定済み（`early_budget`）の値をそのまま使う。
+        let Some((first_timeout, limited)) = early_budget
+            .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))))
+        else {
+            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+        };
         state["phase"] = json!("worker_running");
         if let Some(m) = state.as_object_mut() {
             m.remove("worker_timed_out");
             m.remove("timeout_note");
+            m.remove("worker_budget_limited");
+        }
+        if limited {
+            state["worker_budget_limited"] = json!(true);
         }
         save_publication(path, &mut state)?;
         let started = std::time::Instant::now();
@@ -4557,7 +5205,8 @@ pub fn publish_locked_with(
             let split = split_remaining(&grants, &allowed);
             crate::kinds::fixup_prompt(&resolved_kinds, &[], &resume_fix, &allowed, &split)
         };
-        let mut timeout = Duration::from_secs(loop_timeout_secs(options));
+        let mut timeout = first_timeout;
+        let budget_secs = first_timeout.as_secs();
         // 追い修正（ready からの再開による最初の起動を含む）を起動する直前の内容と記録。その追い修正が
         // 終了を確認できるタイムアウトになったとき、書いた変更だけをこの内容へ戻す。
         // 通常の最初の起動は変更前（`before`）の内容、ready からの再開は直前の記録（`after`）の内容。
@@ -4583,6 +5232,9 @@ pub fn publish_locked_with(
             crate::activity::phase("checking");
             // 終了を確認できないタイムアウトは、何も戻さず従来どおり停止する（子孫がまだ書くかもしれない）。
             if let Some(failure) = outcome.as_ref().filter(|f| f.timed_out && !f.confirmed) {
+                // phase は worker_running のまま。同じ対象コミットでは hook から再実行しない印を残す
+                // （run-now か新しい push で、終了確認を通ってから復旧する）。
+                state["worker_timed_out"] = json!(true);
                 return fail(
                     path,
                     &mut state,
@@ -4676,6 +5328,10 @@ pub fn publish_locked_with(
             }
             if !violation.is_empty() {
                 state["violation"] = Value::Object(violation);
+            }
+            // 正常に終わった worker（追い修正を含む）が空にした統合元は、ここで消す（記録は直後の測定で null）。
+            if error.is_none() && timed_out_message.is_none() && split.rejected.is_empty() {
+                remove_merged_files(root, &resolved_kinds, &state, &allowed);
             }
             let mut after = serde_json::Map::new();
             for relative in &allowed {
@@ -4781,7 +5437,7 @@ pub fn publish_locked_with(
             if (violations.is_empty() && agents.is_empty()) || fixups >= max_fixups {
                 break None;
             }
-            let Some(budget) = fixup_budget(loop_timeout_secs(options), started.elapsed()) else {
+            let Some(budget) = fixup_budget(budget_secs, started.elapsed()) else {
                 break None;
             };
             // 直前の内容を持てない（読めない・記録と違う）なら、書きかけを戻せないので追い修正は起動しない。
@@ -4940,7 +5596,16 @@ pub fn publish_locked_with(
     if s(&state, "phase") == "staged"
         && run_git(root, &["write-tree"]) != Some(s(&state, "index").into_bytes())
     {
-        return fail(path, &mut state, crate::t!("maint.index_changed"));
+        // 同じ HEAD のまま利用者が unstage したなら、add の前（ready）へ戻して続ける。
+        if staged_paths_clear(root, &changed) {
+            state["phase"] = json!("ready");
+            if let Some(m) = state.as_object_mut() {
+                m.remove("index");
+            }
+            save_publication(path, &mut state)?;
+        } else {
+            return fail(path, &mut state, crate::t!("maint.index_changed"));
+        }
     }
     let mut args = vec!["diff", "--cached", "--name-only", "--"];
     args.extend(changed.iter().map(String::as_str));
@@ -4948,6 +5613,7 @@ pub fn publish_locked_with(
         return fail(path, &mut state, crate::t!("maint.staged_elsewhere"));
     }
     let mut operation = "ls-remote";
+    let mut prior_phase = String::new();
     crate::activity::phase("checking");
     let publish = (|| -> Result<Option<String>> {
         let remote_head = gt(root, &["ls-remote", "--exit-code", &remote, &reference])?
@@ -4987,11 +5653,15 @@ pub fn publish_locked_with(
                 return fail(path, &mut state, e);
             }
             operation = "diff-check";
-            let mut a = vec!["diff", "--check", "--"];
-            a.extend(changed.iter().map(String::as_str));
-            git(root, &a)?;
+            whitespace_check(root, &s(&state, "head"), &changed)?;
+            if s(&state, "phase") != "staged"
+                && let Some(e) = publish_budget_error(options, "add")
+            {
+                return fail(path, &mut state, e);
+            }
             if s(&state, "phase") != "staged" {
                 operation = "add";
+                prior_phase = s(&state, "phase");
                 crate::activity::phase("committing");
                 state["phase"] = json!("committing");
                 save_publication(path, &mut state)?;
@@ -5009,6 +5679,9 @@ pub fn publish_locked_with(
                     crate::t!("maint.kept_diff_index", error = e),
                 );
             }
+            if let Some(e) = publish_budget_error(options, "commit") {
+                return fail(path, &mut state, e);
+            }
             operation = "commit";
             crate::activity::phase("committing");
             let mut a = vec![
@@ -5021,6 +5694,10 @@ pub fn publish_locked_with(
             a.extend(changed.iter().map(String::as_str));
             git(root, &a)?;
             let committed = gt(root, &["rev-parse", "HEAD"])?;
+            // 検査が終わるまでは、作ったコミットを検証できていない印として残す（push はしない）。
+            state["unverified_commit"] = json!(committed);
+            // 検査中に hook が止められても印が残るよう、ここで保存する。
+            save_publication(path, &mut state)?;
             if gt(root, &["rev-parse", &format!("{committed}^")])? != s(&state, "head") {
                 return fail(path, &mut state, crate::t!("maint.commit_parent_changed"));
             }
@@ -5064,6 +5741,9 @@ pub fn publish_locked_with(
                 }
             }
             state["commit"] = json!(committed);
+            if let Some(m) = state.as_object_mut() {
+                m.remove("unverified_commit");
+            }
             state["phase"] = json!("push_pending");
             save_publication(path, &mut state)?;
         }
@@ -5075,6 +5755,9 @@ pub fn publish_locked_with(
             return fail(path, &mut state, crate::t!("maint.kept_commit", error = e));
         }
         if let Some(e) = external_pr_error(root, &remote, &reference) {
+            return fail(path, &mut state, e);
+        }
+        if let Some(e) = publish_budget_error(options, "push") {
             return fail(path, &mut state, e);
         }
         git(
@@ -5099,6 +5782,37 @@ pub fn publish_locked_with(
                 let message = crate::t!("maint.outcome_unknown", operation = operation);
                 state["outcome_unknown_error"] = json!(message);
                 return fail(path, &mut state, message);
+            }
+            if operation == "add" {
+                // add／write-tree の確定した失敗。git add は一部のパスを stage して失敗することがあるので、
+                // 文書のパスだけ HEAD の内容へ戻す。戻せたら add の前へ、戻せなければ自動再処理を止める。
+                let from = if prior_phase.is_empty() {
+                    "ready".to_string()
+                } else {
+                    prior_phase.clone()
+                };
+                if unstage_paths(root, &changed) {
+                    state["phase"] = json!(from);
+                    if let Some(m) = state.as_object_mut() {
+                        m.remove("index");
+                    }
+                    return fail(
+                        path,
+                        &mut state,
+                        crate::t!("maint.publish_failed", operation = "add"),
+                    );
+                }
+                state["phase"] = json!("committing");
+                state["index_unrestored"] = json!(changed);
+                state["index_unrestored_from"] = json!(from);
+                return fail(
+                    path,
+                    &mut state,
+                    crate::t!(
+                        "maint.index_unrestored",
+                        paths = changed.join(crate::t!("list.separator"))
+                    ),
+                );
             }
             fail(
                 path,

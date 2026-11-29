@@ -79,10 +79,50 @@ fn hooks_json_uses_async_exec_form() {
         assert_eq!(h["command"], "${CLAUDE_PLUGIN_ROOT}/bin/scriptura");
         assert_eq!(h["args"], serde_json::json!(["hook"]));
         assert_eq!(h["async"], true);
-        assert!(h["timeout"].as_u64().unwrap() >= 1500);
+        assert_eq!(
+            h["timeout"].as_u64(),
+            Some(scriptura::maintenance::HOOK_TIMEOUT_SECS)
+        );
     }
     // フックが参照するランチャーが実在する。
     assert!(plugin_dir().join("bin/scriptura").is_file());
+}
+
+/// settings.json へ登録する hook（`connect::merge_hooks`）と、プラグインの hooks.json が、
+/// イベントごとに同じ並びで `matcher`・`args`・`if`・`timeout`・`async` を持つ（`command` と `statusMessage` は比べない）。
+#[test]
+fn settings_registration_matches_hooks_json() {
+    let plugin = read_json(&plugin_dir().join("hooks/hooks.json"));
+    let mut settings = serde_json::json!({});
+    scriptura::connect::merge_hooks(&mut settings, Path::new("/opt/scriptura/bin/scriptura"))
+        .unwrap();
+    let events = ["PostToolUse", "PostToolUseFailure", "SessionStart"];
+    assert_eq!(settings["hooks"].as_object().unwrap().len(), events.len());
+    for event in events {
+        let ours = settings["hooks"][event].as_array().unwrap();
+        let theirs = plugin["hooks"][event].as_array().unwrap();
+        assert_eq!(ours.len(), theirs.len(), "{event}");
+        for (a, b) in ours.iter().zip(theirs) {
+            assert_eq!(a["matcher"], b["matcher"], "{event}");
+            let (a, b) = (&a["hooks"], &b["hooks"]);
+            assert_eq!(a.as_array().unwrap().len(), b.as_array().unwrap().len());
+            for (a, b) in a.as_array().unwrap().iter().zip(b.as_array().unwrap()) {
+                for key in ["type", "if", "timeout", "async"] {
+                    assert_eq!(a.get(key), b.get(key), "{event} {key}");
+                }
+                // `args` は OS で分かれる。Windows は exec form（プラグインと同じ）、それ以外は shell form。
+                if cfg!(windows) {
+                    assert_eq!(a.get("args"), b.get("args"), "{event} args");
+                } else {
+                    assert!(a.get("args").is_none(), "{event} args");
+                    assert_eq!(
+                        a["command"], "\"/opt/scriptura/bin/scriptura\" hook",
+                        "{event} command"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

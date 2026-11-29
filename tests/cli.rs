@@ -1078,6 +1078,20 @@ fn doctor_verify_checks_the_plugin_bundle_hashes() {
 // connect --remove
 // ---------------------------------------------------------------------------
 
+/// 登録した hook（または `connect --json` の出力）が、その OS の形になっている。
+/// Windows は exec form（`command` は `/` 区切りの実行ファイル、`args` は `["hook"]`）、
+/// それ以外は shell form（`"<パス>" hook` の 1 文字列で `args` は無い）。
+fn assert_registered(hook_or_output: &Value, exe: &str) {
+    let path = exe.replace('\\', "/");
+    if cfg!(windows) {
+        assert_eq!(hook_or_output["command"], path);
+        assert_eq!(hook_or_output["args"], json!(["hook"]));
+    } else {
+        assert_eq!(hook_or_output["command"], format!("\"{path}\" hook"));
+        assert!(hook_or_output.get("args").is_none());
+    }
+}
+
 /// `connect --apply` は旧登録の Stop hook を外して新しい登録（PostToolUse・PostToolUseFailure・SessionStart）へ置き換え、
 /// JSON の `events` に登録するイベントを返す。`--remove` の `events` は新旧すべて。
 #[test]
@@ -1099,6 +1113,8 @@ fn connect_apply_migrates_a_stop_registration_and_reports_events() {
         (v["applied"].clone(), v["changed"].clone()),
         (json!(false), json!(true))
     );
+    // Windows は exec form（`args` が出る）、それ以外は shell form（`args` は出ない）。
+    assert_registered(&v, EXE);
     let out = fx.run(&["connect", "claude-code", "--executable", EXE, "--apply"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let after: Value = serde_json::from_slice(&fs::read(fx.settings_path()).unwrap()).unwrap();
@@ -1113,11 +1129,14 @@ fn connect_apply_migrates_a_stop_registration_and_reports_events() {
         assert_eq!(entries[0]["matcher"], "Bash");
         assert_eq!(entries[0]["hooks"][0]["if"], "Bash(* push*)");
         assert_eq!(entries[1]["hooks"][0]["if"], "PowerShell(* push*)");
+        // 書かれた hook はその OS の登録の形。
+        assert_registered(&entries[0]["hooks"][0], EXE);
     }
     assert_eq!(
         after["hooks"]["SessionStart"][0]["matcher"],
         "startup|resume"
     );
+    assert_registered(&after["hooks"]["SessionStart"][0]["hooks"][0], EXE);
     // 冪等。
     let again = fx
         .run(&["connect", "claude-code", "--executable", EXE, "--json"])
@@ -1169,6 +1188,7 @@ fn stop_hook_migrates_the_old_registration_once_without_creating_state() {
         after["hooks"]["PostToolUse"][0]["hooks"][0]["if"],
         "Bash(* push*)"
     );
+    assert_registered(&after["hooks"]["PostToolUse"][0]["hooks"][0], EXE);
     assert_eq!(
         after["hooks"]["PostToolUseFailure"]
             .as_array()
@@ -1222,7 +1242,7 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
                 {"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt"}]}
             ],
             "SessionStart": [
-                {"matcher": "startup|resume", "hooks": [{"type": "command", "command": "\"C:/x/Scriptura/bin/scriptura.exe\" hook"}]}
+                {"matcher": "startup|resume", "hooks": [{"type": "command", "command": "C:/x/Scriptura/bin/scriptura.exe", "args": ["hook"]}]}
             ],
             "Notification": [{"hooks": [{"type": "command", "command": "notify"}]}]
         }
@@ -1331,6 +1351,77 @@ fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent()
 // ---------------------------------------------------------------------------
 // run-now
 // ---------------------------------------------------------------------------
+
+/// 止まった publication の記録を、`fx` の隔離した状態フォルダーへ書く（このテストのプロセスの
+/// `SCRIPTURA_DB` を一時的に合わせて、記録の場所を製品と同じ関数で求める）。
+fn write_stuck_record(fx: &Fx, phase: &str) -> PathBuf {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = env::var_os("SCRIPTURA_DB");
+    unsafe { env::set_var("SCRIPTURA_DB", fx.state_db()) };
+    let (record, _) = scriptura::maintenance::publication_paths(&fx.repo);
+    unsafe {
+        match previous {
+            Some(value) => env::set_var("SCRIPTURA_DB", value),
+            None => env::remove_var("SCRIPTURA_DB"),
+        }
+    }
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let state = json!({"phase": phase, "error": "stopped for the test", "commit": "abc123", "before": {}, "history": []});
+    fs::write(&record, serde_json::to_vec(&state).unwrap()).unwrap();
+    record
+}
+
+#[test]
+fn recover_previews_then_clears_the_record_and_never_touches_settings() {
+    let fx = Fx::new();
+    let repo = fx.repo.to_str().unwrap().to_owned();
+    let nothing = fx.run(&["recover", "--repo", &repo, "--json"]);
+    assert_eq!(nothing.code, 0, "{}", nothing.stderr);
+    let v = nothing.json();
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["phase"], json!(""));
+    assert_eq!(v["applied"], json!(false));
+    assert!(v["message"].as_str().unwrap().contains("記録はありません"));
+    assert!(!fx.config_path().exists() && !fx.base.join("state/publications").exists());
+
+    let record = write_stuck_record(&fx, "push_pending");
+    let preview = fx.run(&["recover", "--repo", &repo, "--json"]);
+    assert_eq!(preview.code, 0, "{}", preview.stderr);
+    let v = preview.json();
+    assert_eq!(v["phase"], json!("push_pending"));
+    assert_eq!(v["applied"], json!(false));
+    assert_eq!(v["error"], json!("stopped for the test"));
+    assert_eq!(v["commits"], json!([{"kind": "commit", "sha": "abc123"}]));
+    assert_eq!(v["workerCheck"], Value::Null);
+    assert_eq!(v["recordHead"], Value::Null);
+    assert!(v["currentHead"].as_str().is_some_and(|h| h.len() >= 40));
+    let human = fx.run(&["recover", "--repo", &repo]);
+    assert!(
+        human.stdout.contains("stopped for the test"),
+        "{}",
+        human.stdout
+    );
+
+    // --repo を省くと、cwd のリポジトリがあっても拒否し、記録は変えない（preview も同じ）。
+    let bytes = fs::read(&record).unwrap();
+    for args in [&["recover", "--json"][..], &["recover", "--apply", "--json"][..]] {
+        let out = fx.exec(args, &[], None, Some(&fx.repo));
+        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert_eq!(out.json()["ok"], json!(false));
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+
+    let applied = fx.run(&["recover", "--repo", &repo, "--apply", "--json"]);
+    assert_eq!(applied.code, 0, "{}", applied.stderr);
+    assert_eq!(applied.json()["applied"], json!(true));
+    assert!(!fx.config_path().exists());
+    let again = fx.run(&["recover", "--repo", &repo, "--json"]);
+    assert_eq!(again.json()["phase"], json!(""));
+
+    let help = fx.run(&["--help"]);
+    assert!(help.stdout.contains("recover --repo <path> [--apply]"));
+}
 
 #[test]
 fn run_now_refuses_unregistered_repositories_and_missing_config() {
@@ -1521,9 +1612,12 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(readme["builtin"], true);
     assert_eq!(readme["maxChars"], 8000);
     assert_eq!(readme["maxBytes"], Value::Null);
-    // 上限を設定した種類は既定で docs/<id> へ分割できる（上限の無い種類・CHANGELOG は分割しない）。
-    assert_eq!(readme["splitDir"], "docs/readme");
+    // README は既定で分割を許さない（上限があっても分割先を持たない）。上限の無い種類・CHANGELOG も持たない。
+    assert_eq!(readme["allowSplit"], false);
+    assert_eq!(readme["splitDir"], Value::Null);
+    assert_eq!(kind_of(&v, "agents")["allowSplit"], true);
     assert_eq!(kind_of(&v, "agents")["splitDir"], Value::Null);
+    assert_eq!(kind_of(&v, "changelog")["allowSplit"], false);
     assert_eq!(kind_of(&v, "changelog")["splitDir"], Value::Null);
     assert_eq!(
         readme["paths"],
@@ -1543,6 +1637,7 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(arch["template"]["spec"], "templates/architecture.md");
     assert_eq!(arch["template"]["state"], "ok");
     assert_eq!(arch["maxChars"], 15000);
+    assert_eq!(arch["allowSplit"], true);
     assert_eq!(arch["splitDir"], "docs/architecture");
     assert_eq!(
         arch["timing"],

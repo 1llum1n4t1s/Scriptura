@@ -23,6 +23,8 @@ on:
       - 'plugins/**'
       - '.claude-plugin/**'
       - '.cargo/**'
+      # テストのグループ分けと quiescence プロファイルを決める nextest の設定。
+      - '.config/nextest.toml'
       - 'Cargo.toml'
       - 'build.rs'
       - 'scripts/velopack/**'

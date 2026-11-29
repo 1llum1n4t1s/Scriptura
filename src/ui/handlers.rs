@@ -54,8 +54,11 @@ where
 {
     let language = crate::locale::current();
     let csrf = guard::captured_csrf();
+    let page = super::locale::current_page();
     tokio::task::spawn_blocking(move || {
-        guard::scoped_csrf(csrf, || crate::locale::scoped(language, f))
+        super::locale::scoped_page(page, || {
+            guard::scoped_csrf(csrf, || crate::locale::scoped(language, f))
+        })
     })
 }
 
@@ -873,6 +876,7 @@ fn restart_args(state: &AppState) -> Option<Vec<String>> {
         return Some(super::resident_args(
             (port != super::DEFAULT_PORT).then_some(port),
             false,
+            !state.saves_logins(),
         ));
     }
     let _ = state;
@@ -935,24 +939,27 @@ fn run_panel_install(
 pub async fn update_install(State(state): State<AppState>, headers: HeaderMap) -> Response {
     use crate::app_update::PanelInstall;
     // 二重のインストールは受けない（後の要求が、先の引き継ぎのファイルを上書き・削除しないため）。
-    let Some(install) = state.begin_install() else {
-        return update_reply(
-            &state,
-            &headers,
-            "busy",
-            crate::t!("ui.updates.busy").to_string(),
-            serde_json::json!({}),
-        );
+    let install = match state.begin_install() {
+        super::InstallStart::Started(install) => install,
+        super::InstallStart::Busy => {
+            return update_reply(
+                &state,
+                &headers,
+                "busy",
+                crate::t!("ui.updates.busy").to_string(),
+                serde_json::json!({}),
+            );
+        }
+        super::InstallStart::Jobs => {
+            return update_reply(
+                &state,
+                &headers,
+                "jobs",
+                crate::t!("ui.updates.jobs").to_string(),
+                serde_json::json!({}),
+            );
+        }
     };
-    if state.has_running_jobs() {
-        return update_reply(
-            &state,
-            &headers,
-            "jobs",
-            crate::t!("ui.updates.jobs").to_string(),
-            serde_json::json!({}),
-        );
-    }
     let restart = restart_args(&state);
     let restarts = restart.is_some();
     // 常駐で再起動するときだけ、適用の依頼の直前（取得・検証の後）に引き継ぎ鍵を発行する（JSON 応答にだけ載せる）。
@@ -960,8 +967,6 @@ pub async fn update_install(State(state): State<AppState>, headers: HeaderMap) -
     let issued: std::sync::Arc<Mutex<Option<String>>> = std::sync::Arc::default();
     let (worker_state, worker_issued) = (state.clone(), issued.clone());
     let outcome = blocking(move || {
-        // 排他は、このクロージャが終わる（失敗・panic の巻き戻しを含む）まで持つ。
-        let _install = install;
         let issue = || {
             *worker_issued.lock().unwrap_or_else(|p| p.into_inner()) = worker_state.issue_handoff();
         };
@@ -978,7 +983,16 @@ pub async fn update_install(State(state): State<AppState>, headers: HeaderMap) -
             before: &issue,
             failed: &withdraw,
         };
-        run_panel_install(restart, wants_handoff.then_some(&hooks))
+        // 排他は、このクロージャが終わる（失敗・panic の巻き戻しを含む）と下ろす。適用に進んだときだけ、
+        // 再起動まで下ろさない（その間に「今すぐ保守」を始めさせない）。
+        let result = run_panel_install(restart, wants_handoff.then_some(&hooks));
+        if matches!(result, PanelInstall::Applying(_)) {
+            install.keep();
+            // 依頼している間に接続が切れて future が捨てられても、印だけが残らないよう、終了の通知もここで出す
+            // （`.await` の後の通知と重なっても `notify_one` は許可を 1 つ貯めるだけ。graceful shutdown は処理中の応答を待つ）。
+            worker_state.shutdown.notify_one();
+        }
+        result
     })
     .await;
     let mut handoff_key = issued.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1203,10 +1217,10 @@ pub async fn repo_detail(
                             .last_done
                             .as_ref()
                             .map(|r| {
-                                format!(
-                                    "{}（{}）",
-                                    views::local_time(&read::unix_text(r.last_done_at)),
-                                    &r.last_commit[..r.last_commit.len().min(12)]
+                                crate::t!(
+                                    "ui.repo.last_done_at",
+                                    time = views::local_time(&read::unix_text(r.last_done_at)),
+                                    commit = views::short_sha(&r.last_commit)
                                 )
                             })
                             .unwrap_or_else(|| crate::t!("ui.repo.no_record").into()),
@@ -1221,7 +1235,7 @@ pub async fn repo_detail(
             .map(|c| CursorRow {
                 upstream: c.upstream,
                 updated_at: c.updated_at,
-                pushed_commit: c.pushed_commit[..c.pushed_commit.len().min(12)].to_string(),
+                pushed_commit: views::short_sha(&c.pushed_commit),
                 error: c.error.map(|e| views::redact(&e)).unwrap_or_default(),
             })
             .collect();
@@ -1523,14 +1537,43 @@ struct JobResult {
     message: String,
 }
 
-/// run-now のジョブ一覧（新しい 20 件だけ保つ）。
+/// ジョブ履歴の上限（完了済みだけを古い順に追い出す。実行中は消さない）。
+const JOB_HISTORY_LIMIT: usize = 20;
+
+/// run-now のジョブ一覧（完了済みは新しい 20 件だけ保つ）と、更新のインストール中の印
+/// （run-now の受付と同じロックの下で読み書きし、すれ違いを防ぐ）。
 #[derive(Default)]
 pub struct Jobs {
     next: u64,
     list: BTreeMap<u64, Job>,
+    installing: bool,
 }
 
 impl Jobs {
+    /// 更新のインストール中か。
+    pub(crate) fn installing(&self) -> bool {
+        self.installing
+    }
+
+    pub(crate) fn set_installing(&mut self, on: bool) {
+        self.installing = on;
+    }
+
+    /// 件数が `limit` を超える間、完了済みのうち最も古いものを消す（完了済みが無ければ止める）。
+    pub(crate) fn evict_completed(&mut self, limit: usize) {
+        while self.list.len() > limit {
+            let Some(oldest) = self
+                .list
+                .iter()
+                .find(|(_, j)| j.result.is_some())
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.list.remove(&oldest);
+        }
+    }
+
     /// 実行中の件数。
     pub fn running(&self) -> usize {
         self.list.values().filter(|j| j.result.is_none()).count()
@@ -1580,6 +1623,12 @@ pub async fn repo_run_now(
             }
             let id = {
                 let mut jobs = s.jobs.lock().unwrap_or_else(|p| p.into_inner());
+                // 更新のインストール中（適用後の再起動待ちを含む）は始めない。
+                if jobs.installing() {
+                    return Err(UpdateError::Rejected(
+                        crate::t!("ui.error.update_installing").into(),
+                    ));
+                }
                 if jobs
                     .list
                     .values()
@@ -1601,12 +1650,7 @@ pub async fn repo_run_now(
                         result: None,
                     },
                 );
-                while jobs.list.len() > 20 {
-                    let Some(oldest) = jobs.list.keys().next().copied() else {
-                        break;
-                    };
-                    jobs.list.remove(&oldest);
-                }
+                jobs.evict_completed(JOB_HISTORY_LIMIT);
                 id
             };
             let worker = s.clone();
@@ -1808,6 +1852,8 @@ pub async fn documents_save(
 /// 種類の設定の既定値（実効値を決める `kinds` の解決と同じ値）。画面に別の複写を持たない。
 struct KindDefaults {
     create_if_missing: bool,
+    /// 分割を許すか（README・CHANGELOG は false、それ以外は true）。
+    allow_split: bool,
     when: When,
     changelog: kinds::ResolvedChangelog,
 }
@@ -1818,9 +1864,10 @@ fn kind_defaults(id: &str) -> KindDefaults {
     // 設定が空の種類を解決する（組み込みは組み込みの既定、カスタムは「対象が無ければ作らない」）。
     let mut empty = Config::default();
     empty.kinds.insert(id.to_string(), KindSettings::default());
+    let resolved = kinds::resolve_kind(&empty, &document);
     KindDefaults {
-        create_if_missing: kinds::resolve_kind(&empty, &document)
-            .is_some_and(|k| k.create_if_missing),
+        create_if_missing: resolved.as_ref().is_some_and(|k| k.create_if_missing),
+        allow_split: resolved.as_ref().is_some_and(|k| k.allow_split),
         when: kinds::ResolvedTiming::default().when,
         changelog: kinds::ResolvedChangelog::default(),
     }
@@ -1911,6 +1958,7 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         instructions: s.instructions.clone().unwrap_or_default(),
         required_headings: s.required_headings.join("\n"),
         split_dir: s.split_dir.clone().unwrap_or_default(),
+        allow_split: s.allow_split.unwrap_or(defaults.allow_split),
         timing_when: value_choices(
             when_name(timing.when.unwrap_or(defaults.when)),
             &[
@@ -2014,6 +2062,13 @@ fn parse_kind_form(form: &FormData, id: &str) -> Result<KindSettings, String> {
     } else {
         form.text("split_dir")
     };
+    // 分割の可否は欄の目印（hidden）があるときだけ読む。目印の無い POST は保存側で既存の値を引き継ぐ。
+    if id != "changelog" && form.get("allow_split_field").is_some() {
+        s.allow_split = unless_default(
+            Some(form.get("allow_split").is_some()),
+            defaults.allow_split,
+        );
+    }
     let timing = Timing {
         when: unless_default(
             match form.get("timing_when") {
@@ -2140,16 +2195,27 @@ fn resolved_summary(config: &Config, id: &str) -> Vec<Field> {
         name: name.to_string(),
         value,
     };
-    let mut out = vec![
-        f(
-            crate::t!("ui.kind.summary_create"),
-            if k.create_if_missing {
+    let mut out = vec![f(
+        crate::t!("ui.kind.summary_create"),
+        if k.create_if_missing {
+            crate::t!("ui.kind.summary_yes")
+        } else {
+            crate::t!("ui.kind.summary_no")
+        }
+        .into(),
+    )];
+    if k.document != Document::Changelog {
+        out.push(f(
+            crate::t!("ui.kind.summary_split"),
+            if k.allow_split {
                 crate::t!("ui.kind.summary_yes")
             } else {
                 crate::t!("ui.kind.summary_no")
             }
             .into(),
-        ),
+        ));
+    }
+    out.extend([
         f(
             crate::t!("ui.kind.summary_template"),
             template_text(&k.template),
@@ -2169,7 +2235,7 @@ fn resolved_summary(config: &Config, id: &str) -> Vec<Field> {
             crate::t!("ui.kind.min_interval"),
             crate::t!("ui.kind.hours", hours = k.timing.min_interval_hours),
         ),
-    ];
+    ]);
     if !k.paths.is_empty() {
         out.push(f(crate::t!("ui.kind.summary_paths"), k.paths.join(", ")));
     }
@@ -2265,6 +2331,9 @@ pub async fn kind_save(
         settings.max_chars = old.max_chars;
         settings.max_bytes = old.max_bytes;
         settings.language = old.language.clone();
+        if form.get("allow_split_field").is_none() {
+            settings.allow_split = old.allow_split;
+        }
         let prefix = format!("{}/", kinds::TEMPLATES_DIR);
         if settings.template.is_none() {
             settings.template = old.template.clone().filter(|t| !t.starts_with(&prefix));

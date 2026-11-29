@@ -92,6 +92,136 @@ fn version_sections_match_tags_with_or_without_the_v_prefix() {
     assert!(has_version_section("## [release-2]\n", "release-2"));
 }
 
+/// 見出しの書式ごとの版の照合（`has_version_section_for`）。列は (見出し, タグ, glob, 旧, 新)。
+/// 旧は f38b0ba の実際の挙動。旧で一致したものは新でも必ず一致する（上位互換）。
+const VERSION_HEADINGS: &[(&str, &str, &str, bool, bool)] = &[
+    ("## [1.2.0] - 2026-01-01", "v1.2.0", "v*", true, true),
+    ("## [1.2.0] - 2026-01-01", "1.2.0", "*", true, true),
+    ("## [v1.2.0]", "v1.2.0", "v*", true, true),
+    ("## [v1.2.0]", "1.2.0", "*", false, true),
+    ("## [V1.2.0]", "v1.2.0", "v*", false, true),
+    ("## [V1.2.0]", "1.2.0", "*", false, true),
+    (
+        "## [1.2.0](https://x/compare/v1.1.0...v1.2.0) (2026-01-01)",
+        "v1.2.0",
+        "v*",
+        true,
+        true,
+    ),
+    (
+        "## [1.2.0](https://x/compare/v1.1.0...v1.2.0) (2026-01-01)",
+        "1.2.0",
+        "*",
+        true,
+        true,
+    ),
+    (
+        "## [1.2.0](https://x/compare/v1.1.0...v1.2.0) (2026-01-01)",
+        "v1.1.0",
+        "v*",
+        false,
+        false,
+    ),
+    ("## 1.2.0 - 2026-01-01", "v1.2.0", "v*", true, true),
+    ("## 1.2.0 - 2026-01-01", "1.2.0", "*", true, true),
+    ("## v1.2.0", "v1.2.0", "v*", true, true),
+    ("## v1.2.0", "1.2.0", "*", false, true),
+    ("## 1.2.0, 2026-01-01", "v1.2.0", "v*", false, true),
+    ("## 1.2.0, 2026-01-01", "1.2.0", "*", false, true),
+    ("## Version 1.2.0", "v1.2.0", "v*", false, true),
+    ("## Version 1.2.0", "1.2.0", "*", false, true),
+    (
+        "## Release v1.2.0 (2026-01-01)",
+        "v1.2.0",
+        "v*",
+        false,
+        true,
+    ),
+    ("## Release v1.2.0 (2026-01-01)", "1.2.0", "*", false, true),
+    ("## バージョン 1.2.0", "v1.2.0", "v*", false, true),
+    ("## バージョン 1.2.0", "1.2.0", "*", false, true),
+    ("## 2026-01-01 (v1.2.0)", "v1.2.0", "v*", false, true),
+    ("## 2026-01-01 (v1.2.0)", "1.2.0", "*", false, true),
+    ("## 2026-01-01 (v1.2.0)", "2026-01-01", "*", true, true),
+    ("## 2026-01-01 — v1.2.0", "v1.2.0", "v*", false, true),
+    ("## 2026-01-01 — v1.2.0", "1.2.0", "*", false, true),
+    ("## v 1.2.0", "v1.2.0", "v*", false, true),
+    ("## v 1.2.0", "1.2.0", "*", false, true),
+    ("## 1.2.0-beta", "v1.2.0", "v*", false, false),
+    ("## 1.2.0-beta", "1.2.0", "*", false, false),
+    ("## [1.2.1]", "v1.2.0", "v*", false, false),
+    ("## [1.2.1]", "1.2.0", "*", false, false),
+    ("## Upgrading to 1.2.0", "v1.2.0", "v*", false, false),
+    ("## Upgrading to 1.2.0", "1.2.0", "*", false, false),
+    ("## Migration guide for 1.2.0", "v1.2.0", "v*", false, false),
+    ("## Migration guide for 1.2.0", "1.2.0", "*", false, false),
+    ("## 1.3.0 (supersedes 1.2.0)", "v1.2.0", "v*", false, false),
+    ("## 1.3.0 (supersedes 1.2.0)", "1.2.0", "*", false, false),
+    ("## 1.3.0 (supersedes 1.2.0)", "v1.3.0", "v*", true, true),
+    ("## 未リリース 1.2.0", "v1.2.0", "v*", false, false),
+    ("## 未リリース 1.2.0", "1.2.0", "*", false, false),
+    ("## [未リリース 1.2.0]", "v1.2.0", "v*", false, false),
+    ("## [未リリース 1.2.0]", "1.2.0", "*", false, false),
+    ("## Sin publicar 1.2.0", "v1.2.0", "v*", false, false),
+    ("## Sin publicar 1.2.0", "1.2.0", "*", false, false),
+    ("## 未公開 1.2.0", "v1.2.0", "v*", false, false),
+    ("## 未公開 1.2.0", "1.2.0", "*", false, false),
+    ("## release-1.2.0", "release-1.2.0", "release-*", true, true),
+    ("## pkg@1.2.0", "pkg@1.2.0", "pkg@*", true, true),
+    ("## v12", "v12", "v*", true, true),
+    // 既知の制約: 日付が版らしい書式だと先にそれを取る。
+    ("## 2026.01.15 (v1.2.0)", "v1.2.0", "v*", false, false),
+    ("## 2026.01.15 (v1.2.0)", "2026.01.15", "*", true, true),
+    ("### [1.2.0]", "v1.2.0", "v*", false, false),
+    ("### [1.2.0]", "1.2.0", "*", false, false),
+    ("# 1.2.0", "v1.2.0", "v*", false, false),
+    ("# 1.2.0", "1.2.0", "*", false, false),
+    ("```\n## [1.2.0]\n```", "v1.2.0", "v*", false, false),
+    ("```\n## [1.2.0]\n```", "1.2.0", "*", false, false),
+    ("## Added", "v1.2.0", "v*", false, false),
+    ("## Added", "1.2.0", "*", false, false),
+    ("## v1.2.0-rc.1", "v1.2.0", "v*", false, false),
+    ("## v1.2.0-rc.1", "1.2.0", "*", false, false),
+    // K-2: 先頭が UTF-8 BOM の文書の 1 行目の見出し。
+    ("\u{FEFF}## [1.2.0]", "v1.2.0", "v*", false, true),
+    ("\u{FEFF}## [1.2.0]", "1.2.0", "*", false, true),
+];
+
+#[test]
+fn heading_formats_match_tags_as_listed() {
+    use scriptura::changelog::has_version_section_for;
+    for &(heading, tag, glob, _old, new) in VERSION_HEADINGS {
+        let text = format!("{heading}\n- 変更\n");
+        assert_eq!(
+            has_version_section_for(&text, tag, glob),
+            new,
+            "{heading:?} {tag} {glob}"
+        );
+    }
+}
+
+#[test]
+fn sections_added_in_other_heading_formats_pass_only_for_in_range_tags() {
+    for (heading, tag) in [
+        ("## [v1.1.0]", "1.1.0"),
+        ("## Version 1.1.0", "v1.1.0"),
+        ("## 2026-02-01 (v1.1.0)", "v1.1.0"),
+    ] {
+        let promoted = KAC.replace(
+            "## [Unreleased]\n\n",
+            &format!("## [Unreleased]\n\n{heading}\n\n"),
+        );
+        assert_eq!(
+            released_entries_error(Some(KAC), Some(&promoted), &v(&[tag])),
+            None,
+            "{heading}"
+        );
+        let e = released_entries_error(Some(KAC), Some(&promoted), &v(&["v2.0.0"]))
+            .expect("範囲外の版");
+        assert!(e.contains("範囲内のタグに対応しない"), "{heading}: {e}");
+    }
+}
+
 #[test]
 fn pending_releases_covers_the_release_due_cases() {
     // release の期限判定（`timing::release_due_in_repo`）はこの関数の結果が空でないかで決まる。

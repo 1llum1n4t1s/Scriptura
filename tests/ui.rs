@@ -157,6 +157,7 @@ impl Fx {
                 "HOOK_STUB_AUTH_EXIT",
                 "HOOK_STUB_AUTH_STDERR",
                 "HOOK_STUB_AUTH_LOG",
+                "HOOK_STUB_SLEEP",
                 // モデル一覧の取得に使う環境変数のキー。実在の API へ繋がないよう、既定では無い状態にする。
                 "ANTHROPIC_API_KEY",
                 // 更新のインストールの結果の差し替え口（各テストが必要なときだけ設定する）。
@@ -2222,6 +2223,48 @@ async fn display_language_follows_cookie_then_accept_language_then_english() {
         "{cookie}"
     );
     assert_eq!(set.location(), "/");
+    // 戻り先はフォームの hidden `back`。安全なパス以外は概要へ戻す。
+    let back_of = |back: &'static str| {
+        let fx = &fx;
+        async move {
+            fx.post("/language", &[("language", "de"), ("back", back)])
+                .await
+        }
+    };
+    let repos = back_of("/repos").await;
+    assert_eq!(repos.status, StatusCode::SEE_OTHER);
+    assert_eq!(repos.location(), "/repos");
+    assert_eq!(back_of("/repos?x=1").await.location(), "/repos?x=1");
+    for evil in ["//evil.example", "/\\x", "https://evil.example/", "/a\nb"] {
+        assert_eq!(back_of(evil).await.location(), "/", "{evil:?}");
+    }
+    // Referer は戻り先に使わない（POST 専用の経路の Referer でも概要へ戻す）。
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([("csrf", fx.csrf.as_str()), ("language", "de")])
+        .finish();
+    let with_referer = fx
+        .raw(
+            Request::post("/language")
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &fx.cookie)
+                .header(header::REFERER, "http://127.0.0.1:7468/updates/install")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(with_referer.location(), "/");
+    // GET 画面の選択欄は、その画面のパスとクエリを hidden `back` に持つ。`/auth` の鍵は載せない。
+    let page = fx.get("/repos?x=1").await;
+    assert!(
+        page.body.contains(r#"name="back" value="/repos?x=1""#),
+        "{}",
+        page.body
+    );
+    let key = fx.get("/auth?key=0000").await;
+    assert!(!key.body.contains("name=\"back\""), "{}", key.body);
+    assert!(!key.body.contains("key=0000"), "{}", key.body);
     // 未対応の値は拒否する。
     assert_eq!(
         fx.post("/language", &[("language", "xx")]).await.status,
@@ -2341,6 +2384,7 @@ async fn header_has_four_items_and_settings_screens_share_a_subnav() {
     let foot = &r.body[r.body.find("<footer").unwrap()..];
     assert!(foot.contains("data-language-selector"), "{foot}");
     assert!(foot.contains("action=\"/language\""), "{foot}");
+    assert!(!foot.contains("data-autosubmit"), "{foot}");
     assert!(!r.body.contains("class=\"subnav\""));
     // 設定系の 5 画面: ヘッダーの「設定」が強調され、同じサブナビ（この順）で現在の画面だけが強調される。
     let settings = [
@@ -3037,7 +3081,9 @@ async fn update_install_leaves_no_handoff_unless_it_applies() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!handoff_file(&fx).exists());
     // 状態フォルダーが無ければ作らず、鍵も返さない（従来のトレイから開き直す案内）。
+    // （上の適用で前の画面の排他は下りないので、新しい画面の状態で送る。）
     fs::remove_dir_all(&fx.store.state_dir).unwrap();
+    login_as_resident(&mut fx).await;
     let (_, v) = install_json(&fx, "applying").await;
     assert_eq!(v["status"], "applying");
     assert_eq!(v["restarts"], true);
@@ -3086,7 +3132,7 @@ async fn wait_for(path: &Path, exists: bool) {
 }
 
 /// 二重のインストール: 進行中の間に来た後の要求は鍵を発行せず busy を返し、先の引き継ぎのファイルを上書き・削除しない。
-/// 先の要求が終われば排他は解放され、次の要求は受け付けられる。
+/// 先の要求が適用に進めば、排他は再起動まで下ろさない。
 #[cfg(any(windows, target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_install_does_not_touch_the_first_installs_handoff() {
@@ -3119,9 +3165,101 @@ async fn a_second_install_does_not_touch_the_first_installs_handoff() {
     let file: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(handoff_file(&fx)).unwrap()).unwrap();
     assert_eq!(file["sha256"], key_digest(key));
-    // 排他は解放されている（保持の印は残っているので待たない）。
+    // 適用に進んだ後は、再起動まで排他を下ろさない（別の要求は busy。非適用の結果での解放は別のテストが確かめる）。
     let third = install_request(fx.app.clone(), fx.cookie.clone(), fx.csrf.clone()).await;
-    assert_eq!(third["status"], "applying", "{third}");
+    assert_eq!(third["status"], "busy", "{third}");
+}
+
+/// 更新のインストール中は「今すぐ保守」を受け付けない。適用に進んだ後（再起動待ち）も印は下りない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_in_progress_blocks_run_now_even_after_applying() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let hold = fx.base.join("hold-run-now");
+    hold_install("applying", &hold);
+    let install = tokio::spawn(install_request(
+        fx.app.clone(),
+        fx.cookie.clone(),
+        fx.csrf.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // インストールの進行中。
+    run_now_is_refused_while_installing(&fx, &root).await;
+    // 適用に進んだ後も、再起動までは受け付けない。
+    fs::write(&hold, "").unwrap();
+    let done = install.await.unwrap();
+    assert_eq!(done["status"], "applying", "{done}");
+    run_now_is_refused_while_installing(&fx, &root).await;
+}
+
+/// 適用の依頼の最中に接続が切れて（応答の future が捨てられて）も、適用に進んだ時点で終了の通知は出ている。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_is_requested_even_if_the_install_request_is_dropped_while_applying() {
+    let mut fx = Fx::new().await;
+    let state = login_as_resident(&mut fx).await;
+    let hold = fx.base.join("hold-dropped");
+    hold_install("applying", &hold);
+    let request = tokio::spawn(install_request(
+        fx.app.clone(),
+        fx.cookie.clone(),
+        fx.csrf.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // 適用の依頼の最中に接続が切れる。
+    request.abort();
+    let _ = request.await;
+    fs::write(&hold, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), state.shutdown_requested())
+        .await
+        .expect("接続が切れた後でも、適用に進んだら終了の通知が出る");
+}
+
+/// 実行中のジョブがあるときは、インストールを始めず jobs を返す（印も立てない）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_is_refused_while_a_job_is_running() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    // SAFETY: テストは LOCK で直列化している（Fx::new が掃除する）。
+    unsafe { env::set_var("HOOK_STUB_SLEEP", "3") };
+    let rev = fx.revision();
+    let first = fx
+        .post("/repos/run-now", &[("revision", &rev), ("root", &root)])
+        .await;
+    let r = fx
+        .post_exact("/repos/run-now", &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let job = r.location();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, v) = install_json(&fx, "applying").await;
+    assert_eq!(v["status"], "jobs", "{v}");
+    // ジョブが終わるまで待つ（作業フォルダーの片付けと重ならないように）。
+    for _ in 0..300 {
+        if !fx.get(&job).await.body.contains("実行中です") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// 二段階確認まで送った「今すぐ保守」が、更新のインストール中の文言で断られ、ジョブができないこと。
+async fn run_now_is_refused_while_installing(fx: &Fx, root: &str) {
+    let rev = fx.revision();
+    let first = fx
+        .post("/repos/run-now", &[("revision", &rev), ("root", root)])
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let r = fx
+        .post_exact("/repos/run-now", &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body
+            .contains("アプリの更新をインストール中のため、「今すぐ保守」を始められません。"),
+        "{}",
+        r.body
+    );
+    assert_eq!(fx.get("/jobs/1").await.status, StatusCode::NOT_FOUND);
 }
 
 /// 引き継ぎのファイルは、取得・検証が済んで適用を依頼する直前にだけ書かれる。適用に進まない結果（busy・失敗・署名の
@@ -3489,9 +3627,9 @@ async fn split_dir_field_is_saved_validated_and_hidden_for_changelog() {
     // 既定は値ではなくプレースホルダーで示す（空のまま保存しても設定には何も書かれない）。
     let design = fx.get("/settings/documents/design").await;
     assert!(
-        design.body.contains(
-            r#"name="split_dir" value="" placeholder="docs/design（既定・上限を設定したとき）""#
-        ),
+        design
+            .body
+            .contains(r#"name="split_dir" value="" placeholder="docs/design（既定）""#),
         "{}",
         design.body
     );
@@ -3533,6 +3671,92 @@ async fn split_dir_field_is_saved_validated_and_hidden_for_changelog() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(!r.body.contains("<b>x</b>"), "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_split_checkbox_saves_only_non_defaults_and_keeps_value_without_marker() {
+    let fx = Fx::new().await;
+    const BOX: &str = r#"<input type="checkbox" name="allow_split" value="1""#;
+    const MARK: (&str, &str) = ("allow_split_field", "1");
+    // 既定の表示: DESIGN はチェック済み、README は外れている。CHANGELOG には欄が無い。
+    let design = fx.get("/settings/documents/design").await.body;
+    assert!(design.contains(&format!("{BOX} checked>")), "{design}");
+    assert!(design.contains(r#"name="allow_split_field" value="1""#));
+    assert!(design.contains("分割を許可"), "{design}");
+    let readme = fx.get("/settings/documents/readme").await.body;
+    assert!(readme.contains(&format!("{BOX}>")), "{readme}");
+    let changelog = fx.get("/settings/documents/changelog").await.body;
+    assert!(!changelog.contains("allow_split"), "{changelog}");
+    // summary に分割の可否が出る（CHANGELOG には出ない）。
+    assert!(design.contains("<dt>分割</dt><dd>する</dd>"), "{design}");
+    assert!(readme.contains("<dt>分割</dt><dd>しない</dd>"), "{readme}");
+    assert!(!changelog.contains("<dt>分割</dt>"), "{changelog}");
+
+    // DESIGN でチェックを外すと false が書かれ、付け直すと未設定に戻る。
+    let rev = fx.revision();
+    let r = fx
+        .post("/settings/documents/design", &[("revision", &rev), MARK])
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().kinds["design"].allow_split, Some(false));
+    assert!(
+        fs::read_to_string(&fx.store.config_file)
+            .unwrap()
+            .contains("allow_split = false")
+    );
+    let page = fx.get("/settings/documents/design").await.body;
+    assert!(page.contains("<dt>分割</dt><dd>しない</dd>"), "{page}");
+    // 目印の無い POST（欄を送らない既存の呼び出し）は既存の値を保つ。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/design",
+            &[("revision", &rev), ("split_dir", "parts")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().kinds["design"].allow_split, Some(false));
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/design",
+            &[("revision", &rev), MARK, ("allow_split", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(
+        fx.config()
+            .kinds
+            .get("design")
+            .is_none_or(|k| k.allow_split.is_none())
+    );
+
+    // README はチェックを外したまま保存しても未設定、付けると true が書かれる。
+    let rev = fx.revision();
+    let r = fx
+        .post("/settings/documents/readme", &[("revision", &rev), MARK])
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(
+        fx.config()
+            .kinds
+            .get("readme")
+            .is_none_or(|k| k.allow_split.is_none())
+    );
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/readme",
+            &[("revision", &rev), MARK, ("allow_split", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().kinds["readme"].allow_split, Some(true));
+    assert!(
+        fs::read_to_string(&fx.store.config_file)
+            .unwrap()
+            .contains("allow_split = true")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

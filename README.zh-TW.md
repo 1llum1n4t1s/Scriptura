@@ -18,9 +18,9 @@ Scriptura 會在你 push 到自己的儲存庫之後，於背景維護 `AGENTS.m
 
 執行 `ScripturaApp-win-Setup.exe`（Windows）、`ScripturaApp-osx-Setup.pkg`（macOS）或 AppImage `ScripturaApp-linux-x64.AppImage` / `ScripturaApp-linux-arm64.AppImage`（Linux x64 / arm64）即可以每位使用者為單位安裝，不需要系統管理員權限（在 Windows 上的安裝位置為 `%LOCALAPPDATA%\ScripturaApp\current\scriptura.exe`）。更新由 `https://scriptura-updates.kagayoi.com` 提供（Velopack 的摘要來源檔名為 `releases.<channel>.json`，頻道有 `win` / `osx` / `linux-x64` / `linux-arm64`）。Windows 版本以 Certum 憑證簽署，macOS 版本以 Developer ID 簽署並已公證。執行需求：macOS 11 以上的 Apple Silicon（不支援 Intel）；Linux 需要 glibc 2.39 以上。
 
-- **自動註冊**：安裝時（Windows 為安裝 hook；macOS 與 Linux 為安裝後第一次不帶參數的啟動），Claude Code `settings.json` 中的 hook 會被指向 Setup 版的執行檔。只會取代 Scriptura 自己的 hook（指向舊版單機安裝 `%LOCALAPPDATA%\Programs\Scriptura\bin\scriptura.exe` 的 hook 會被換成 Setup 版的，舊檔案不會被刪除）。
+- **自動註冊**：安裝時（Windows 為安裝 hook；macOS 與 Linux 為安裝後第一次不帶參數的啟動），Claude Code `settings.json` 中的 hook 會被指向 Setup 版的執行檔。只會取代 Scriptura 自己的 hook（指向舊版單機安裝 `%LOCALAPPDATA%\Programs\Scriptura\bin\scriptura.exe` 的 hook 會被換成 Setup 版的，舊檔案不會被刪除）。在 Windows 上，hook 以 exec 形式登錄（`command` 為以 `/` 分隔的絕對路徑，`args` 為 `["hook"]`），因此沒有 Git Bash 也能啟動（需要 Claude Code 2.1.139 或更新版本）；Windows 上舊形式的登錄會在更新時自動取代。在 macOS 與 Linux 上，hook 仍是 shell 指令（`"<路徑>" hook`），適用於任何版本的 Claude Code，既有的登錄不會被改寫。
 - **避免與外掛程式重複**：若 `settings.json` 的 `enabledPlugins` 中啟用了 `scriptura@*`，Setup 版就不會註冊到 `settings.json`（否則維護會執行兩次）。請擇一：繼續使用外掛程式，或停用外掛程式並改用 Setup 版。停用之後，會在不帶參數的啟動或下一次登入時自動完成註冊。
-- **自動更新（預設開啟）**：hook 的維護結束後，最多每天檢查一次是否有新版本（成功與失敗都以 24 小時為間隔節流），並且只下載。**只會在登入時套用**：登入時執行的 `scriptura update-apply`（Windows 為 HKCU Run 值 `<packId> Update`；macOS 為 LaunchAgent `com.kagayoi.<packId>.update`；Linux 為 XDG autostart 項目 `com.kagayoi.<packId>.update.desktop`）會確認沒有任何 Scriptura hook 或管理介面正在執行，並檢查簽署者，然後在不重新啟動的情況下套用更新。只要有任何一個正在執行，它就什麼都不做，並把更新留到下次登入（因此維護進行中的 hook 絕不會被中止）。 也可以在需要時用管理介面中的「安裝更新」（見下文）手動套用。
+- **自動更新（預設開啟）**：hook 的維護結束後，最多每天檢查一次是否有新版本（成功與失敗都以 24 小時為間隔節流），並且只下載。**只會在登入時套用**：登入時執行的 `scriptura update-apply`（Windows 為 HKCU Run 值 `<packId> Update`；macOS 為 LaunchAgent `com.kagayoi.<packId>.update`；Linux 為 XDG autostart 項目 `com.kagayoi.<packId>.update.desktop`）會確認沒有任何 Scriptura hook 或管理介面正在執行，並檢查簽署者，然後在不重新啟動的情況下套用更新。只要有任何一個正在執行，它就什麼都不做，並把更新留到下次登入（因此維護進行中的 hook 絕不會被中止）。 也可以在需要時用管理介面中的「安裝更新」（見下文）手動套用。更新正在套用期間，不會開始 hook 的維護、`run-now` 與自動的更新檢查。
 - 狀態存放於狀態資料夾（詳見後文）：`app-update.json`（`auto_update` 與最近的檢查／失敗時間）、`app-update.log`（診斷用）、`setup-registration.json`（註冊結果）。
 
 ```powershell
@@ -44,7 +44,7 @@ cargo build --release
 & "$env:LOCALAPPDATA\Programs\Scriptura\bin\scriptura.exe" connect claude-code --apply  # 註冊到 settings.json
 ```
 
-`connect claude-code --apply` 會將固定的安裝路徑註冊到 Claude Code `settings.json`（`CLAUDE_CONFIG_DIR` 或 `~/.claude`）的 hook。它只會逐個 hook 取代呼叫舊版 Scriptura 的 hook（同一項目中的其他 hook 會保留），其餘設定一律不動。指令只有在形式為 `<executable> hook` 且執行檔名稱為 `scriptura(.exe)` 時，才會被視為 Scriptura 的 hook；僅僅是路徑中含有 scriptura 的其他工具不受影響。第一次變更之前，它會建立 `settings.json.scriptura-backup`，且不會改寫已損壞的 JSON。
+`connect claude-code --apply` 會將固定的安裝路徑註冊到 Claude Code `settings.json`（`CLAUDE_CONFIG_DIR` 或 `~/.claude`）的 hook。它只會逐個 hook 取代呼叫舊版 Scriptura 的 hook（同一項目中的其他 hook 會保留），其餘設定一律不動。在 Windows 上，hook 以 exec 形式登錄（`command` 為執行檔的絕對路徑，以 `/` 分隔，`args` 為 `["hook"]`），不經過 shell，因此不需要 Git Bash（需要 Claude Code 2.1.139 或更新版本）。Windows 上舊形式（`"<路徑>" hook` 這一整個字串）的登錄會在再次執行 `--apply` 時被取代。在 macOS 與 Linux 上，仍與以前一樣以 shell 指令（`"<路徑>" hook`）登錄。`--json` 輸出中的 `args` 只在 Windows 上出現。若 `settings.json` 是符號連結，會改寫其指向的實體並保留連結；若寫入過程中被其他程式修改，則不寫入並回報錯誤（請重新執行）。只有執行檔名稱為 `scriptura(.exe)`，且為 exec 形式（`args` 恰為 `["hook"]`）或舊形式（`<executable> hook`）的 hook 才會被視為 Scriptura 的 hook；僅僅是路徑中含有 scriptura 的其他工具不受影響。第一次變更之前，它會建立 `settings.json.scriptura-backup`，且不會改寫已損壞的 JSON。
 
 舊的註冊使用每個回合都會觸發的 Stop hook。`--apply` 與 Setup 版的註冊會移除 Scriptura 舊的 Stop hook，改為註冊三種 hook：Bash、PowerShell 工具中含有 `push` 的指令之後的 PostToolUse 與 PostToolUseFailure（後者在 `git push && gh pr create` 這類指令於 push 之後失敗時觸發），以及 `startup` / `resume` 時的 SessionStart。`--remove` 會同時移除新舊 hook。指令之後的 hook 依每個工具一條權限規則 `Bash(* push*)`（`PowerShell(* push*)` 亦同）篩選，因此 `git push`、`git -C <path> push`、`FOO=1 git push`、`bash -lc 'git push'`、`make push` 都會命中；`echo push x` 之類多餘的命中只會因找不到新的 push 而不做任何事。這些 hook 是非同步的，即使另一次維護正在執行也不會跳過，而是最多等待 25 分鐘再處理，因此在維護期間進行的 push 之後也會被處理。在 Claude Code 之外進行的 push，或推送到工作階段工作目錄以外的儲存庫（`git -C <其他路徑> push`），會在該儲存庫下次開始工作階段時補處理。舊的 Stop hook 仍會被接受（不等待），被它呼叫時，Scriptura 會自動把使用者層級 settings.json 中的舊註冊遷移到新的 hook（僅一次），並以訊息告知（原內容備份為 `settings.json.scriptura-migration-backup[-N]`；不會更動專案的 `.claude/settings*.json`，也不會還原已用 `--remove` 移除的註冊）。啟用 scriptura 外掛程式時，只會移除舊 hook 而不新增新的。Setup 版透過它自己的註冊流程遷移。
 
@@ -134,12 +134,15 @@ paused = false
 | `create_if_missing` | 目標不存在時是否允許建立（內建種類為 true，自訂種類為 false）。為 false 時，目標不存在的期間，既不會出現在允許路徑中，也不會出現在提示詞中。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`。詳見後文。 |
 | `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。對 `agents` 而言，`max_bytes` 只能設定為 29,999 以下。 設定 `[defaults]` 中的 `max_chars` / `max_bytes`（「一般」畫面）後，除 CHANGELOG 外的所有文件使用相同上限，並優先於此處依類型設定的值；畫面不再編輯依類型的值。 |
-| `split_dir` | 可將超出上限的細節移入的目錄（預設 `docs/<id>`；僅對設定了 `max_chars` / `max_bytes` 的類型有效；不能用於 `changelog`）。每個檔案一個主題，最多 20 個。 |
+| `allow_split` | 是否允許把父文件中的細節移入拆分目錄。預設僅 `readme` 為關，`agents`、`design` 與自訂類型為開；不能用於 `changelog`。寫了此鍵的設定無法被 1.0.21 及更早版本讀取。 |
+| `split_dir` | 可將超出上限的細節移入的目錄（預設 `docs/<id>`；僅對 `allow_split` 為開且設定了 `max_chars` / `max_bytes` 的類型有效；不能用於 `changelog`）。每個檔案一個主題，最多 20 個。 |
 | `instructions` | 額外的編輯指示（最多 2000 個字元）。它與 `[defaults] instructions`（所有種類共用）構成兩層，只會放進提示詞結尾的「來自使用者設定」區段。它們無法變更目標路徑、安全規則，或 commit 與 push 的處理方式。 |
 | `language` | 文件的語言（`ja` / `en-US` 等）。省略時會沿用既有文件的語言。這是所產生文件的語言，與畫面和輸出的語言無關（worker 的提示詞為英文，但 `language` 的行為不變）。 設定 `[defaults]` 中的 `language`（「一般」畫面的下拉選單）後，所有文件使用同一種語言，並優先於此處依類型設定的值；畫面不再編輯依類型的值。 |
 | `required_headings` | 維護後會檢查其是否存在的標題（最多 20 個）。 |
 | `timing` | 執行的時機。詳見後文。 |
 | `changelog` | CHANGELOG 設定（僅限 `changelog` 種類）。詳見後文。 |
+
+對於 `allow_split` 為關的類型，若已存在拆分檔案（所設的 `split_dir`，否則為 `docs/<id>` 正下方已追蹤的 `*.md`），下次維護會把它們合併回父文件並刪除拆分檔案。AGENTS 若預期合併後無法容納在 30,000 位元組內，則不合併，只發出通知。README 預設不再拆分；已拆分到 `docs/readme` 的 README 會在下次維護時合併。若要繼續拆分，請在 `[kinds.readme]` 中寫 `allow_split = true`。管理介面的類型編輯頁有「允許拆分」核取方塊，`docs list --json` / `docs show --json` 會輸出 `allowSplit`。
 
 **範本**只能指定為設定資料夾下的 `templates/<name>.md`（不允許儲存庫內的檔案與任意的絕對路徑；對 CHANGELOG 而言，`builtin` 是內嵌的 Keep a Changelog 範本）。執行時會檢查該檔案是否為一般檔案（不是連結）、不超過 16 KiB、為 UTF-8、不含換行與 tab 以外的控制字元、不含 `<<<`，且位於儲存庫之外；只要有任何一項檢查失敗，就不會啟動 worker、不會推進已處理位置，並略過該次執行（修正檔案後，會在下一次處理）。範本會在建立新文件時作為結構使用；對既有文件而言，則以既有的結構為優先。
 
@@ -168,7 +171,7 @@ paused = false
 - `on_release = "promote"`（預設）：若範圍內某個標籤所對應的版本尚無區段，會將 `Unreleased` 的內容移入該版本的區段。若區段已存在，則什麼都不做（即使發布流程先行寫入，結果也相同）。`ignore` 不會建立版本區段。
 - `backfill = "tags"`（預設）：當 `CHANGELOG.md` 不存在時，會由新到舊回溯可到達的標籤來建立各版本的區段，最多回溯 `backfill_max_releases`（1 至 50，預設 20）個標籤，且相鄰標籤之間合計最多 `backfill_max_commits`（1 至 1000，預設 300）個 commit。`none` 不回溯。也可以指定 `format`（`existing` / `keep-a-changelog`）與 `release_tag`（預設 `v*`）。
 - 檔名會以不區分大小寫的方式，依其在 Git 中的拼寫來解析（`Changelog.md` 之類也屬於目標）。當拼寫無法確定為單一種，或無法從 Git 讀取編輯前的內容時，會視為無法驗證，並算作違反。若 `CHANGELOG.md` 被 Git 忽略，則不會啟動 worker，並略過新的維護。
-- 將版本與標籤比對時，去掉 `release_tag` 固定前綴（`v*` 的 `v`、`release-*` 的 `release-` 等）後的版本名稱也視為相符（`## [1.2.0]`）。違反的原因不會印出標題文字，而是以編號表示，例如「第 n 個版本區段」。對於已發布區段的連結參考定義，也會檢查其內容與順序是否保持不變，以及既有的標籤是否未被重新定義。
+- 將版本與標籤比對時，去掉 `release_tag` 固定前綴（`v*` 的 `v`、`release-*` 的 `release-` 等）後的版本名稱也視為相符（`## [1.2.0]`）。`## Version 1.2.0`、`## 2026-01-01 (v1.2.0)`、`## [v1.2.0]` 這樣的標題也對應標籤 `1.2.0`。以 BOM 開頭的文件，其第一行的標題也能辨識。違反的原因不會印出標題文字，而是以編號表示，例如「第 n 個版本區段」。對於已發布區段的連結參考定義，也會檢查其內容與順序是否保持不變，以及既有的標籤是否未被重新定義。
 - 限制：僅含標籤的 push（`git push --tags`）無法被偵測。它會在下一次分支 push，或使用 `--follow-tags` 時被取得。維護 `CHANGELOG.md` 時，若發布流程會更新同一個檔案，可能會發生衝突（`doctor` 會指出這一點）。
 
 ### 設定範例（schema 3）
@@ -224,7 +227,7 @@ scriptura ui --autostart on|off
 - **監聽**：僅限 `127.0.0.1`（預設連接埠為 7468；`--port 0` 會挑選一個空閒連接埠）。若連接埠已被占用，則結束。
 - **常駐（`--tray`）**：在 Windows 以系統匣圖示、在 macOS 以選單列圖示的形式常駐（不支援 Linux；`--tray` 會拒絕並結束）。點擊圖示會開啟管理介面，右鍵選單提供「開啟管理畫面」「檢查更新」（僅限 Setup 版；開啟「設定 › 應用程式」中的「應用程式更新」面板並自動開始檢查）與「結束」。常駐期間不會因閒置而結束，工作階段也不會失效（一直開著的分頁維持登入），並且每次從圖示開啟畫面時都會重新核發一次性金鑰（重新核發的金鑰 5 分鐘後失效，先前未使用的金鑰會作廢）。連接埠不為 0 時，重新啟動應用程式、電腦或瀏覽器後登入仍會保持，固定的分頁也維持登入（Cookie `scriptura_resident_<port>`（`HttpOnly; SameSite=Strict; Path=/`，有效期 400 天，每次開啟畫面時延長）會與狀態資料夾中 `ui-sessions-<port>.json` 保存的最多 16 個工作階段的 SHA-256 比對）。「結束」不會登出。要讓所有登入失效，請先結束再刪除該檔案（伺服器端登入不會過期，直到被第 17 個擠掉或刪除該檔案為止都有效；執行中刪除無效）。在 Windows 上，若已在預設連接埠常駐，再次執行 `scriptura ui --tray` 不會啟動第二個，而是由常駐的那個開啟瀏覽器。若是從終端機以外（例如開始功能表）啟動，它會以沒有主控台視窗的處理程序重新啟動自己。
 - **登入時常駐（僅限 Setup 版；預設為開啟）**：除非以 `scriptura ui --autostart off` 或「設定 › 應用程式」中的核取方塊關閉，否則會常駐（狀態資料夾中 `app-update.json` 的 `tray_autostart`；先前儲存的明確關閉設定會保留，缺少或無法讀取時視為開啟）。不會增加額外的登入項目；常駐介面會在登入時的 `update-apply` 結束後才啟動（若它先啟動，安裝資料夾會被視為有其他處理程序正在執行，更新就永遠不會被套用）。在套用了更新的那次登入中，更新程式會在替換完成後啟動新版本的常駐介面。Setup 版的開始功能表項目（不帶引數的啟動）會先顯示說明，接著讓管理介面常駐並在瀏覽器中開啟。由於常駐期間 Scriptura 會一直在安裝資料夾中執行，已下載的更新要到下一次登入，或按下面板中的「安裝更新」（見下文）時才會被套用。隨外掛程式封裝的執行檔與單機 `install` 的執行檔不能使用 `--autostart`（以 `ui --tray` 常駐仍然可行）。
-- **「應用程式更新」面板（僅限 Setup 版）**：「設定 › 應用程式」（`/settings/app#updates`）中的「應用程式更新」面板顯示目前版本，提供自動更新與登入時常駐的核取方塊、「檢查更新」按鈕，以及「安裝更新」按鈕（有新版本時顯示）。檢查會忽略 24 小時的間隔，且不會下載。安裝會下載並驗證簽署者；若安裝資料夾中沒有其他 Scriptura 處理程序（hook、worker、另一個管理介面）在執行，也沒有進行中的 run-now，就請求更新程式套用並結束管理介面（否則不做任何事，並提示稍後再試；不會強制終止任何處理程序）。常駐時由更新程式啟動新版本，但工作階段是全新的，已開啟的分頁會提示「請從系統匣（功能表列）圖示重新開啟」。從終端機啟動的管理介面只會結束。系統匣選單中的「檢查更新」會開啟 `/settings/app?check_updates=1#updates` 並自動開始檢查。沒有 JavaScript 時，同樣的按鈕仍可使用，結果顯示在另一個畫面。在非 Setup 版中，面板只顯示「僅 Setup 版可用」。
+- **「應用程式更新」面板（僅限 Setup 版）**：「設定 › 應用程式」（`/settings/app#updates`）中的「應用程式更新」面板顯示目前版本，提供自動更新與登入時常駐的核取方塊、「檢查更新」按鈕，以及「安裝更新」按鈕（有新版本時顯示）。檢查會忽略 24 小時的間隔，且不會下載。安裝會下載並驗證簽署者；若安裝資料夾中沒有其他 Scriptura 處理程序（hook、worker、另一個管理介面）在執行，也沒有進行中的 run-now，就請求更新程式套用並結束管理介面（否則不做任何事，並提示稍後再試；不會強制終止任何處理程序）。常駐時由更新程式啟動新版本，已開啟的分頁會在重新啟動完成後自動重新登入（若未恢復，請從系統匣（功能表列）圖示重新開啟管理畫面）。從終端機啟動的管理介面只會結束。系統匣選單中的「檢查更新」會開啟 `/settings/app?check_updates=1#updates` 並自動開始檢查。沒有 JavaScript 時，同樣的按鈕仍可使用，結果顯示在另一個畫面。在非 Setup 版中，面板只顯示「僅 Setup 版可用」。
 - **保護**：每次啟動時產生的一次性金鑰 URL（`/auth?key=…`）會被換成一次性的工作階段 cookie（`HttpOnly; SameSite=Strict`）（沒有 cookie 時，回應為 401）。Host 必須只能是 `127.0.0.1:<port>` 或 `localhost:<port>`；若有 Origin，必須為同源；POST 需要同源（`Origin` 或 `Sec-Fetch-Site`）加上 CSRF 權杖。回應標頭如 CSP、`nosniff` 與 `no-store` 都會加上，且絕不顯示祕密值。由於瀏覽器不會依連接埠隔離 cookie，該 cookie 也會被送往同一台 PC 上其他 127.0.0.1 連接埠上執行的服務（同一位使用者的處理程序本來就能存取設定檔，因此唯一的疑慮是權限不同的本機服務）。
 - **衝突**：儲存時會比對其所顯示的版本，若檔案已在其他地方被變更，會提示你重新載入。
 - **確認畫面**：啟用儲存庫（文件會被自動 commit 並 push）、將權限切換為 `bypass`、將自動註冊政策改為 `all` / `remote-owner`（你 push 的所有儲存庫，或所列擁有者名下的所有儲存庫都會被維護）、新增自訂種類的目標路徑、移除註冊，以及 `run-now`（以及還原到包含這些內容的歷史版本），第一次送出時不會寫入，而是顯示變更清單並要求一次性確認（10 分鐘內有效）。
@@ -247,6 +250,7 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 | `status` | 顯示安裝狀態、設定、註冊（各自的 `paused` 與 `migratedFrom`）、worker 設定、設定檔是否仍為舊格式（`legacy`），以及 Setup 版的資訊（`setup`：是否受管理、packId、版本、執行檔、自動更新、登入時管理介面是否常駐（`trayAutostart`）、最近的檢查／失敗時間、已下載的版本、註冊結果，以及遺留的舊版單機安裝）。`installedVersion` 來自單機版 `install` 的記錄（`install.json`，若無則為更早版本的 `current.json`）。 `installForm` 表示執行中程式的安裝形式（`setup` = Setup 版，`standalone` = 單機版 `install`，`other` = 外掛內建或開發建置），而 `installed` 只表示單機版 `install` 的安裝位置是否有執行檔。 |
 | `doctor [--verify]` | 診斷環境與設定（詳見後文）。 |
 | `run-now [--repo <path>] [--documents <id,...>]` | 不等待 push，立即執行一次維護（僅限已註冊且未暫停的儲存庫；忽略時機，並處理所有已啟用的種類）。文件會和一般執行一樣被 commit 並 push。`--documents` 可縮小要處理的種類（未定義的種類，或在該儲存庫中已停用的種類，會在不啟動 worker 的情況下被拒絕）。**注意**：縮小範圍的 `run-now` 同樣會推進已處理位置，因此縮小範圍之外的種類在該次 push 中不會被維護。成功時 `outcome` 為 `completed`。 |
+| `recover --repo <path> [--apply] [--json]` | 用於在使用者自行確認狀態之後，從以 fail-closed 方式停止的維護記錄（結果不明的 commit / push、未能還原 index、無法確定中斷原因等）中脫離。不帶 `--apply` 時只顯示記錄（階段、錯誤、相關提交、已變更的文件、index 中殘留的路徑、被中斷 worker 的結束確認、記錄中的 HEAD 與目前 HEAD），不寫入任何內容。`--apply` 只刪除記錄（將其設為 complete），不改變工作樹、index、提交、ref、remote、設定與游標，也不會重新執行 commit、add、push。刪除之後，從下一次 push 或 `run-now` 起恢復維護（同一次 push 會被視為新的維護）。HEAD 領先於 upstream 時停止的記錄，刪除之後也要等到 push 或還原後才會恢復維護。它不讀取設定，因此也可用於未註冊或已暫停的儲存庫的記錄。被中斷的 worker 仍在執行、另一次維護正在執行、正在套用更新，或記錄處於未知階段（由較新版本寫入）時，會以 exit 1 拒絕。在 `--apply` 會被拒絕的情形（被中斷的 worker 仍在執行、未知階段）下，不帶 `--apply` 的顯示會給出原因並以 exit 0 結束。在無法確認 worker 是否已結束的環境（`pwsh`、`ps` 無法使用）中，附帶 `--apply` 即視為使用者的確認並刪除記錄，顯示時會給出提示。沒有記錄或記錄已完成時，輸出「沒有記錄」並以 exit 0 結束，不寫入任何內容。`--json` 輸出 `ok`、`repo`、`phase`、`error`、`commits`（`kind`、`sha`）、`changedPaths`、`indexPaths`、`workerCheck`、`recordHead`、`currentHead`（取不到時為 null）、`applied`、`message`。僅限 CLI，沒有管理介面按鈕，也沒有外掛技能。 |
 | `docs list [--repo <path>]` / `docs show <id> [--repo <path>]` | 列出文件種類（內建與自訂），並顯示單一種類的詳細資訊（啟用或停用、目標路徑及其是否存在、上限、時機、範本狀態、最後完成時間；`show` 也會印出已設定的 guidance 與額外指示。唯讀，且不會印出文件內容）。 |
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 啟動管理介面（詳見前文；`--tray` 使其常駐）/ 切換 Setup 版的登入時常駐設定。不可使用 `--json`。 |
 | `connect claude-code [--apply] [--executable <absolute path>]` / `--remove [--apply]` | 註冊 settings.json 的 hook（逐個 hook 取代Scriptura 的舊版 hook）／只移除 Scriptura 的 hook。在傳入 `--apply` 之前僅為預覽。 |
@@ -299,7 +303,7 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 
 - 尚未在實機上驗證任何項目（開發與驗證都在 Windows 上進行）。已設定在 GitHub 提供的執行器上以 CI 檢查：Linux（x64 / arm64）執行 Setup 版的隔離 E2E，macOS 進行建置、測試、簽署與公證；在 macOS 上套用更新尚未驗證。macOS Intel 不在支援範圍內。Setup 版針對 macOS 與 Linux 的程式碼（LaunchAgent、XDG autostart、處理程序偵測，以及簽署與位置檢查）是 Remnifold 實作的移植，甚至還沒有在 Windows 上確認過是否能編譯（僅在 CI 中確認）。
 - 在 Windows 上，登入時的 Run 值不會繼承 `SCRIPTURA_HOME`（macOS 的 LaunchAgent 與 Linux 的 autostart 項目則會）。
-- 在非 Windows 平台上，恢復在 worker 執行中被中斷的維護時會被略過（沒有辦法確認 worker 已結束）。
+- 在 worker 執行中被中斷的維護，會在確認 worker 已結束後才恢復（Windows 用 PowerShell 7，沒有則用 Windows PowerShell 5.1；其他平台用 `ps`）。只有無法確認時（例如沒有 `ps` 或執行失敗）才會略過。非 Windows 的路徑尚未在實機上驗證。
 - 透過分支 + PR 發布的功能預計於日後提供。自訂種類僅限於固定路徑（glob 與子目錄掃描之後才會支援），而各種類對 model 與 effort 的覆寫、各儲存庫的種類設定（`[repository.kinds]`）、強制套用範本，以及從 CLI 編輯設定（`set`），也都預計於日後提供。
 - 管理介面的常駐（`ui --tray`）僅支援 Windows 與 macOS（不支援 Linux）。圖示為暫定設計（Windows 上是執行時繪製的圖案，macOS 上是系統符號）。在 macOS 上，已在實機確認啟動以及以 Ctrl+C 結束，但選單列圖示的顯示、點擊與選單尚未以目視確認。登入時常駐，以及套用更新後啟動常駐介面（Setup 版），尚未在實際安裝中驗證。
 
