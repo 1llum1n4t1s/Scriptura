@@ -1,10 +1,10 @@
 {% extends "ui/base.html" %}
 {% block content %}
-<a class="back" href="/settings/documents">← {{ crate::locale::tr("ui.nav.documents") }}</a>
+<a class="back" href="/settings/documents?tab=kinds">← {{ crate::locale::tr("ui.nav.documents") }}</a>
 <div class="heading"><h1>{% if form.is_new %}{{ crate::locale::tr("ui.kind.add_custom") }}{% else %}{{ form.name }}{% if !form.builtin %} <span class="tag">{{ crate::locale::tr("cli.docs.custom") }}</span>{% endif %}{% endif %}</h1></div>
 <section class="panel">
   <h2>{{ crate::locale::tr("ui.kind.settings") }}</h2>
-  <p class="note">{{ crate::locale::tr("ui.kind.common_note") }} <a href="/settings/documents#common">{{ crate::locale::tr("ui.kind.common_link") }}</a></p>
+  <p class="note">{{ crate::locale::tr("ui.kind.common_note") }} <a href="/settings/documents?tab=common#common">{{ crate::locale::tr("ui.kind.common_link") }}</a></p>
   <form method="post" action="{% if form.is_new %}/settings/documents/new{% else %}/settings/documents/{{ form.id }}{% endif %}" class="stack">
     <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}">
     {% if form.is_new %}<label>{{ crate::locale::tr("ui.kind.id") }}<input name="id" required pattern="[a-z][a-z0-9\-]{0,31}" placeholder="architecture"></label>{% endif %}

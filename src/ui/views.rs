@@ -480,6 +480,10 @@ pub struct DocumentsPage {
     pub guidance_max: usize,
     pub exclude: String,
     pub kinds: Vec<KindRow>,
+    /// 「文書の種類」タブを選んでいる（false は「すべての文書に共通の設定」）。
+    pub kinds_tab: bool,
+    pub common_url: &'static str,
+    pub kinds_url: &'static str,
 }
 
 /// 種類の編集フォームの値（設定ファイル上の値。空欄は「既定に従う」）。

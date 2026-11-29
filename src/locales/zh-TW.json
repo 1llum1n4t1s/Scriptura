@@ -534,7 +534,6 @@
   "ui.documents.exclude": "排除樣式（每行一個 glob；會加到預設的敏感樣式之後）",
   "ui.documents.instructions": "對所有種類的附加編輯指示（最多 {max} 個字元）",
   "ui.documents.kinds_heading": "文件種類",
-  "ui.documents.kinds_jump": "前往文件類型清單",
   "ui.documents.language": "文件語言（適用於 Scriptura 維護的所有文件）",
   "ui.documents.language_auto": "沿用現有文件（新建文件使用日語）",
   "ui.documents.limits": "文件上限",

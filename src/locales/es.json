@@ -534,7 +534,6 @@
   "ui.documents.exclude": "Patrones de exclusión (un glob por línea; se añaden a los patrones sensibles por defecto)",
   "ui.documents.instructions": "Instrucciones de edición adicionales para todos los tipos (hasta {max} caracteres)",
   "ui.documents.kinds_heading": "Tipos de documento",
-  "ui.documents.kinds_jump": "Ir a la lista de tipos de documento",
   "ui.documents.language": "Idioma de los documentos (se aplica a todos los documentos que mantiene Scriptura)",
   "ui.documents.language_auto": "Seguir los documentos existentes (los nuevos en japonés)",
   "ui.documents.limits": "Límites de los documentos",

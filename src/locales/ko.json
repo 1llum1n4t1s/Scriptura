@@ -534,7 +534,6 @@
   "ui.documents.exclude": "제외 패턴(한 줄에 glob 하나, 기본 민감 정보 패턴에 추가됩니다)",
   "ui.documents.instructions": "모든 종류에 대한 추가 편집 지시(최대 {max}자)",
   "ui.documents.kinds_heading": "문서 종류",
-  "ui.documents.kinds_jump": "문서 종류 목록으로",
   "ui.documents.language": "문서 언어(Scriptura가 관리하는 모든 문서에 공통 적용)",
   "ui.documents.language_auto": "기존 문서를 따름(새 문서는 일본어)",
   "ui.documents.limits": "문서 한도",

@@ -534,7 +534,6 @@
   "ui.documents.exclude": "Ausschlussmuster (ein Glob pro Zeile; werden zu den sensiblen Standardmustern hinzugefügt)",
   "ui.documents.instructions": "Zusätzliche Bearbeitungsanweisungen für alle Arten (bis zu {max} Zeichen)",
   "ui.documents.kinds_heading": "Dokumentarten",
-  "ui.documents.kinds_jump": "Zur Liste der Dokumentarten",
   "ui.documents.language": "Sprache der Dokumente (gilt für alle von Scriptura gepflegten Dokumente)",
   "ui.documents.language_auto": "Bestehenden Dokumenten folgen (neue auf Japanisch)",
   "ui.documents.limits": "Dokumentgrenzen",

@@ -534,7 +534,6 @@
   "ui.documents.exclude": "除外するパターン（glob を 1 行に 1 つ。既定の機密パターンに加算されます）",
   "ui.documents.instructions": "全種類共通の追加の編集指示（{max} 字以内）",
   "ui.documents.kinds_heading": "文書の種類",
-  "ui.documents.kinds_jump": "文書の種類の一覧へ",
   "ui.documents.language": "文書を書く言語（Scriptura が保守するすべての文書に共通）",
   "ui.documents.language_auto": "既存の文書に従う（新規は日本語）",
   "ui.documents.limits": "文書の上限",

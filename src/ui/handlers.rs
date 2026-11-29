@@ -67,6 +67,18 @@ pub struct Msg {
     msg: Option<String>,
 }
 
+/// 設定 › 文書のクエリ。`tab` は `common`（既定）か `kinds`。ほかの値は既定のタブとして扱う。
+#[derive(Deserialize, Default)]
+pub struct DocumentsQuery {
+    msg: Option<String>,
+    tab: Option<String>,
+}
+
+/// 設定 › 文書の「すべての文書に共通の設定」タブ。
+const DOCUMENTS_COMMON_TAB: &str = "/settings/documents?tab=common";
+/// 設定 › 文書の「文書の種類」タブ（種類ごとの画面・追加・削除・一覧の保存の戻り先）。
+const DOCUMENTS_KINDS_TAB: &str = "/settings/documents?tab=kinds";
+
 /// 現在の設定（表示用）。壊れているときは既定値を示し、`broken` に理由の先頭行を入れる。
 struct Current {
     revision: Revision,
@@ -1738,7 +1750,7 @@ fn limits_text(k: &kinds::ResolvedKind) -> String {
 }
 
 /// 設定 › 文書。上段は「すべての文書に共通の設定」、下段は種類の一覧（追加・編集への入口）。
-pub async fn documents(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
+pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
     let cur = current(&state);
     let rows = all_documents(&cur.config)
         .iter()
@@ -1780,6 +1792,9 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<Msg>) -> R
         guidance_max: kinds::GUIDANCE_MAX_CHARS,
         exclude: cur.config.defaults.exclude.join("\n"),
         kinds: rows,
+        kinds_tab: q.tab.as_deref() == Some("kinds"),
+        common_url: DOCUMENTS_COMMON_TAB,
+        kinds_url: DOCUMENTS_KINDS_TAB,
     })
 }
 
@@ -1810,7 +1825,7 @@ pub async fn documents_save(
     State(state): State<AppState>,
     Extension(form): Extension<FormData>,
 ) -> Response {
-    let back = "/settings/documents";
+    let back = DOCUMENTS_COMMON_TAB;
     let documents = match parse_documents(form.all("documents")) {
         Ok(d) if d.is_empty() => {
             return error_page(
@@ -1850,7 +1865,7 @@ pub async fn documents_save(
         move |s, rev| {
             let done = ops::edit(&s.store, Some(rev), |c| apply_document_defaults(c, values))?;
             Ok(format!(
-                "/settings/documents?msg={}",
+                "{DOCUMENTS_COMMON_TAB}&msg={}",
                 if done.saved { "saved" } else { "unchanged" }
             ))
         },
@@ -2504,7 +2519,7 @@ pub async fn kind_detail(
             &state,
             StatusCode::NOT_FOUND,
             crate::t!("ui.error.kind_missing"),
-            "/settings/documents",
+            DOCUMENTS_KINDS_TAB,
         );
     }
     let settings = cur.config.kinds.get(&id).cloned().unwrap_or_default();
@@ -2534,7 +2549,7 @@ pub async fn kind_save(
             &state,
             StatusCode::NOT_FOUND,
             crate::t!("ui.error.kind_missing"),
-            "/settings/documents",
+            DOCUMENTS_KINDS_TAB,
         );
     }
     let builtin = kinds::is_builtin_id(&id);
@@ -2656,7 +2671,7 @@ pub async fn kinds_save(
     State(state): State<AppState>,
     Extension(form): Extension<FormData>,
 ) -> Response {
-    let back = "/settings/documents";
+    let back = DOCUMENTS_KINDS_TAB;
     let rows = match parse_kind_rows(&form, &current(&state).config) {
         Ok(r) => r,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
@@ -2672,7 +2687,7 @@ pub async fn kinds_save(
         move |s, rev| {
             let done = ops::edit(&s.store, Some(rev), |c| apply_kind_rows(c, &rows))?;
             Ok(format!(
-                "/settings/documents?msg={}",
+                "{DOCUMENTS_KINDS_TAB}&msg={}",
                 if done.saved { "saved" } else { "unchanged" }
             ))
         },
@@ -2758,7 +2773,7 @@ pub async fn kind_delete(
         },
         move |s, rev| {
             ops::set_kind(&s.store, &id, None, Some(rev))?;
-            Ok("/settings/documents?msg=deleted".into())
+            Ok(format!("{DOCUMENTS_KINDS_TAB}&msg=deleted"))
         },
     )
     .await
@@ -2815,7 +2830,7 @@ pub async fn template_save(
             &state,
             StatusCode::BAD_REQUEST,
             crate::t!("ui.error.kind_invalid"),
-            "/settings/documents",
+            DOCUMENTS_KINDS_TAB,
         );
     }
     let back = format!("/settings/documents/{kind}");

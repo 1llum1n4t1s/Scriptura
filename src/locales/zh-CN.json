@@ -534,7 +534,6 @@
   "ui.documents.exclude": "排除模式（每行一个 glob；会叠加到默认的敏感模式上）",
   "ui.documents.instructions": "适用于所有种类的附加编辑指令（最多 {max} 个字符）",
   "ui.documents.kinds_heading": "文档种类",
-  "ui.documents.kinds_jump": "转到文档类型列表",
   "ui.documents.language": "文档语言（适用于 Scriptura 维护的所有文档）",
   "ui.documents.language_auto": "沿用现有文档（新建文档使用日语）",
   "ui.documents.limits": "文档上限",

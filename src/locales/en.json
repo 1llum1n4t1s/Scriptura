@@ -534,7 +534,6 @@
   "ui.documents.exclude": "Exclude patterns (one glob per line; added to the default sensitive patterns)",
   "ui.documents.instructions": "Additional editing instructions for all kinds (up to {max} characters)",
   "ui.documents.kinds_heading": "Document kinds",
-  "ui.documents.kinds_jump": "Go to the list of document kinds",
   "ui.documents.language": "Language for documents (applies to every document Scriptura maintains)",
   "ui.documents.language_auto": "Follow the existing documents (new ones in Japanese)",
   "ui.documents.limits": "Document limits",

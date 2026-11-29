@@ -1282,7 +1282,7 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
     let k = fx.config().kinds["agents"].clone();
     assert_eq!(k.required_headings, vec!["## 概要", "## 構成"]);
     // 変更済みの種類だけ、一覧の名前の横にタグが付く。
-    let list = fx.get("/settings/documents").await.body;
+    let list = fx.get(KINDS_TAB).await.body;
     // 初期の設定の DESIGN（3000 文字）にも付く。
     assert_eq!(list.matches("変更あり").count(), 2, "{list}");
     let page = fx.get("/settings/documents/agents").await;
@@ -1420,6 +1420,7 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/settings/documents?tab=kinds&msg=deleted");
     assert!(!fx.config().kinds.contains_key("architecture"));
 }
 
@@ -1579,8 +1580,8 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     config::save_to(&fx.store.config_file, &c).unwrap();
     let before = fs::read(&fx.store.config_file).unwrap();
     for (screen, action) in [
-        ("/settings/documents", "/settings/documents"),
-        ("/settings/documents", KINDS_ACTION),
+        ("/settings/documents?tab=common", "/settings/documents"),
+        (KINDS_TAB, KINDS_ACTION),
         ("/repos", "/repos/enrollment"),
         ("/settings/documents/agents", "/settings/documents/agents"),
         (
@@ -1598,7 +1599,10 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{action}: {}", r.body);
         assert_eq!(
             r.location(),
-            format!("{}?msg=unchanged", screen),
+            format!(
+                "{screen}{}msg=unchanged",
+                if screen.contains('?') { '&' } else { '?' }
+            ),
             "{action}"
         );
         assert_eq!(fs::read(&fx.store.config_file).unwrap(), before, "{action}");
@@ -1606,6 +1610,8 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
 }
 
 const KINDS_ACTION: &str = "/settings/document-kinds";
+/// 設定 › 文書の「文書の種類」タブ（種類の表はこのタブにだけある）。
+const KINDS_TAB: &str = "/settings/documents?tab=kinds";
 
 /// フォームの組の値を置き換える（無ければ足す）。
 fn set_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
@@ -1660,7 +1666,7 @@ async fn kinds_table_saves_limits_timing_and_splitting_and_keeps_the_rest() {
     let fx = Fx::new().await;
     let before = kind_rows_config();
     config::save_to(&fx.store.config_file, &before).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     // CHANGELOG の行には上限・分割の欄を出さない。
     assert!(!page.body.contains("k.changelog.max_chars"));
     assert!(!page.body.contains("k.changelog.split_hint"));
@@ -1678,7 +1684,7 @@ async fn kinds_table_saves_limits_timing_and_splitting_and_keeps_the_rest() {
     set_pair(&mut pairs, "k.changelog.timing_when", "release");
     let r = fx.post_exact(KINDS_ACTION, &pairs).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/settings/documents?msg=saved");
+    assert_eq!(r.location(), "/settings/documents?tab=kinds&msg=saved");
     let c = fx.config();
     let agents = &c.kinds["agents"];
     assert_eq!(agents.max_chars, None);
@@ -1713,9 +1719,9 @@ async fn kinds_table_saves_limits_timing_and_splitting_and_keeps_the_rest() {
     assert_eq!(c.kinds["design"], before.kinds["design"]);
     // 何も変えずに保存し直しても書き換えない。
     let bytes = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let r = fx.submit(&page.body, KINDS_ACTION).await;
-    assert_eq!(r.location(), "/settings/documents?msg=unchanged");
+    assert_eq!(r.location(), "/settings/documents?tab=kinds&msg=unchanged");
     assert_eq!(fs::read(&fx.store.config_file).unwrap(), bytes);
     // 組み込みの種類が全項目とも既定に戻ると、定義ごと消える。
     let mut pairs = form_pairs(&page.body, KINDS_ACTION);
@@ -1732,7 +1738,7 @@ async fn kinds_table_rejects_invalid_rows_and_stale_requests() {
     let fx = Fx::new().await;
     config::save_to(&fx.store.config_file, &kind_rows_config()).unwrap();
     let before = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let good = form_pairs(&page.body, KINDS_ACTION);
     for (name, value, who) in [
         ("k.design.max_chars", "abc", "DESIGN.md"),
@@ -1798,9 +1804,14 @@ async fn kinds_table_drops_hand_written_default_values() {
         },
     );
     config::save_to(&fx.store.config_file, &c).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let r = fx.submit(&page.body, KINDS_ACTION).await;
-    assert_eq!(r.location(), "/settings/documents?msg=saved", "{}", r.body);
+    assert_eq!(
+        r.location(),
+        "/settings/documents?tab=kinds&msg=saved",
+        "{}",
+        r.body
+    );
     let agents = fx.config().kinds["agents"].clone();
     assert_eq!(agents.split_hint_percent, None);
     assert_eq!(agents.allow_split, None);
@@ -1815,7 +1826,7 @@ async fn kinds_table_rejects_an_unknown_timing_value() {
     let fx = Fx::new().await;
     config::save_to(&fx.store.config_file, &kind_rows_config()).unwrap();
     let before = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let mut pairs = form_pairs(&page.body, KINDS_ACTION);
     set_pair(&mut pairs, "k.agents.max_chars", "1000");
     set_pair(&mut pairs, "k.design.timing_when", "nightly");
@@ -1894,11 +1905,11 @@ async fn kinds_table_edits_every_field_of_a_kind() {
     let fx = Fx::new().await;
     config::save_to(&fx.store.config_file, &kind_rows_full_config()).unwrap();
     let bytes = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let r = fx.submit(&page.body, KINDS_ACTION).await;
     assert_eq!(
         r.location(),
-        "/settings/documents?msg=unchanged",
+        "/settings/documents?tab=kinds&msg=unchanged",
         "{}",
         r.body
     );
@@ -1987,7 +1998,7 @@ async fn kinds_table_keeps_language_and_special_templates() {
     let fx = Fx::new().await;
     let before = kind_rows_full_config();
     config::save_to(&fx.store.config_file, &before).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let mut pairs = form_pairs(&page.body, KINDS_ACTION);
     set_pair(&mut pairs, "k.agents.max_chars", "2600");
     set_pair(&mut pairs, "k.design.max_chars", "3100");
@@ -2007,7 +2018,7 @@ async fn kinds_table_applies_the_per_kind_field_rules() {
     let fx = Fx::new().await;
     let before = kind_rows_full_config();
     config::save_to(&fx.store.config_file, &before).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     for name in ["guidance", "paths"] {
         assert!(!page.body.contains(&format!(r#"name="k.agents.{name}""#)));
         assert!(
@@ -2063,7 +2074,7 @@ async fn kinds_table_keeps_values_without_row_markers() {
     let fx = Fx::new().await;
     let before = kind_rows_full_config();
     config::save_to(&fx.store.config_file, &before).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let mut pairs = form_pairs(&page.body, KINDS_ACTION);
     // 目印と、その組の欄を外す（詳細・言語・上限・分割。タイミングの when は残す）。
     pairs.retain(|(k, _)| {
@@ -2079,7 +2090,7 @@ async fn kinds_table_keeps_values_without_row_markers() {
     pairs.retain(|(k, _)| k != "k.agents.language");
     let r = fx.post_exact(KINDS_ACTION, &pairs).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/settings/documents?msg=unchanged");
+    assert_eq!(r.location(), "/settings/documents?tab=kinds&msg=unchanged");
     let c = fx.config();
     assert_eq!(c.kinds["architecture"], before.kinds["architecture"]);
     assert_eq!(c.kinds["agents"], before.kinds["agents"]);
@@ -2091,7 +2102,7 @@ async fn kinds_table_rejects_invalid_detail_fields_naming_the_kind() {
     let fx = Fx::new().await;
     config::save_to(&fx.store.config_file, &kind_rows_full_config()).unwrap();
     let before = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let good = form_pairs(&page.body, KINDS_ACTION);
     let too_long = "あ".repeat(2001);
     for (name, value, who) in [
@@ -2148,10 +2159,7 @@ async fn kind_page_rejects_values_outside_the_choices() {
     let action = "/settings/documents/agents";
     let page = fx.get(action).await;
     let good = form_pairs(&page.body, action);
-    for (name, value) in [
-        ("create_if_missing", "maybe"),
-        ("timing_when", "sometimes"),
-    ] {
+    for (name, value) in [("create_if_missing", "maybe"), ("timing_when", "sometimes")] {
         let mut pairs = good.clone();
         set_pair(&mut pairs, "instructions", "保存されない");
         set_pair(&mut pairs, name, value);
@@ -2167,7 +2175,7 @@ async fn kinds_table_rejects_a_submission_from_a_stale_page() {
     let fx = Fx::new().await;
     config::save_to(&fx.store.config_file, &kind_rows_full_config()).unwrap();
     let before = fs::read(&fx.store.config_file).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let good = form_pairs(&page.body, KINDS_ACTION);
     for case in ["no_timing_when", "old_when", "old_split_hint"] {
         let mut pairs = good.clone();
@@ -2189,8 +2197,13 @@ async fn language_note_appears_only_with_a_global_language() {
     let fx = Fx::new().await;
     let mut c = Config::initial();
     config::save_to(&fx.store.config_file, &c).unwrap();
-    assert!(!fx.get("/settings/documents/agents").await.body.contains("language-note"));
-    assert!(!fx.get("/settings/documents").await.body.contains("language-note"));
+    assert!(
+        !fx.get("/settings/documents/agents")
+            .await
+            .body
+            .contains("language-note")
+    );
+    assert!(!fx.get(KINDS_TAB).await.body.contains("language-note"));
     c.defaults.language = Some("ja".to_string());
     config::save_to(&fx.store.config_file, &c).unwrap();
     assert_eq!(
@@ -2201,7 +2214,7 @@ async fn language_note_appears_only_with_a_global_language() {
             .count(),
         1
     );
-    assert!(fx.get("/settings/documents").await.body.contains("language-note"));
+    assert!(fx.get(KINDS_TAB).await.body.contains("language-note"));
 }
 
 /// 全体の上限があるときは、表に実効値と注記を添える（種類ごとの欄の値は設定ファイルのまま）。
@@ -2211,7 +2224,7 @@ async fn kinds_table_shows_the_effective_limits_when_global_limits_are_set() {
     let mut c = Config::initial();
     c.defaults.max_chars = Some(4321);
     config::save_to(&fx.store.config_file, &c).unwrap();
-    let page = fx.get("/settings/documents").await;
+    let page = fx.get(KINDS_TAB).await;
     let table = page.body.split("kinds-table").nth(1).unwrap();
     assert!(table.contains("kind-effective"), "{table}");
     assert!(table.contains("4321"), "{table}");
@@ -2223,8 +2236,8 @@ async fn kinds_table_shows_the_effective_limits_when_global_limits_are_set() {
 async fn saving_defaults_without_a_config_file_records_no_overrides() {
     let fx = Fx::new().await;
     for (screen, action) in [
-        ("/settings/documents", "/settings/documents"),
-        ("/settings/documents", KINDS_ACTION),
+        ("/settings/documents?tab=common", "/settings/documents"),
+        (KINDS_TAB, KINDS_ACTION),
         ("/repos", "/repos/enrollment"),
         ("/settings/documents/readme", "/settings/documents/readme"),
         (
@@ -2255,11 +2268,22 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
         page.body
             .contains(r#"name="documents" value="AGENTS.md" checked"#)
     );
-    assert!(page.body.contains(r#"href="/settings/documents/agents""#));
-    assert!(page.body.contains(r#"href="/settings/documents/new""#));
+    // 既定のタブは共通の設定だけ。種類の一覧は別のタブにある。
+    assert!(!page.body.contains(r#"href="/settings/documents/agents""#));
+    let kinds_page = fx.get(KINDS_TAB).await;
+    assert!(
+        kinds_page
+            .body
+            .contains(r#"href="/settings/documents/agents""#)
+    );
+    assert!(
+        kinds_page
+            .body
+            .contains(r#"href="/settings/documents/new""#)
+    );
     assert!(page.body.contains(r#"action="/settings/documents""#));
     assert!(!page.body.contains("既定で対象"));
-    // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 上限 → 共通指示 → 除外 → 種類一覧。
+    // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 上限 → 共通指示 → 除外。
     let at = |needle: &str| page.body.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let order = [
         r#"name="documents""#,
@@ -2268,7 +2292,6 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
         r#"name="max_bytes""#,
         r#"name="instructions""#,
         r#"name="exclude""#,
-        r#"href="/settings/documents/new""#,
     ];
     for pair in order.windows(2) {
         assert!(at(pair[0]) < at(pair[1]), "{} < {}", pair[0], pair[1]);
@@ -2286,9 +2309,14 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     }
     assert_eq!(form.matches(r#"type="submit""#).count(), 1);
     // 種類の一覧に「設定」の列は無い。変更済みの種類だけ、名前の横にタグが付く。
-    assert!(!page.body.contains("<th>設定</th>"));
+    assert!(!kinds_page.body.contains("<th>設定</th>"));
     // 設定ファイルが無いときは、新しく書く 3000 文字の上限を持つ AGENTS・DESIGN だけに付く。
-    assert_eq!(page.body.matches("変更あり").count(), 2, "{}", page.body);
+    assert_eq!(
+        kinds_page.body.matches("変更あり").count(),
+        2,
+        "{}",
+        kinds_page.body
+    );
     // 保存（版の照合つき）。CHANGELOG はオプトインで、ここで既定の対象にできる。
     let rev = fx.revision();
     let r = fx
@@ -2302,7 +2330,7 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/settings/documents?msg=saved");
+    assert_eq!(r.location(), "/settings/documents?tab=common&msg=saved");
     assert_eq!(
         fx.config().defaults.documents,
         vec![config::Document::Agents, config::Document::Changelog]
@@ -4830,7 +4858,7 @@ async fn kind_form_has_sections_one_save_and_folded_effective_values() {
     // 現在の実効値はフォームの下の折りたたみ。共通の言語・上限は文書の画面で設定すると案内する。
     assert!(at(&b, r#"id="kind-effective""#) > end, "{b}");
     assert!(b.contains(r#"<details class="panel" id="kind-effective">"#));
-    assert!(b.contains(r#"href="/settings/documents#common""#), "{b}");
+    assert!(b.contains(r#"href="/settings/documents?tab=common#common""#), "{b}");
     // 組み込み種類（CHANGELOG 以外）にも節がある。
     let agents = fx.get("/settings/documents/agents").await.body;
     assert!(
@@ -4840,14 +4868,82 @@ async fn kind_form_has_sections_one_save_and_folded_effective_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn documents_screen_links_to_the_kind_list_and_groups_limits() {
+async fn documents_screen_groups_limits_in_the_common_tab() {
     let fx = Fx::new().await;
     let b = fx.get("/settings/documents").await.body;
-    assert!(b.contains(r##"href="#kinds""##), "{b}");
-    assert!(b.contains(r#"id="kinds""#) && b.contains(r#"id="common""#));
+    assert!(b.contains(r#"id="common""#) && !b.contains(r#"id="kinds""#));
     assert!(b.contains(r#"class="check-grid""#));
     assert!(at(&b, r#"name="language""#) < at(&b, r#"name="max_chars""#));
     assert!(at(&b, r#"name="max_bytes""#) < at(&b, r#"name="instructions""#));
+}
+
+/// タブはリンクで、選んでいる側だけ `aria-current="page"`。選んだ節だけを表示し、無効な値は既定（共通）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn documents_tabs_switch_by_the_tab_query() {
+    let fx = Fx::new().await;
+    let common_link = r#"<a href="/settings/documents?tab=common" aria-current="#;
+    let kinds_link = r#"<a href="/settings/documents?tab=kinds" aria-current="#;
+    for (path, kinds_selected) in [
+        ("/settings/documents", false),
+        ("/settings/documents?tab=common", false),
+        ("/settings/documents?tab=kinds", true),
+        ("/settings/documents?tab=bogus", false),
+        ("/settings/documents?tab=", false),
+        ("/settings/documents?tab=KINDS", false),
+        ("/settings/documents?tab=kinds&msg=saved", true),
+    ] {
+        let page = fx.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        let b = &page.body;
+        assert_eq!(b.contains(r#"id="kinds""#), kinds_selected, "{path}");
+        assert_eq!(b.contains(r#"id="common""#), !kinds_selected, "{path}");
+        let (on, off) = if kinds_selected {
+            (kinds_link, common_link)
+        } else {
+            (common_link, kinds_link)
+        };
+        assert!(b.contains(&format!(r#"{on}"page""#)), "{path}");
+        assert!(b.contains(&format!(r#"{off}"false""#)), "{path}");
+        // 旧「種類の一覧へ」のページ内リンクは無い。
+        assert!(!b.contains(r##"href="#kinds""##), "{path}");
+    }
+    // 保存後のメッセージは、戻り先のタブで見える。
+    let b = fx.get("/settings/documents?tab=kinds&msg=saved").await.body;
+    assert!(b.contains(r#"id="kinds""#) && b.contains("notice"), "{b}");
+}
+
+/// 400 のエラー画面の戻り先と、種類の画面・削除の戻り先はタブつき。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn documents_errors_and_kind_screens_return_to_their_tab() {
+    let fx = Fx::new().await;
+    // 共通の設定の入力エラー（対象の文書が空）は共通のタブへ戻す。
+    let rev = fx.revision();
+    let r = fx
+        .post("/settings/documents", &[("revision", rev.as_str())])
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.contains(r#"href="/settings/documents?tab=common""#),
+        "{}",
+        r.body
+    );
+    // 種類の表の入力エラー（版の欠落）は種類のタブへ戻す。
+    let r = fx.post(KINDS_ACTION, &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains(r#"href="/settings/documents?tab=kinds""#));
+    // 種類ごとの画面の「戻る」は種類のタブ。
+    let page = fx.get("/settings/documents/agents").await;
+    assert!(
+        page.body
+            .contains(r#"class="back" href="/settings/documents?tab=kinds""#)
+    );
+    // 存在しない種類のエラーも種類のタブへ戻す。
+    let page = fx.get("/settings/documents/unknown-kind").await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    assert!(
+        page.body
+            .contains(r#"href="/settings/documents?tab=kinds""#)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

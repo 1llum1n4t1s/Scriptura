@@ -534,7 +534,6 @@
   "ui.documents.exclude": "Motifs d'exclusion (un glob par ligne ; ajoutés aux motifs sensibles par défaut)",
   "ui.documents.instructions": "Instructions de modification supplémentaires pour tous les types (jusqu'à {max} caractères)",
   "ui.documents.kinds_heading": "Types de documents",
-  "ui.documents.kinds_jump": "Aller à la liste des types de documents",
   "ui.documents.language": "Langue des documents (s'applique à tous les documents maintenus par Scriptura)",
   "ui.documents.language_auto": "Suivre les documents existants (les nouveaux en japonais)",
   "ui.documents.limits": "Limites des documents",

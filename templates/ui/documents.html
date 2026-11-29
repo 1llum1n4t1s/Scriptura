@@ -1,6 +1,11 @@
 {% extends "ui/base.html" %}
 {% block content %}
-<div class="heading"><h1>{{ crate::locale::tr("ui.nav.documents") }}</h1><a href="#kinds">{{ crate::locale::tr("ui.documents.kinds_jump") }} ↓</a></div>
+<div class="heading"><h1>{{ crate::locale::tr("ui.nav.documents") }}</h1></div>
+<nav class="tabs" aria-label="{{ crate::locale::tr("ui.nav.documents") }}">
+  <a href="{{ common_url }}" aria-current="{% if kinds_tab %}false{% else %}page{% endif %}">{{ crate::locale::tr("ui.documents.common_heading") }}</a>
+  <a href="{{ kinds_url }}" aria-current="{% if kinds_tab %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.documents.kinds_heading") }}</a>
+</nav>
+{% if !kinds_tab %}
 <section class="panel" id="common">
   <h2>{{ crate::locale::tr("ui.documents.common_heading") }}</h2>
   <form method="post" action="/settings/documents" class="stack">
@@ -25,6 +30,7 @@
     <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
   </form>
 </section>
+{% else %}
 <section class="panel" id="kinds">
   <div class="heading"><h2>{{ crate::locale::tr("ui.documents.kinds_heading") }}</h2><a class="button primary small" href="/settings/documents/new">＋ {{ crate::locale::tr("ui.kinds.add") }}</a></div>
   <form method="post" action="/settings/document-kinds" class="stack">
@@ -71,4 +77,5 @@
     <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
   </form>
 </section>
+{% endif %}
 {% endblock %}
