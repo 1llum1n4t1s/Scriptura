@@ -2,29 +2,32 @@
 
 # Scriptura
 
-Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (and, as opt-ins, `CHANGELOG.md` and custom documents) in the background after you push to your own repositories. Claude Code hooks start it, and its worker is the Claude Code CLI.
+Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (opt-in: `CHANGELOG.md`, custom kinds) after you push to registered repositories. Claude Code hooks start it; the worker is the Claude Code CLI with your own authentication (contents are sent to Anthropic and usage is charged on each run).
 
-- **Safe by default.** Nothing runs until you register a repository with `scriptura enable` (or in the admin UI). After each push, the worker updates the target documents, and Scriptura commits and pushes them only if the post-run checks pass.
-- Settings are read only from `config.toml` in your user settings folder, never from files inside a repository.
+## Install
 
-## Contents
+- **Plugin** (recommended): hook plus skills such as `/scriptura:setup`.
+- **Setup edition**: `ScripturaApp-win-Setup.exe` / `-osx-Setup.pkg` (Apple Silicon, macOS 11+) / `-linux-x64|arm64.AppImage` (glibc 2.39+), per user. It registers the hook itself (not while the `scriptura@*` plugin is enabled) and auto-updates, applying only at logon. Use `scriptura update [--check] [--auto on|off]`; run `uninstall-setup --apply` before removing it on macOS / Linux.
+- **Standalone**: `cargo build --release`, `scriptura install`, `scriptura connect claude-code --apply`, then `claude auth login`. Windows hooks use exec form (Claude Code 2.1.139+).
 
-- [Installation](docs/readme/installation.md): Plugin, Setup edition (auto-update), and standalone install.
-- [Standalone install and `connect`](docs/readme/standalone-install.md): Building, registering the hook yourself, and worker login.
-- [First-time setup](docs/readme/first-time-setup.md): Registering a repository with `scriptura enable`.
-- [Configuration file](docs/readme/configuration-file.md): Location and format of `config.toml`.
-- [Document kinds](docs/readme/document-kinds.md): Built-in and custom kinds, limits, timing, and CHANGELOG.
-- [Per-kind settings](docs/readme/per-kind-settings.md): The `[kinds.<id>]` keys and merging when splitting is off.
-- [Writing settings and change history](docs/readme/writing-settings-and-change-history.md): How settings are saved and restored.
-- [Admin UI (`scriptura ui`)](docs/readme/admin-ui-scriptura-ui.md): The local browser UI and tray mode.
-- [Language of output](docs/readme/language-of-output.md): The nine supported languages and how one is chosen.
-- [Commands](docs/readme/commands.md): The CLI commands.
-- [Manual recovery (`scriptura recover`)](docs/readme/recover-command.md): Leaving a record that stopped fail-closed.
-- [Safety](docs/readme/safety.md): Opt-in, commit and push, and post-run checks.
-- [Cost and data transmission](docs/readme/cost-and-data-transmission.md): Your Claude authentication and usage charges.
-- [Diagnostics (doctor)](docs/readme/diagnostics-doctor.md): The `doctor` checks.
-- [State and storage locations](docs/readme/state-and-storage-locations.md): Where files are kept on each OS.
-- [Automatic migration of legacy users](docs/readme/automatic-migration-of-legacy-users.md): Settings created for older installs.
-- [Migrating old settings (consent and propose removed)](docs/readme/migrating-old-settings-consent-and-propo.md): Conversion of schema 1 and 2 settings.
-- [Not supported / not verified](docs/readme/not-supported-not-verified.md): Platforms and features not verified on hardware.
-- [Verification](docs/readme/verification.md): Test and build commands.
+## Use
+
+```powershell
+scriptura enable --repo D:\Dev\MyRepo   # needs a remote, branch and upstream
+```
+
+Nothing runs until a repository is enabled; earlier pushes are skipped. Then each push updates the documents, and Scriptura commits and pushes them only if checks pass: the worker changed nothing else, required headings, released CHANGELOG sections unchanged, and the `max_chars` / `max_bytes` you set (none means no limit; a new config writes 3000 for AGENTS and DESIGN).
+
+Other commands (`--json` except `ui`): `disable`, `pause` / `resume`, `status`, `doctor [--verify]`, `run-now [--documents <id,...>]`, `docs list|show`, `recover --repo <path> [--apply]` (clears a fail-closed record after you check the state), `ui [--tray]`.
+
+## Settings
+
+`config.toml` in `%LOCALAPPDATA%\Scriptura`, `~/Library/Application Support/Scriptura` or `~/.config/scriptura` (override: `SCRIPTURA_CONFIG` / `SCRIPTURA_HOME`), never from a repository. Broken or too-new settings mean "do nothing". Saves are `schema = 3`, with history in the state folder; old schemas are converted, pausing non-push registrations.
+
+`[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns.
+
+The admin UI (`scriptura ui`, `127.0.0.1` only, 9 languages) edits settings, history and diagnostics.
+
+## Not verified
+
+macOS / Linux paths and tray mode are only partly verified on hardware; Linux has no tray.

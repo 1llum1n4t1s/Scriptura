@@ -28,6 +28,9 @@ worker の期限切れ・中断時の復元と再試行、実行中に HEAD が�
 
 管理画面の更新後の再ログイン（引き継ぎ鍵）と「実行中」表示の判断は [docs/design/security.md](docs/design/security.md) を参照してください。
 
+- 常駐（トレイ）の実装方針: [docs/design/resident-tray.md](docs/design/resident-tray.md)
+- 分割先の新規ファイル名と検査: [docs/design/split-file-naming.md](docs/design/split-file-naming.md)
+
 ## ローカライズ
 
 - 目的・言語の決め方: [docs/design/localization-purpose-and-language-choice.md](docs/design/localization-purpose-and-language-choice.md)
