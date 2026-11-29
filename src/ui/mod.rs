@@ -467,11 +467,11 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/document-kinds", post(handlers::kinds_save))
         .route(
             "/settings/documents/new",
-            get(handlers::kind_new).post(handlers::kind_create),
+            get(handlers::kind_new_moved).post(handlers::kind_new_stale),
         )
         .route(
             "/settings/documents/{id}",
-            get(handlers::kind_detail).post(handlers::kind_save),
+            get(handlers::kind_moved).post(handlers::kind_stale),
         )
         .route(
             "/settings/documents/{id}/delete",

@@ -452,6 +452,10 @@ pub struct KindRow {
     pub id: String,
     pub name: String,
     pub builtin: bool,
+    /// 表の末尾の「新しい種類」の行（id の欄があり、初期値を入れてある）。
+    pub is_new: bool,
+    /// 「詳細設定」を開いて描く（`?open=<id>`）。
+    pub open: bool,
     pub limits: String,
     /// 全体の上限（`[defaults]`）が効く行。欄は設定ファイル上の値のままで、実効値と注記を添える。
     pub global_limits: bool,
@@ -459,7 +463,11 @@ pub struct KindRow {
     pub global_language: bool,
     pub template: String,
     pub customized: bool,
-    /// 一覧で編集する全項目（設定ファイル上の値。種類ごとの画面と同じ値で、欄の出し分けも同じ規則）。
+    /// 実効値の要約（組み込みの既定に設定を重ねた結果。読み取り専用）。
+    pub resolved: Vec<Field>,
+    /// テンプレートの中身の編集欄（テンプレートが `templates/` のファイルを指す種類だけ）。
+    pub editor: Option<TemplateEditor>,
+    /// 一覧で編集する全項目（設定ファイル上の値）。
     pub form: KindForm,
 }
 
@@ -480,6 +488,7 @@ pub struct DocumentsPage {
     pub guidance_max: usize,
     pub exclude: String,
     pub kinds: Vec<KindRow>,
+    pub template_max: u64,
     /// 「文書の種類」タブを選んでいる（false は「すべての文書に共通の設定」）。
     pub kinds_tab: bool,
     pub common_url: &'static str,
@@ -489,10 +498,6 @@ pub struct DocumentsPage {
 /// 種類の編集フォームの値（設定ファイル上の値。空欄は「既定に従う」）。
 #[derive(Clone, Debug, Default)]
 pub struct KindForm {
-    pub id: String,
-    pub name: String,
-    pub builtin: bool,
-    pub is_new: bool,
     pub is_changelog: bool,
     pub guidance: String,
     pub paths: String,
@@ -521,7 +526,6 @@ pub struct KindForm {
     pub cl_backfill_max_commits: String,
     /// 空欄（既定に従う）の入力欄に出す既定値の説明（値は入れない）。
     pub ph_none: String,
-    pub ph_no_limit: String,
     pub ph_split_dir: String,
     pub ph_min_interval: String,
     pub ph_template_file: String,
@@ -538,22 +542,6 @@ pub struct TemplateEditor {
     pub exists: bool,
     pub content: String,
     pub problem: String,
-}
-
-#[derive(Template)]
-#[template(path = "ui/kind.html")]
-pub struct KindPage {
-    pub layout: Layout,
-    pub revision: String,
-    pub form: KindForm,
-    /// 全体の言語が設定されている（種類ごとの言語より優先する）。
-    pub global_language: bool,
-    /// 実効値の要約（組み込み既定に設定を重ねた結果）。
-    pub resolved: Vec<Field>,
-    pub editor: Option<TemplateEditor>,
-    pub instructions_max: usize,
-    pub guidance_max: usize,
-    pub template_max: u64,
 }
 
 #[derive(Template)]

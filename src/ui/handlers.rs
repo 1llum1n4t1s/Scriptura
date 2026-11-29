@@ -72,12 +72,16 @@ pub struct Msg {
 pub struct DocumentsQuery {
     msg: Option<String>,
     tab: Option<String>,
+    /// 「詳細設定」を開いて描く行の種類 id（`new` は追加の行）。表にない値は無視する。
+    open: Option<String>,
 }
 
 /// 設定 › 文書の「すべての文書に共通の設定」タブ。
 const DOCUMENTS_COMMON_TAB: &str = "/settings/documents?tab=common";
-/// 設定 › 文書の「文書の種類」タブ（種類ごとの画面・追加・削除・一覧の保存の戻り先）。
+/// 設定 › 文書の「文書の種類」タブ（種類の追加・テンプレートの保存・削除・一覧の保存の戻り先）。
 const DOCUMENTS_KINDS_TAB: &str = "/settings/documents?tab=kinds";
+/// 一覧の追加の行の欄名の接頭辞に使う id（予約語なので、既存の種類の id とは重ならない）。
+const NEW_KIND_ROW: &str = "new";
 
 /// 現在の設定（表示用）。壊れているときは既定値を示し、`broken` に理由の先頭行を入れる。
 struct Current {
@@ -1749,30 +1753,68 @@ fn limits_text(k: &kinds::ResolvedKind) -> String {
     }
 }
 
-/// 設定 › 文書。上段は「すべての文書に共通の設定」、下段は種類の一覧（追加・編集への入口）。
-pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
-    let cur = current(&state);
-    let rows = all_documents(&cur.config)
+/// 種類の表の行（組み込み・カスタムと、末尾の追加の行）。追加の行は、カスタム種類が上限に達していれば出さない。
+fn kind_rows(state: &AppState, cur: &Current, open: Option<&str>) -> Vec<KindRow> {
+    let global_language = cur.config.defaults.language.is_some();
+    let mut rows: Vec<KindRow> = all_documents(&cur.config)
         .iter()
         .filter_map(|d| kinds::resolve_kind(&cur.config, d))
         .map(|k| {
             let settings = cur.config.kinds.get(k.id()).cloned().unwrap_or_default();
-            let form = kind_form(k.id(), &settings, false);
+            let form = kind_form(k.id(), &settings);
             KindRow {
                 id: k.id().to_string(),
                 name: k.document.name().to_string(),
                 builtin: k.document.is_builtin(),
+                is_new: false,
+                open: open == Some(k.id()),
                 limits: limits_text(&k),
-                global_language: cur.config.defaults.language.is_some(),
+                global_language,
                 global_limits: !form.is_changelog
                     && (cur.config.defaults.max_chars.is_some()
                         || cur.config.defaults.max_bytes.is_some()),
                 template: template_text(&k.template),
                 customized: cur.config.kinds.contains_key(k.id()),
+                resolved: resolved_summary(&cur.config, k.id()),
+                editor: template_editor(&state.store, settings.template.as_deref()),
                 form,
             }
         })
         .collect();
+    if rows.iter().filter(|r| !r.builtin).count() < kinds::MAX_CUSTOM_KINDS {
+        // 新しいカスタム種類の初期値（上限 3000 文字）を見せる。追加するかどうかは id の欄だけで決まる。
+        let initial = KindSettings {
+            max_chars: Some(config::NEW_KIND_MAX_CHARS),
+            ..KindSettings::default()
+        };
+        rows.push(KindRow {
+            id: NEW_KIND_ROW.to_string(),
+            name: crate::t!("ui.kinds.new_kind").to_string(),
+            builtin: false,
+            is_new: true,
+            open: open == Some(NEW_KIND_ROW),
+            limits: String::new(),
+            global_language,
+            global_limits: false,
+            template: "none".to_string(),
+            customized: false,
+            resolved: Vec::new(),
+            editor: None,
+            form: kind_form("", &initial),
+        });
+    }
+    rows
+}
+
+/// 設定 › 文書。上段は「すべての文書に共通の設定」、下段は種類の一覧（追加・編集のすべてをここで行う）。
+pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
+    let cur = current(&state);
+    let kinds_tab = q.tab.as_deref() == Some("kinds");
+    let rows = if kinds_tab {
+        kind_rows(&state, &cur, q.open.as_deref())
+    } else {
+        Vec::new()
+    };
     html(DocumentsPage {
         layout: layout(
             &state,
@@ -1792,7 +1834,8 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQ
         guidance_max: kinds::GUIDANCE_MAX_CHARS,
         exclude: cur.config.defaults.exclude.join("\n"),
         kinds: rows,
-        kinds_tab: q.tab.as_deref() == Some("kinds"),
+        template_max: kinds::TEMPLATE_MAX_BYTES,
+        kinds_tab,
         common_url: DOCUMENTS_COMMON_TAB,
         kinds_url: DOCUMENTS_KINDS_TAB,
     })
@@ -1971,21 +2014,12 @@ fn split_hint_choices(current: Option<u32>) -> Vec<Choice> {
 }
 
 /// 設定ファイル上の値からフォームを作る（空欄は「既定に従う」）。
-fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
-    let builtin = kinds::is_builtin_id(id);
-    let doc = Document::try_from(id.to_string()).ok();
+fn kind_form(id: &str, s: &KindSettings) -> KindForm {
     let timing = s.timing.clone().unwrap_or_default();
     let cl = s.changelog.clone().unwrap_or_default();
     let defaults = kind_defaults(id);
     let cl_defaults = &defaults.changelog;
     KindForm {
-        id: id.to_string(),
-        name: doc
-            .as_ref()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|| id.to_string()),
-        builtin,
-        is_new,
         is_changelog: id == "changelog",
         guidance: s.guidance.clone().unwrap_or_default(),
         paths: s.paths.join("\n"),
@@ -2049,7 +2083,6 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         cl_backfill_max_releases: num_text(cl.backfill_max_releases),
         cl_backfill_max_commits: num_text(cl.backfill_max_commits),
         ph_none: crate::t!("ui.kind.ph.none").to_string(),
-        ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
         ph_split_dir: crate::t!("ui.kind.ph.split_dir", value = kinds::default_split_dir(id)),
         ph_min_interval: crate::t!(
             "ui.kind.ph.value",
@@ -2117,12 +2150,12 @@ fn parse_choice<T: Copy>(
     }
 }
 
-/// 種類の画面のどの欄の組を、送られた値から読むか。読まない組は、保存で既存の値を保つ
+/// 一覧の 1 行のどの欄の組を、送られた値から読むか。読まない組は、保存で既存の値を保つ
 /// （`inherit_kind_fields`）。読む・保つの判定は、読み取りと引き継ぎで同じ値を使う。
 #[derive(Clone, Copy, Debug)]
 struct KindGroups {
     /// 指示・見出し・テンプレート・分割先・タイミングの詳細・CHANGELOG の欄・カスタムの定義。
-    /// 種類ごとの画面は常に送る。一覧は行ごとの目印（`detail_field`）があるときだけ。
+    /// 行ごとの目印（`detail_field`）があるときだけ読む。
     detail: bool,
     limits: bool,
     allow_split: bool,
@@ -2134,24 +2167,23 @@ struct KindGroups {
 }
 
 impl KindGroups {
-    /// `prefix` は欄名の接頭辞（種類ごとの画面は空、一覧は `k.<id>.`）。
+    /// `prefix` は欄名の接頭辞（一覧の行は `k.<id>.`）。
     fn of(form: &FormData, id: &str, prefix: &str) -> Self {
         let has = |field: &str| form.get(&format!("{prefix}{field}")).is_some();
         let changelog = id == "changelog";
-        let list = !prefix.is_empty();
         Self {
-            detail: !list || has("detail_field"),
+            detail: has("detail_field"),
             limits: !changelog && has("limits_field"),
             allow_split: !changelog && has("allow_split_field"),
             split_hint: !changelog && has("split_hint_field"),
-            when: !list || has("timing_when"),
+            when: has("timing_when"),
             language: has("language"),
         }
     }
 }
 
 /// フォームから種類の設定を作る（形式の誤りだけを見る。値の規則は Config::validate）。
-/// `prefix` は欄名の接頭辞（種類ごとの画面は空、一覧は `k.<id>.`）。読まなかった組は既定のまま返すので、
+/// `prefix` は欄名の接頭辞（一覧の行は `k.<id>.`）。読まなかった組は既定のまま返すので、
 /// 保存する側が `inherit_kind_fields` で既存の値を戻す。
 fn parse_kind_form(form: &FormData, id: &str, prefix: &str) -> Result<KindSettings, String> {
     let builtin = kinds::is_builtin_id(id);
@@ -2295,9 +2327,9 @@ fn parse_kind_form(form: &FormData, id: &str, prefix: &str) -> Result<KindSettin
     Ok(s)
 }
 
-/// 画面から読まなかった値を、既存の設定（`old`）から引き継ぐ。種類ごとの画面も一覧もこれを通す。
+/// 画面から読まなかった値を、既存の設定（`old`）から引き継ぐ。
 /// `KindSettings` の全欄を分解して並べるので、欄を足すと、ここで扱いを決めるまでコンパイルが通らない。
-/// 一覧にも画面にも欄がある値は `groups` の目印が無いときだけ、欄が無い値（`templates/` 以外の
+/// 一覧に欄がある値は `groups` の目印が無いときだけ、欄が無い値（`templates/` 以外の
 /// テンプレート指定）は常に引き継ぐ。
 fn inherit_kind_fields(s: &mut KindSettings, old: &KindSettings, groups: KindGroups) {
     let KindSettings {
@@ -2474,76 +2506,13 @@ fn resolved_summary(config: &Config, id: &str) -> Vec<Field> {
     out
 }
 
-fn kind_page(state: &AppState, cur: Current, form: KindForm, msg: Option<&str>) -> Response {
-    let spec = cur
-        .config
-        .kinds
-        .get(&form.id)
-        .and_then(|k| k.template.clone());
-    html(KindPage {
-        global_language: cur.config.defaults.language.is_some(),
-        layout: layout(
-            state,
-            if form.is_new {
-                crate::t!("ui.title.kind_new").to_string()
-            } else {
-                crate::t!("ui.title.kind", name = form.name)
-            },
-            "documents",
-            msg,
-            cur.broken,
-        ),
-        revision: cur.revision.to_string(),
-        resolved: if form.is_new {
-            Vec::new()
-        } else {
-            resolved_summary(&cur.config, &form.id)
-        },
-        editor: template_editor(&state.store, spec.as_deref()),
-        form,
-        instructions_max: kinds::INSTRUCTIONS_MAX_CHARS,
-        guidance_max: kinds::GUIDANCE_MAX_CHARS,
-        template_max: kinds::TEMPLATE_MAX_BYTES,
-    })
+/// 旧「種類ごとの画面」の GET の移動先。種類の表のその行を開いた状態で描く。
+fn kind_moved_to(id: &str) -> Response {
+    Redirect::to(&format!("{DOCUMENTS_KINDS_TAB}&open={id}")).into_response()
 }
 
-pub async fn kind_detail(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Query(q): Query<Msg>,
-) -> Response {
-    let cur = current(&state);
-    let known = kinds::is_builtin_id(&id) || cur.config.kinds.contains_key(&id);
-    if !known || !config::is_valid_kind_id(&id) {
-        return error_page(
-            &state,
-            StatusCode::NOT_FOUND,
-            crate::t!("ui.error.kind_missing"),
-            DOCUMENTS_KINDS_TAB,
-        );
-    }
-    let settings = cur.config.kinds.get(&id).cloned().unwrap_or_default();
-    let form = kind_form(&id, &settings, false);
-    kind_page(&state, cur, form, q.msg.as_deref())
-}
-
-pub async fn kind_new(State(state): State<AppState>) -> Response {
-    let cur = current(&state);
-    let initial = KindSettings {
-        max_chars: Some(config::NEW_KIND_MAX_CHARS),
-        ..KindSettings::default()
-    };
-    let form = kind_form("", &initial, true);
-    kind_page(&state, cur, form, None)
-}
-
-/// 種類の設定の保存。組み込みで全項目が空なら定義ごと消す（空の `[kinds.x]` で schema を上げない）。
-pub async fn kind_save(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let back = format!("/settings/documents/{id}");
+/// 旧 `GET /settings/documents/{id}`。形式が正しい id は、種類の表（その行を開いた状態）へ転送する。
+pub async fn kind_moved(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if !config::is_valid_kind_id(&id) {
         return error_page(
             &state,
@@ -2552,53 +2521,35 @@ pub async fn kind_save(
             DOCUMENTS_KINDS_TAB,
         );
     }
-    let builtin = kinds::is_builtin_id(&id);
-    let mut settings = match parse_kind_form(&form, &id, "") {
-        Ok(s) => s,
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-    };
-    // 画面から読まなかった値は、保存で失わせない（一覧と同じ `inherit_kind_fields`）。
-    if let Some(old) = current(&state).config.kinds.get(&id) {
-        inherit_kind_fields(&mut settings, old, KindGroups::of(&form, &id, ""));
-    }
-    let value = if builtin && settings == KindSettings::default() {
-        None
-    } else {
-        Some(settings)
-    };
-    let (pid, pvalue) = (id.clone(), value.clone());
-    apply_change(
-        &state,
-        &format!("/settings/documents/{id}"),
-        &form,
-        &back,
-        Vec::new(),
-        |c| {
-            if !builtin && !c.kinds.contains_key(&pid) {
-                return Err(crate::t!("ui.error.kind_undefined").into());
-            }
-            match pvalue {
-                Some(s) => {
-                    c.kinds.insert(pid, s);
-                }
-                None => {
-                    c.kinds.remove(&pid);
-                }
-            }
-            Ok(())
-        },
-        move |s, rev| {
-            let done = ops::set_kind(&s.store, &id, value, Some(rev))?;
-            Ok(format!(
-                "/settings/documents/{id}?msg={}",
-                if done.saved { "saved" } else { "unchanged" }
-            ))
-        },
-    )
-    .await
+    kind_moved_to(&id)
 }
 
-/// 一覧の 1 行から読んだ値。種類ごとの画面と同じ `parse_kind_form`（接頭辞 `k.<id>.`）で読む。
+/// 旧 `GET /settings/documents/new`。追加の行を開いた状態の種類の表へ転送する。
+pub async fn kind_new_moved() -> Response {
+    kind_moved_to(NEW_KIND_ROW)
+}
+
+/// 旧「種類ごとの画面」からの POST は、編集を黙って捨てないよう断る（保存は種類の表だけ）。
+fn kind_stale_post(state: &AppState, id: &str) -> Response {
+    error_page(
+        state,
+        StatusCode::BAD_REQUEST,
+        crate::t!("ui.kinds.stale_page", kind = id),
+        DOCUMENTS_KINDS_TAB,
+    )
+}
+
+/// 旧 `POST /settings/documents/{id}`。
+pub async fn kind_stale(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    kind_stale_post(&state, &id)
+}
+
+/// 旧 `POST /settings/documents/new`。
+pub async fn kind_new_stale(State(state): State<AppState>) -> Response {
+    kind_stale_post(&state, NEW_KIND_ROW)
+}
+
+/// 一覧の 1 行から読んだ値（`parse_kind_form`、接頭辞 `k.<id>.`）。
 #[derive(Clone)]
 struct KindRowEdit {
     id: String,
@@ -2606,8 +2557,74 @@ struct KindRowEdit {
     settings: KindSettings,
 }
 
+/// 一覧の末尾の「新しい種類」の行から読んだ、追加するカスタム種類。
+#[derive(Clone)]
+struct KindAdd {
+    id: String,
+    settings: KindSettings,
+}
+
+/// 一覧の保存で読んだ値（既存の行の変更と、追加する 1 件）。
+#[derive(Clone)]
+struct KindRowsEdit {
+    rows: Vec<KindRowEdit>,
+    added: Option<KindAdd>,
+}
+
+/// 更新前の画面（`timing_when` が無い・旧欄名がある）の送信か。編集を黙って捨てないよう断るために使う。
+fn row_is_stale(form: &FormData, prefix: &str) -> bool {
+    form.get(&format!("{prefix}timing_when")).is_none()
+        || ["when", "split_hint"]
+            .iter()
+            .any(|old| form.get(&format!("{prefix}{old}")).is_some())
+}
+
+/// 追加の行（`k.new.*`）を読む。追加するかどうかは id の欄だけで決め、空ならほかの欄は見ない。
+/// 不正なら、新しい行の問題だと分かる文言で断る。
+fn parse_new_kind_row(form: &FormData, config: &Config) -> Result<Option<KindAdd>, String> {
+    let prefix = format!("k.{NEW_KIND_ROW}.");
+    if form.get(&format!("{prefix}row")).is_none() {
+        return Ok(None);
+    }
+    let label = crate::t!("ui.kinds.new_kind");
+    let row_error = |message: String| crate::t!("ui.kinds.row_error", kind = label, message = message);
+    let Some(id) = form.text(&format!("{prefix}id")) else {
+        // id が空でも、自由入力の欄に入力があれば黙って捨てず断る（初期値のまま送られる欄は見ない）。
+        let typed = [
+            "guidance",
+            "paths",
+            "instructions",
+            "required_headings",
+            "template_file",
+            "split_dir",
+            "timing_paths",
+        ]
+        .iter()
+        .any(|field| {
+            form.get(&format!("{prefix}{field}"))
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        return if typed {
+            Err(row_error(crate::t!("ui.error.id_required").to_string()))
+        } else {
+            Ok(None)
+        };
+    };
+    if row_is_stale(form, &prefix) {
+        return Err(crate::t!("ui.kinds.stale_page", kind = label));
+    }
+    if !config::is_valid_kind_id(&id) || kinds::is_builtin_id(&id) {
+        return Err(row_error(crate::t!("ui.error.id_invalid", id = id)));
+    }
+    if config.kinds.contains_key(&id) {
+        return Err(row_error(crate::t!("ui.error.id_exists", id = id)));
+    }
+    let settings = parse_kind_form(form, &id, &prefix).map_err(row_error)?;
+    Ok(Some(KindAdd { id, settings }))
+}
+
 /// 一覧のフォームを読む。行の目印（`k.<id>.row`）が無い種類は読まない。1 行でも不正なら、その種類名つきの文言で断る。
-fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>, String> {
+fn parse_kind_rows(form: &FormData, config: &Config) -> Result<KindRowsEdit, String> {
     let mut rows = Vec::new();
     for d in all_documents(config) {
         let id = d.id().to_string();
@@ -2616,13 +2633,8 @@ fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>,
             continue;
         }
         let name = d.name().to_string();
-        // 更新前の画面（`timing_when` が無い・旧欄名がある）の送信は、編集を黙って捨てないよう断る。
-        let stale = form.get(&format!("{prefix}timing_when")).is_none()
-            || ["when", "split_hint"]
-                .iter()
-                .any(|old| form.get(&format!("{prefix}{old}")).is_some());
-        if stale {
-            return Err(crate::t!("ui.kinds.stale_page", kind = name).into());
+        if row_is_stale(form, &prefix) {
+            return Err(crate::t!("ui.kinds.stale_page", kind = name));
         }
         let settings = parse_kind_form(form, &id, &prefix)
             .map_err(|e| crate::t!("ui.kinds.row_error", kind = name, message = e))?;
@@ -2632,13 +2644,16 @@ fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>,
             id,
         });
     }
-    Ok(rows)
+    Ok(KindRowsEdit {
+        rows,
+        added: parse_new_kind_row(form, config)?,
+    })
 }
 
 /// 一覧の値を設定へ当てる。読まなかった値は既存の設定から引き継ぎ（`inherit_kind_fields`）、
-/// 変わらない種類は書き換えない。組み込みで全項目が既定に戻ったら定義ごと消す。
-fn apply_kind_rows(c: &mut Config, rows: &[KindRowEdit]) -> Result<(), String> {
-    for row in rows {
+/// 変わらない種類は書き換えない。組み込みで全項目が既定に戻ったら定義ごと消す。追加の行はその後で足す。
+fn apply_kind_rows(c: &mut Config, edit: &KindRowsEdit) -> Result<(), String> {
+    for row in &edit.rows {
         let builtin = kinds::is_builtin_id(&row.id);
         let old = c.kinds.get(&row.id).cloned();
         if !builtin && old.is_none() {
@@ -2663,10 +2678,37 @@ fn apply_kind_rows(c: &mut Config, rows: &[KindRowEdit]) -> Result<(), String> {
             }
         }
     }
+    if let Some(add) = &edit.added {
+        if c.kinds.contains_key(&add.id) {
+            return Err(crate::t!("ui.error.id_exists", id = add.id));
+        }
+        c.kinds.insert(add.id.clone(), add.settings.clone());
+    }
     Ok(())
 }
 
+/// 追加の行を足した設定が検証に通らないとき、追加の行が原因なら（足す前は通っていたなら）、
+/// 新しい行の問題だと分かる文言にする。
+fn explain_new_row_error(c: &Config, edit: &KindRowsEdit) -> Result<(), String> {
+    let Some(add) = &edit.added else {
+        return Ok(());
+    };
+    let mut without = c.clone();
+    without.kinds.remove(&add.id);
+    if without.validate().is_err() {
+        return Ok(());
+    }
+    c.validate().map_err(|message| {
+        crate::t!(
+            "ui.kinds.row_error",
+            kind = crate::t!("ui.kinds.new_kind"),
+            message = message
+        )
+    })
+}
+
 /// 種類の一覧からの保存（全行をまとめて 1 回。版の照合・危険確認・書き込みは `apply_change` と `ops::edit`）。
+/// 一覧の末尾の「新しい種類」の行に id があれば、同じ 1 回の書き込みでカスタム種類も追加する。
 pub async fn kinds_save(
     State(state): State<AppState>,
     Extension(form): Extension<FormData>,
@@ -2676,6 +2718,7 @@ pub async fn kinds_save(
         Ok(r) => r,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
+    let created = rows.added.as_ref().map(|a| a.id.clone());
     let preview = rows.clone();
     apply_change(
         &state,
@@ -2683,73 +2726,32 @@ pub async fn kinds_save(
         &form,
         back,
         Vec::new(),
-        move |c| apply_kind_rows(c, &preview),
+        move |c| {
+            apply_kind_rows(c, &preview)?;
+            explain_new_row_error(c, &preview)
+        },
         move |s, rev| {
             let done = ops::edit(&s.store, Some(rev), |c| apply_kind_rows(c, &rows))?;
-            Ok(format!(
-                "{DOCUMENTS_KINDS_TAB}&msg={}",
-                if done.saved { "saved" } else { "unchanged" }
-            ))
-        },
-    )
-    .await
-}
-
-/// カスタム種類の追加。
-pub async fn kind_create(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let back = "/settings/documents/new";
-    let Some(id) = form.text("id") else {
-        return error_page(
-            &state,
-            StatusCode::BAD_REQUEST,
-            crate::t!("ui.error.id_required"),
-            back,
-        );
-    };
-    if !config::is_valid_kind_id(&id) || kinds::is_builtin_id(&id) {
-        return error_page(
-            &state,
-            StatusCode::BAD_REQUEST,
-            crate::t!("ui.error.id_invalid", id = id),
-            back,
-        );
-    }
-    let settings = match parse_kind_form(&form, &id, "") {
-        Ok(s) => s,
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-    };
-    let (pid, psettings) = (id.clone(), settings.clone());
-    apply_change(
-        &state,
-        "/settings/documents/new",
-        &form,
-        back,
-        Vec::new(),
-        |c| {
-            if c.kinds.contains_key(&pid) {
-                return Err(crate::t!("ui.error.id_exists", id = pid));
-            }
-            c.kinds.insert(pid, psettings);
-            Ok(())
-        },
-        move |s, rev| {
-            ops::set_kind(&s.store, &id, Some(settings), Some(rev))?;
-            Ok(format!("/settings/documents/{id}?msg=created"))
+            Ok(match created {
+                Some(id) => format!("{DOCUMENTS_KINDS_TAB}&msg=created&open={id}"),
+                None => format!(
+                    "{DOCUMENTS_KINDS_TAB}&msg={}",
+                    if done.saved { "saved" } else { "unchanged" }
+                ),
+            })
         },
     )
     .await
 }
 
 /// カスタム種類の削除（対象に挙げている登録があれば検証で拒否される）。
+/// 種類の表の詳細設定の中のボタンから、表とは別のフォームで送る（表の未保存の変更は送らない）。
 pub async fn kind_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Extension(form): Extension<FormData>,
 ) -> Response {
-    let back = format!("/settings/documents/{id}");
+    let back = DOCUMENTS_KINDS_TAB;
     if !config::is_valid_kind_id(&id) || kinds::is_builtin_id(&id) {
         return error_page(
             &state,
@@ -2763,7 +2765,7 @@ pub async fn kind_delete(
         &state,
         &format!("/settings/documents/{id}/delete"),
         &form,
-        &back,
+        back,
         Vec::new(),
         |c| {
             c.kinds
@@ -2833,7 +2835,7 @@ pub async fn template_save(
             DOCUMENTS_KINDS_TAB,
         );
     }
-    let back = format!("/settings/documents/{kind}");
+    let back = DOCUMENTS_KINDS_TAB;
     let name = form.text("name").unwrap_or_default();
     if !template_name_ok(&name) {
         return error_page(
@@ -2849,9 +2851,11 @@ pub async fn template_save(
     }
     let dir = settings_dir(&state.store).join(kinds::TEMPLATES_DIR);
     match blocking(move || write_template(&dir, &name, &content)).await {
-        Ok(Ok(())) => Redirect::to(&format!("{back}?msg=template")).into_response(),
+        Ok(Ok(())) => {
+            Redirect::to(&format!("{back}&msg=template&open={kind}")).into_response()
+        }
         Ok(Err(e)) => error_page(&state, StatusCode::BAD_REQUEST, e, back),
-        Err(_) => internal(&state, &back),
+        Err(_) => internal(&state, back),
     }
 }
 

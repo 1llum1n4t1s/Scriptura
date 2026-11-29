@@ -60,7 +60,7 @@
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.kinds.kind") }}</th><th>{{ crate::locale::tr("ui.repo.enabled") }}</th><th>{{ crate::locale::tr("ui.repo.files") }}</th><th>{{ crate::locale::tr("ui.kind.summary_template") }}</th><th>{{ crate::locale::tr("ui.repo.last_done") }}</th></tr></thead>
     <tbody>
-    {% for k in kinds %}<tr><td><a href="/settings/documents/{{ k.id }}">{{ k.name }}</a></td><td>{% if k.enabled %}<span aria-hidden="true">✓</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.enabled") }}</span>{% else %}<span aria-hidden="true">-</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.disabled_label") }}</span>{% endif %}</td><td>{% for f in k.files %}<div class="path">{{ f }}</div>{% endfor %}</td><td>{{ k.template }}</td><td>{{ k.last_done }}</td></tr>
+    {% for k in kinds %}<tr><td><a href="/settings/documents?tab=kinds&amp;open={{ k.id }}">{{ k.name }}</a></td><td>{% if k.enabled %}<span aria-hidden="true">✓</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.enabled") }}</span>{% else %}<span aria-hidden="true">-</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.disabled_label") }}</span>{% endif %}</td><td>{% for f in k.files %}<div class="path">{{ f }}</div>{% endfor %}</td><td>{{ k.template }}</td><td>{{ k.last_done }}</td></tr>
     {% endfor %}
     </tbody>
   </table></div>

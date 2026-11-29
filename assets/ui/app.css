@@ -282,3 +282,12 @@ tr:has(+ .kind-detail-row) > td { border-bottom: 0; padding-bottom: 4px; }
 .kind-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px 14px; align-items: start; min-width: 0; }
 .kind-detail .wide { grid-column: 1 / -1; }
 .kinds-table .kind-detail input:not([type=checkbox]), .kinds-table .kind-detail select { width: 100%; min-height: 40px; padding: 9px 12px; }
+/* 詳細の中の読み取り専用の実効値・テンプレートの編集・削除（表とは別のフォームで送るボタン）。 */
+.kind-detail h3 { margin: 4px 0 8px; }
+.kind-detail .kind-resolved .facts { margin-bottom: 0; }
+.kind-detail .kind-template textarea { width: 100%; }
+.kind-detail .actions { margin-top: 8px; }
+.kinds-table .new-kind-id { min-width: 11em; }
+.kinds-table .new-kind-id input { width: 100%; }
+.kinds-table .new-kind-id .note { margin: 4px 0 0; font-size: 11px; }
+@media (max-width: 768px) { .kind-detail .kind-template textarea { min-height: 220px; } }

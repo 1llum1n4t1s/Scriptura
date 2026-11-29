@@ -32,21 +32,21 @@
 </section>
 {% else %}
 <section class="panel" id="kinds">
-  <div class="heading"><h2>{{ crate::locale::tr("ui.documents.kinds_heading") }}</h2><a class="button primary small" href="/settings/documents/new">＋ {{ crate::locale::tr("ui.kinds.add") }}</a></div>
+  <div class="heading"><h2>{{ crate::locale::tr("ui.documents.kinds_heading") }}</h2></div>
   <form method="post" action="/settings/document-kinds" class="stack">
     <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}">
     <div class="table-wrap"><table class="kinds-table">
       <thead><tr><th>{{ crate::locale::tr("ui.kinds.kind") }}</th><th>{{ crate::locale::tr("ui.kind.summary_limits") }}</th><th>{{ crate::locale::tr("ui.kind.summary_timing") }}</th><th>{{ crate::locale::tr("ui.kinds.splitting") }}</th><th>{{ crate::locale::tr("ui.kind.summary_template") }}</th></tr></thead>
       <tbody>
       {% for k in kinds %}<tr>
-        <td><input type="hidden" name="k.{{ k.id }}.row" value="1"><a href="/settings/documents/{{ k.id }}">{{ k.name }}</a>{% if !k.builtin %} <span class="tag">{{ crate::locale::tr("cli.docs.custom") }}</span>{% endif %}{% if k.customized %} <span class="tag">{{ crate::locale::tr("ui.kinds.customized") }}</span>{% endif %}</td>
+        <td><input type="hidden" name="k.{{ k.id }}.row" value="1">{% if k.is_new %}<div class="new-kind-id"><label>{{ k.name }}<input name="k.new.id" pattern="[a-z][a-z0-9\-]{0,31}" placeholder="architecture" autocomplete="off"></label><p class="note">{{ crate::locale::tr("ui.kind.id") }}</p></div>{% else %}{{ k.name }}{% if !k.builtin %} <span class="tag">{{ crate::locale::tr("cli.docs.custom") }}</span>{% endif %}{% if k.customized %} <span class="tag">{{ crate::locale::tr("ui.kinds.customized") }}</span>{% endif %}{% endif %}</td>
         <td>{% if k.form.is_changelog %}{{ k.limits }}{% else %}<input type="hidden" name="k.{{ k.id }}.limits_field" value="1"><div class="cell-pair"><label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="k.{{ k.id }}.max_chars" inputmode="numeric" value="{{ k.form.max_chars }}" placeholder="{{ ph_no_limit }}"></label><label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="k.{{ k.id }}.max_bytes" inputmode="numeric" value="{{ k.form.max_bytes }}" placeholder="{{ ph_no_limit }}"></label></div>{% if k.global_limits %}<p class="note kind-effective">{{ k.limits }}<br>{{ crate::locale::tr("ui.kind.limits_note") }}</p>{% endif %}{% endif %}</td>
         <td><select name="k.{{ k.id }}.timing_when" aria-label="{{ crate::locale::tr("ui.kind.summary_timing") }}">{% for c in k.form.timing_when %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></td>
         <td>{% if k.form.is_changelog %}-{% else %}<input type="hidden" name="k.{{ k.id }}.allow_split_field" value="1"><input type="hidden" name="k.{{ k.id }}.split_hint_field" value="1"><div class="cell-pair"><label class="checkbox"><input type="checkbox" name="k.{{ k.id }}.allow_split" value="1"{% if k.form.allow_split %} checked{% endif %}>{{ crate::locale::tr("ui.kind.allow_split") }}</label><label>{{ crate::locale::tr("ui.kind.split_hint") }}<select name="k.{{ k.id }}.split_hint_percent">{% for c in k.form.split_hint_percent %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label></div>{% endif %}</td>
         <td>{% if k.template == "none" %}-{% else %}<code>{{ k.template }}</code>{% endif %}</td>
       </tr>
       <tr class="kind-detail-row"><td colspan="5">
-        <details class="kind-details"><summary>{{ crate::locale::tr("ui.kinds.details") }}: {{ k.name }}</summary>
+        <details class="kind-details" id="kind-{{ k.id }}"{% if k.open %} open{% endif %}><summary>{% if k.is_new %}{{ crate::locale::tr("ui.kinds.add") }}{% else %}{{ crate::locale::tr("ui.kinds.details") }}: {{ k.name }}{% endif %}</summary>
           <div class="kind-detail">
             <input type="hidden" name="k.{{ k.id }}.detail_field" value="1">
             {% if !k.builtin %}<label class="wide">{{ crate::locale::tr1("ui.kind.guidance", "max", guidance_max) }}<textarea name="k.{{ k.id }}.guidance" rows="3">{{ k.form.guidance }}</textarea></label>
@@ -68,6 +68,21 @@
             <label>{{ crate::locale::tr("ui.kind.cl_backfill_releases") }}<input name="k.{{ k.id }}.cl_backfill_max_releases" inputmode="numeric" value="{{ k.form.cl_backfill_max_releases }}" placeholder="{{ k.form.ph_backfill_releases }}"></label>
             <label>{{ crate::locale::tr("ui.kind.cl_backfill_commits") }}<input name="k.{{ k.id }}.cl_backfill_max_commits" inputmode="numeric" value="{{ k.form.cl_backfill_max_commits }}" placeholder="{{ k.form.ph_backfill_commits }}"></label>
             {% endif %}
+            {% if !k.resolved.is_empty() %}<div class="wide kind-resolved"><p class="note"><strong>{{ crate::locale::tr("ui.kind.effective") }}</strong></p>
+              <dl class="facts">{% for f in k.resolved %}<dt>{{ f.name }}</dt><dd>{{ f.value }}</dd>{% endfor %}</dl></div>{% endif %}
+            {% if let Some(t) = k.editor %}<div class="wide kind-template">
+              <h3 id="template-title-{{ k.id }}">{{ crate::locale::tr1("ui.kind.template_content", "name", t.name) }}</h3>
+              <p class="note"><code>{{ t.path }}</code>{% if !t.exists %}{{ crate::locale::tr("ui.kind.template_not_yet") }}{% endif %} {{ crate::locale::tr1("ui.kind.template_rules", "max", template_max) }} <code>&lt;&lt;&lt;</code></p>
+              {% if !t.problem.is_empty() %}<p class="notice warning">{{ t.problem }}</p>{% else %}
+              <textarea class="code-editor" name="content" form="kind-template_{{ k.id }}" rows="16" aria-labelledby="template-title-{{ k.id }}" data-max-bytes="{{ template_max }}">{{ t.content }}</textarea>
+              <p class="note">{{ crate::locale::tr("ui.kinds.separate_note") }}</p>
+              <div class="actions"><button type="submit" form="kind-template_{{ k.id }}">{{ crate::locale::tr("ui.kind.template_save") }}</button></div>
+              {% endif %}
+            </div>{% endif %}
+            {% if !k.is_new && !k.builtin %}<div class="wide kind-delete">
+              <p class="note">{{ crate::locale::tr("ui.kind.delete_note") }} {{ crate::locale::tr("ui.kinds.separate_note") }}</p>
+              <div class="actions"><button class="destructive" type="submit" form="kind-delete_{{ k.id }}">{{ crate::locale::tr("ui.kind.delete") }}</button></div>
+            </div>{% endif %}
           </div>
         </details>
       </td></tr>{% endfor %}
@@ -76,6 +91,13 @@
     <p class="note">{{ crate::locale::tr("ui.kinds.note") }}</p>
     <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
   </form>
+  {% for k in kinds %}{% if let Some(t) = k.editor %}{% if t.problem.is_empty() %}
+  <form method="post" action="/templates/save" id="kind-template_{{ k.id }}">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="kind" value="{{ k.id }}"><input type="hidden" name="name" value="{{ t.name }}">
+  </form>{% endif %}{% endif %}{% if !k.is_new && !k.builtin %}
+  <form method="post" action="/settings/documents/{{ k.id }}/delete" id="kind-delete_{{ k.id }}">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}">
+  </form>{% endif %}{% endfor %}
 </section>
 {% endif %}
 {% endblock %}
