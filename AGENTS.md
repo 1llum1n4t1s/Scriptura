@@ -24,7 +24,7 @@ Scriptura は、利用者が登録したリポジトリへの push 後に `AGENT
 - `allow_split` が OFF のときの統合: `docs/agents/split-merge-contract.md`
 - 分割先の案内の検査（`check_split_links`）: `docs/agents/split-link-check.md`
 - CHANGELOG の編集範囲と不変: `docs/agents/changelog-contract.md`
-- hook からの保守の起動・タイミング・worker の期限切れ: `docs/agents/workflow.md`
+- hook からの保守の起動・タイミング・保守待ちの列（`poll_queue`）・worker の期限切れ: `docs/agents/workflow.md`
 - 中断・期限切れからの復旧: `docs/agents/troubleshooting.md`
 - 手動の復旧（`scriptura recover`）: `docs/agents/manual-recovery.md`
 - 実行中の保守の記録（`src/activity.rs`）: `docs/agents/data-model.md`

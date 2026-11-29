@@ -5281,6 +5281,39 @@ async fn activity_fragment_needs_the_cookie_and_follows_the_records() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_fragment_lists_the_waiting_queue_read_only_and_escaped() {
+    let fx = Fx::new().await;
+    // 状態 DB が無ければ「待機中」は空の表示で、閲覧は DB も状態フォルダーも作らない。
+    for path in ["/activity", "/"] {
+        let r = fx.get(path).await;
+        assert!(r.body.contains("待機中の保守はありません"), "{}", r.body);
+        assert!(!r.body.contains("data-activity-queue"), "{}", r.body);
+    }
+    assert!(!fx.base.join("state").exists());
+    assert!(!scriptura::maintenance::state_db_path().exists());
+
+    // 行があれば、リポジトリ・試行回数・メッセージを出す（メッセージはエスケープする）。
+    let db = scriptura::maintenance::open_state_db().unwrap();
+    let repo = fx.base.join("queued-repo").to_string_lossy().into_owned();
+    scriptura::queue::enqueue(&db, &repo, &repo, &repo, 0.0, None).unwrap();
+    scriptura::queue::begin_attempt(&db, &repo);
+    scriptura::queue::begin_attempt(&db, &repo);
+    scriptura::queue::note(&db, &repo, "<i>lock</i> & 'busy'");
+    for path in ["/activity", "/"] {
+        let r = fx.get(path).await;
+        assert!(r.body.contains("待機中"), "{}", r.body);
+        assert!(r.body.contains("data-activity-queue"), "{}", r.body);
+        assert!(!r.body.contains("待機中の保守はありません"), "{}", r.body);
+        assert!(r.body.contains("queued-repo"), "{}", r.body);
+        assert!(r.body.contains("<dt>試行回数</dt><dd>2</dd>"), "{}", r.body);
+        assert!(r.body.contains("<dt>待っている hook</dt><dd>なし</dd>"), "{}", r.body);
+        assert!(!r.body.contains("<i>lock"), "{}", r.body);
+        assert!(r.body.contains("lock"), "{}", r.body);
+        assert!(r.body.contains("&lt;i&gt;lock") || r.body.contains("&#60;i&#62;lock"), "{}", r.body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_origin_is_generic_and_activity_polling_keeps_the_idle_clock() {
     let mut fx = Fx::new().await;
     let state = login_as_resident(&mut fx).await;

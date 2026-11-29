@@ -12,6 +12,19 @@
     </dl>
   </li>{% endfor %}</ul>
   {% endif %}
+  <h3>{{ crate::locale::tr("ui.activity.queue.title") }}</h3>
+  {% if activity.queue.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.queue.none") }}</p>
+  {% else %}<ul class="activity-list" data-activity-queue>{% for q in activity.queue %}<li class="activity-item">
+    <div class="activity-head">{% if let Some(i) = q.repo_index %}<a href="/repos/{{ i }}" title="{{ q.repo_root }}">{{ q.repo_name }}</a>{% else %}<span title="{{ q.repo_root }}">{{ q.repo_name }}</span>{% endif %}</div>
+    <dl class="activity-meta">
+      <div><dt>{{ crate::locale::tr("ui.activity.queue.repo") }}</dt><dd>{{ q.repo_root }}</dd></div>
+      <div><dt>{{ crate::locale::tr("ui.activity.queue.enqueued_at") }}</dt><dd>{% let t = q.enqueued %}{% include "ui/time_secs.html" %}</dd></div>
+      <div><dt>{{ crate::locale::tr("ui.activity.queue.waiter") }}</dt><dd>{% if q.waiter_alive %}{{ crate::locale::tr("ui.activity.queue.waiter_yes") }}{% else %}{{ crate::locale::tr("ui.activity.queue.waiter_no") }}{% endif %}</dd></div>
+      <div><dt>{{ crate::locale::tr("ui.activity.queue.attempts") }}</dt><dd>{{ q.attempts }}</dd></div>
+      {% if let Some(m) = q.last_message %}<div><dt>{{ crate::locale::tr("ui.activity.queue.last_message") }}</dt><dd>{{ m }}</dd></div>{% endif %}
+    </dl>
+  </li>{% endfor %}</ul>
+  {% endif %}
   <h3>{{ crate::locale::tr("ui.activity.processes") }}</h3>
   {% if activity.process_error %}<p class="note">{{ crate::locale::tr("ui.activity.processes_error") }}</p>
   {% else if activity.processes.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.processes_none") }}</p>

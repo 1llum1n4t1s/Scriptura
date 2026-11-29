@@ -674,8 +674,28 @@ fn activity_view(config: &Config) -> ActivityView {
         ),
         Err(_) => (Vec::new(), true),
     };
+    let queue = crate::queue::load()
+        .iter()
+        .map(|e| QueueItem {
+            repo_name: views::folder_name(&e.repo_root),
+            repo_root: e.repo_root.clone(),
+            repo_index: config.repository.iter().position(|r| {
+                r.root == e.repo_root
+                    || crate::timing::repo_key(FsPath::new(&r.root)).as_deref()
+                        == Some(e.repo_root.as_str())
+            }),
+            enqueued: read::unix_text(e.enqueued_at),
+            waiter_alive: matches!(
+                (e.waiter_pid, e.waiter_started),
+                (Some(p), Some(s)) if crate::activity::is_running(p, s)
+            ),
+            attempts: e.attempts,
+            last_message: e.last_message.clone().filter(|m| !m.is_empty()),
+        })
+        .collect();
     ActivityView {
         now,
+        queue,
         items,
         processes,
         process_error,

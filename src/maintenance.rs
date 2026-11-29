@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -1005,6 +1005,8 @@ pub fn open_state_db() -> Result<Connection> {
         .map_err(err)?;
     // 保守履歴（`crate::runlog`）。ベストエフォートなので、作れなくても保守は止めない。
     let _ = db.execute_batch(crate::runlog::DDL);
+    // 保守待ちの列（`crate::queue`）。同じくベストエフォート。
+    let _ = db.execute_batch(crate::queue::DDL);
     db.execute(
         "INSERT OR IGNORE INTO poll_metadata VALUES ('started_at',?1)",
         [crate::timing::now_secs().to_string()],
@@ -1497,10 +1499,15 @@ pub fn run_now_reported(root: &Path, options: MaintenanceOptions) -> Result<Poll
     let Some(_lock) = acquire_poll_lock()? else {
         return Ok(PollReport {
             message: Some(crate::t!("maint.busy").into()),
-            notes: Vec::new(),
+            ..PollReport::default()
         });
     };
-    poll_repository_reported(
+    // 保守を始める前の登録までを処理済みとする（実行中に登録された新しい push の行は残す）。
+    let queue = repo_key(root).zip(open_state_db().ok());
+    let generation = queue
+        .as_ref()
+        .and_then(|(key, db)| crate::queue::generation(db, key));
+    let report = poll_repository_reported(
         root,
         PollOptions {
             force: true,
@@ -1508,7 +1515,19 @@ pub fn run_now_reported(root: &Path, options: MaintenanceOptions) -> Result<Poll
         },
         None,
         &PollPlan::Process(options),
-    )
+    )?;
+    // 成功した run-now は、そのリポジトリの待ち行も片付ける（他のリポジトリの行は処理しない）。
+    if report.message.is_none()
+        && !report.postponed
+        && let (Some((key, db)), Some(generation)) = (&queue, generation)
+    {
+        crate::queue::remove_upto(db, key, generation);
+    }
+    Ok(report)
+}
+/// 状態 DB のリポジトリの鍵（`push_snapshot` の `repo_root` と同じ正規化パス）。
+fn repo_key(root: &Path) -> Option<String> {
+    Some(path_string(&fs::canonicalize(root).ok()?))
 }
 /// push 検知から保守・公開までの本体。`plan` が処理するか見送るかを決める。
 /// worker を起動した保守と失敗した回は、本体が積んだ記録候補を戻った後に 1 回だけ保守履歴へ書く
@@ -1527,6 +1546,20 @@ pub fn poll_repository_with(
 pub struct PollReport {
     pub message: Option<String>,
     pub notes: Vec<String>,
+    /// hook の残り時間が足りず、後の hook へ見送った回（待ち行を消さず、次の機会に再試行する）。
+    pub postponed: bool,
+}
+thread_local! {
+    /// 今の保守（`poll_repository_reported`）が時間不足で見送ったか。保守を実行しているスレッドの値。
+    static POSTPONED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn mark_postponed() {
+    POSTPONED.with(|p| p.set(true));
+}
+/// 時間不足で worker の起動を見送るときの通知文（見送りの印も立てる）。
+fn hook_budget_postponed() -> String {
+    mark_postponed();
+    crate::t!("maint.hook_budget_postponed").into()
 }
 /// `poll_repository_with` と同じ処理で、通知（`PollReport::notes`）も返す。
 pub fn poll_repository_reported(
@@ -1538,7 +1571,9 @@ pub fn poll_repository_reported(
     let started = crate::timing::now_secs();
     let drafts: RefCell<Vec<crate::runlog::Run>> = RefCell::new(Vec::new());
     let notes: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    POSTPONED.with(|p| p.set(false));
     let result = poll_repository_inner(root, opts, cwd, plan, &drafts, &notes);
+    let postponed = POSTPONED.with(|p| p.replace(false));
     let notes = notes.into_inner();
     let drafts = drafts.into_inner();
     if !drafts.is_empty()
@@ -1553,7 +1588,11 @@ pub fn poll_repository_reported(
             let _ = crate::runlog::record(&db, &run);
         }
     }
-    result.map(|message| PollReport { message, notes })
+    result.map(|message| PollReport {
+        message,
+        notes,
+        postponed,
+    })
 }
 /// 保守履歴の記録候補（開始・終了時刻と契機は外側が足す）。
 #[allow(clippy::too_many_arguments)]
@@ -2338,7 +2377,7 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
     // 非同期で動く新しい登録（PostToolUse・SessionStart）は、保守中でもロックを待って処理する。同期の
     // UserPromptSubmit と旧登録の Stop は待たない（従来どおり、実行中なら見送って次の呼び出しに任せる）。
     let lock_wait = if ["PostToolUse", "SessionStart"].contains(&event) {
-        HOOK_LOCK_WAIT
+        hook_lock_wait()
     } else {
         Duration::ZERO
     };
@@ -2427,37 +2466,88 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
             }
         }
     };
-    let Some((branch, urls)) = push_target(&root) else {
+    let deadline = started + Duration::from_secs(HOOK_TIMEOUT_SECS);
+    let Some(plan) = plan_for_root(&config, &root, deadline) else {
         return Ok(notice);
     };
-    let decision = config::resolve(&config, &root, &urls, &branch);
-    let mut plan = plan_for_decision(&decision);
-    if let PollPlan::Process(run) = &mut plan {
-        run.deadline = Some(started + Duration::from_secs(HOOK_TIMEOUT_SECS));
-    }
     if matches!(plan, PollPlan::Silent) {
         return Ok(notice);
     }
+    let key = repo_key(&root);
+    // まず待たずに取る。取れなければ、待つ前に保守待ちの列へ登録する（待ちきれずに終わっても、次にロックを
+    // 取った hook が処理する）。UserPromptSubmit（同期。保守しない）は登録しない。旧 Stop は登録だけして待たない。
     let lock = match lock {
         Some(held) => held,
-        None => match acquire_poll_lock_waiting(lock_wait)? {
+        None => match acquire_poll_lock_waiting(Duration::ZERO)? {
             Some(held) => held,
-            None => return Ok(notice),
+            None => {
+                let registered = event != "UserPromptSubmit"
+                    && key
+                        .as_deref()
+                        .is_some_and(|key| register_in_queue(key, &root, cwd, started, !lock_wait.is_zero()));
+                if lock_wait.is_zero() {
+                    return Ok(notice);
+                }
+                match acquire_poll_lock_waiting(lock_wait)? {
+                    Some(held) => held,
+                    None => {
+                        let waiting = registered.then(|| crate::t!("maint.queued_waiting").into());
+                        return Ok(join_messages(notice, waiting));
+                    }
+                }
+            }
         },
     };
+    // UserPromptSubmit は位置の初期化だけで保守しないので、列の行にも触れない。
+    let processing = event != "UserPromptSubmit";
+    let queue_db = if processing {
+        open_state_db().ok()
+    } else {
+        None
+    };
+    let own_generation = queue_db
+        .as_ref()
+        .zip(key.as_deref())
+        .and_then(|(db, key)| crate::queue::generation(db, key));
     let result = poll_repository_reported(
         &root,
         PollOptions {
-            initialize: event == "UserPromptSubmit",
+            initialize: !processing,
             ..PollOptions::default()
         },
         Some(cwd),
         &plan,
     );
+    // 自分のリポジトリの行は、この保守が始まった時点までの登録を処理したので消す。見送った回は残す。
+    if let (Some(db), Some(key), Some(generation)) = (&queue_db, key.as_deref(), own_generation) {
+        match &result {
+            Ok(report) if report.postponed => {
+                crate::queue::note(db, key, &crate::t!("maint.hook_budget_postponed"));
+            }
+            _ => crate::queue::remove_upto(db, key, generation),
+        }
+    }
+    let queued = match (&result, &queue_db) {
+        (Ok(_), Some(db)) => {
+            let mut done = HashSet::new();
+            if let (Some(key), Some(generation)) = (&key, own_generation) {
+                done.insert((key.clone(), generation));
+            }
+            drain_queue(db, deadline, key.as_deref(), done)
+        }
+        _ => Vec::new(),
+    };
     drop(lock);
     let report = result?;
-    // 成功した保守の通知（警告・破棄）は、失敗の説明がなければそれだけを、あれば続けて知らせる。
-    let message = match (report.message, report.notes) {
+    let mut message = join_messages(notice, report_text(report.message, report.notes));
+    for queued_message in queued {
+        message = join_messages(message, Some(queued_message));
+    }
+    Ok(message)
+}
+/// 成功した保守の通知（警告・破棄）は、失敗の説明がなければそれだけを、あれば続けて知らせる。
+fn report_text(message: Option<String>, notes: Vec<String>) -> Option<String> {
+    match (message, notes) {
         (m, notes) if notes.is_empty() => m,
         (None, notes) => Some(notes.join(crate::t!("list.separator"))),
         (Some(m), notes) => Some(crate::t!(
@@ -2465,14 +2555,158 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
             first = m,
             second = notes.join(crate::t!("list.separator"))
         )),
+    }
+}
+/// 2 つの通知を、あれば文として続ける。
+fn join_messages(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(crate::t!("maint.join_sentences", first = a, second = b)),
+        (a, b) => a.or(b),
+    }
+}
+/// 設定の判定から保守の方針を決める。upstream が無いなど判定できなければ None。`deadline` は worker を使う方針の締め切り。
+fn plan_for_root(config: &Config, root: &Path, deadline: std::time::Instant) -> Option<PollPlan> {
+    let (branch, urls) = push_target(root)?;
+    let decision = config::resolve(config, root, &urls, &branch);
+    let mut plan = plan_for_decision(&decision);
+    if let PollPlan::Process(run) = &mut plan {
+        run.deadline = Some(deadline);
+    }
+    Some(plan)
+}
+/// 締め切り（`Instant`）を UNIX 秒にする。
+fn unix_deadline(deadline: std::time::Instant) -> f64 {
+    crate::timing::now_secs()
+        + deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+}
+/// この hook を保守待ちの列へ登録する（締め切りは hook の開始から数える）。登録できたか。
+/// `waits` が偽（待たない登録）のときは、待っている hook の識別値を渡さず、既存の待ち手を保つ。
+fn register_in_queue(
+    key: &str,
+    root: &Path,
+    cwd: &str,
+    started: std::time::Instant,
+    waits: bool,
+) -> bool {
+    let Ok(db) = open_state_db() else {
+        return false;
     };
-    match (notice, message) {
-        (Some(n), Some(m)) => Ok(Some(crate::t!(
-            "maint.join_sentences",
-            first = n,
-            second = m
-        ))),
-        (n, m) => Ok(n.or(m)),
+    crate::queue::enqueue(
+        &db,
+        key,
+        &path_string(root),
+        cwd,
+        unix_deadline(started + Duration::from_secs(HOOK_TIMEOUT_SECS)),
+        waits.then(crate::activity::self_identity).flatten(),
+    )
+    .is_ok()
+}
+/// ロックを持ったまま、保守待ちの列を登録の古い順に処理し、行ごとの通知（`maint.queued_result`）を返す。
+/// 締め切りは延ばさない。worker を起動できる残りが無くなったら列の処理をやめる。`done` に入れた
+/// （リポジトリ, generation）は処理しない（同じ組は 1 回だけ。処理中に generation が進んだ行は 1 回だけ追加で処理する）。
+fn drain_queue(
+    db: &Connection,
+    deadline: std::time::Instant,
+    own_key: Option<&str>,
+    mut done: HashSet<(String, i64)>,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    crate::queue::purge_stale(db, crate::timing::now_secs());
+    let own_deadline_at = unix_deadline(deadline);
+    loop {
+        // 試行が上限に達した行は、そのリポジトリ自身の hook だけが処理する。
+        let next = crate::queue::list(db).into_iter().find(|e| {
+            !done.contains(&(e.repo_root.clone(), e.generation))
+                && (e.attempts < crate::queue::MAX_ATTEMPTS
+                    || Some(e.repo_root.as_str()) == own_key)
+        });
+        let Some(entry) = next else {
+            break;
+        };
+        done.insert((entry.repo_root.clone(), entry.generation));
+        match process_queue_entry(db, &entry, deadline, own_deadline_at) {
+            QueueStep::Stop => break,
+            QueueStep::Skipped => {}
+            QueueStep::Done(message) => {
+                if let Some(message) = message {
+                    messages.push(
+                        crate::t!("maint.queued_result", repo = entry.root, message = message)
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    messages
+}
+enum QueueStep {
+    /// worker を起動できる残りが無い。列の処理をやめる。
+    Stop,
+    /// 待っている hook に任せた（行は変えない）。
+    Skipped,
+    /// 処理した（通知があれば添える）。
+    Done(Option<String>),
+}
+/// 列の 1 行を、設定を読み直して処理する。設定が無い・壊れている・未登録・リポジトリが無い行は何もせず消す。
+fn process_queue_entry(
+    db: &Connection,
+    entry: &crate::queue::Entry,
+    deadline: std::time::Instant,
+    own_deadline_at: f64,
+) -> QueueStep {
+    let root = PathBuf::from(&entry.root);
+    // 設定が壊れている・リポジトリが見えないのは一時的な異常かもしれないので、行は残して理由だけ記す
+    // （24 時間の掃除と試行回数の上限でいずれ片付く）。
+    let plan = match config::read().loaded {
+        config::Loaded::Ok(config) if root.is_dir() => plan_for_root(&config, &root, deadline),
+        config::Loaded::Ok(_) | config::Loaded::Invalid(_) => {
+            crate::queue::note(db, &entry.repo_root, &crate::t!("maint.queue_row_kept"));
+            return QueueStep::Skipped;
+        }
+        _ => None,
+    };
+    let plan = match plan {
+        Some(plan) if !matches!(plan, PollPlan::Silent) => plan,
+        _ => {
+            crate::queue::remove_exact(db, &entry.repo_root, entry.generation);
+            return QueueStep::Done(None);
+        }
+    };
+    if let PollPlan::Process(run) = &plan {
+        let Some((_, limited)) = worker_budget(run, Duration::from_secs(loop_timeout_secs(run)))
+        else {
+            return QueueStep::Stop;
+        };
+        // 期限が縮む状況では、待っている hook（生きていて、締め切りが自分より後）に任せる。
+        let waiter_alive = entry
+            .waiter_pid
+            .zip(entry.waiter_started)
+            .is_some_and(|(pid, started)| crate::activity::is_running(pid, started));
+        if limited && waiter_alive && entry.deadline_at > own_deadline_at {
+            return QueueStep::Skipped;
+        }
+    }
+    crate::queue::begin_attempt(db, &entry.repo_root);
+    let result = poll_repository_reported(&root, PollOptions::default(), Some(&entry.cwd), &plan);
+    match result {
+        Ok(report) => {
+            let postponed = report.postponed;
+            let message = report_text(report.message, report.notes);
+            if postponed {
+                // 締め切りで見送った回は行を残し、直近のメッセージだけ更新する。
+                let text = message.clone().unwrap_or_default();
+                crate::queue::note(db, &entry.repo_root, &text);
+            } else {
+                crate::queue::remove_exact(db, &entry.repo_root, entry.generation);
+            }
+            QueueStep::Done(message)
+        }
+        Err(e) => {
+            crate::queue::remove_exact(db, &entry.repo_root, entry.generation);
+            QueueStep::Done(Some(e))
+        }
     }
 }
 /// 旧形式の設定を schema 3 で保存し直す（版つき。設定ロックだけを使う）。
@@ -2541,6 +2775,17 @@ pub(crate) fn acquire_poll_lock() -> Result<Option<Connection>> {
 /// その前後の処理が終わるまで待てる長さ。ロックは全リポジトリ共通で worker の終了まで保持されるので、待たずに
 /// 見送ると、次の SessionStart まで push が拾われない（旧 Stop は次のターンで再試行されていた）。
 const HOOK_LOCK_WAIT: Duration = Duration::from_secs(1500);
+/// ロックを待つ上限。テストでは環境変数（ミリ秒）で縮められる。
+fn hook_lock_wait() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = env::var("SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    HOOK_LOCK_WAIT
+}
 /// hook の timeout（秒。hooks.json と `connect` の登録が同じ値を使う）。
 pub const HOOK_TIMEOUT_SECS: u64 = 1800;
 /// worker の後の公開（add・commit・push）に残す時間（秒）。
@@ -2583,7 +2828,10 @@ fn publish_budget_error(options: &MaintenanceOptions, operation: &str) -> Option
     let deadline = options.deadline?;
     (deadline.saturating_duration_since(std::time::Instant::now())
         < Duration::from_secs(PUBLISH_GIT_MIN_SECS))
-    .then(|| crate::t!("maint.publish_postponed", operation = operation).to_string())
+    .then(|| {
+        mark_postponed();
+        crate::t!("maint.publish_postponed", operation = operation).to_string()
+    })
 }
 /// `acquire_poll_lock` と同じだが、実行中なら `wait` まで待つ（待つあいだは SQLite の busy ハンドラが再試行する）。
 /// 待っても取れなければ None。
@@ -3381,6 +3629,18 @@ fn fixable_problems(
         .filter(crate::kinds::Violation::is_soft)
         .collect()
 }
+/// 記録の `before` と `after` が違うパス（worker が変えたパス）。
+fn changed_paths(state: &Value) -> Vec<String> {
+    let (Some(before), Some(after)) = (state["before"].as_object(), state["after"].as_object())
+    else {
+        return Vec::new();
+    };
+    before
+        .iter()
+        .filter(|(relative, digest)| after.get(*relative).unwrap_or(&Value::Null) != *digest)
+        .map(|(relative, _)| relative.clone())
+        .collect()
+}
 /// worker の出力を破棄する。編集を許したパスのうち、現在の内容が worker 終了時の記録（`after`）と一致する
 /// ものだけを変更前に戻す（追跡済みは HEAD から復元、worker が作った未追跡の新規ファイルは削除）。
 /// 記録と一致しないもの（利用者が触った可能性がある）は戻さず、そのパスを返す。何度呼んでも同じ結果になる。
@@ -3390,6 +3650,12 @@ fn discard_outputs(root: &Path, state: &Value) -> Vec<String> {
     else {
         return kept;
     };
+    // 前の保守から引き継いだパスは、どの経路でも HEAD の内容へ戻さない（worker の実行中の利用者の編集が
+    // 入っている）。一部だけ戻すと、引き継いだ節を別のパスへ移した本文が消えるので、引き継ぎのある回は
+    // 何も戻さず、変わったパスを全部残す（全部を起動前へ戻す経路は `restore_all_or_none`）。
+    if !carried_paths(state).is_empty() {
+        return changed_paths(state);
+    }
     for (relative, before_digest) in before {
         let after_digest = after.get(relative).cloned().unwrap_or(Value::Null);
         if *before_digest == after_digest {
@@ -3461,10 +3727,98 @@ fn hold_concurrent_change(
     save_publication(path, state)?;
     Ok(None)
 }
-/// 戻せたパスだけ記録（`after`）も変更前に揃える。戻せなかったパス（`kept`）は、記録のまま残す。
-fn align_after_to_before(state: &mut Value, kept: &[String]) {
+/// 前の保守から引き継いだパス（記録の `carried`）。
+fn carried_paths(state: &Value) -> Vec<String> {
+    state["carried"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+/// 引き継ぎで使う、前の記録の 1 パス分（パス・前の記録の `before`・今の内容のハッシュ＝記録の `after`）。
+type CarryItem = (String, Value, Value);
+/// HEAD が動いて未コミットで止まった記録の出力を、次の保守が引き継げるか判定する。変わったパス全体で
+/// まとめて判定し（一部だけ引き継ぐと分割先と親文書の組がずれる）、1 つでも欠ければ None（今までどおり
+/// 記録だけを捨てる）。条件: (a) `head_changed` の印がある、(b) 記録の `head` が現在の HEAD の祖先、
+/// (c) 記録の `head` から現在の HEAD までの commit が変わったパスに触れていない、(d) 変わったパスが
+/// `ignored_before` に無く、今のハッシュが `after` と同じで、staged が無く、保守の対象文書に入っている。
+/// 送信先が記録と同じかは呼び出し側が確かめる。
+fn carry_plan(
+    root: &Path,
+    state: &Value,
+    head: &str,
+    documents: &[PathBuf],
+) -> Option<Vec<CarryItem>> {
+    if state["head_changed"] != json!(true) {
+        return None;
+    }
+    let recorded_head = s(state, "head");
+    if recorded_head.is_empty() || ancestor(root, &recorded_head, head) != "yes" {
+        return None;
+    }
+    let ignored = state["ignored_before"].as_array()?;
+    let changed = changed_document_paths(state);
+    if changed.is_empty() || changed.iter().any(|p| ignored.iter().any(|i| i == p)) {
+        return None;
+    }
+    let mut diff = vec![
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        recorded_head.as_str(),
+        head,
+        "--",
+    ];
+    diff.extend(changed.iter().map(String::as_str));
+    if run_git(root, &diff) != Some(vec![]) {
+        return None;
+    }
+    let mut cached = vec!["diff", "--cached", "--name-only", "--"];
+    cached.extend(changed.iter().map(String::as_str));
+    if run_git(root, &cached) != Some(vec![]) {
+        return None;
+    }
+    let listed: Vec<String> = documents
+        .iter()
+        .filter_map(|d| safe_relative(root, d).ok())
+        .collect();
+    changed
+        .into_iter()
+        .map(|relative| {
+            let recorded = state["after"].get(relative.as_str())?.clone();
+            let current = document_hash(root, &relative).ok().map(|v| json!(v))?;
+            (current == recorded && listed.contains(&relative))
+                .then(|| (relative.clone(), state["before"][relative.as_str()].clone(), recorded))
+        })
+        .collect()
+}
+/// 引き継ぐ内容が、保守後検査（`hard_violation`）のハード違反にならないか。基点は今の HEAD。
+fn carry_passes_hard_check(
+    root: &Path,
+    head: &str,
+    plan: &[CarryItem],
+    size_dirs: &[PathBuf],
+    options: &MaintenanceOptions,
+) -> bool {
+    let mut before = serde_json::Map::new();
+    let mut after = serde_json::Map::new();
+    for (relative, previous, current) in plan {
+        before.insert(relative.clone(), previous.clone());
+        after.insert(relative.clone(), current.clone());
+    }
+    let editable: Vec<String> = before.keys().cloned().collect();
+    let probe = json!({"head": head, "before": before, "after": after});
+    hard_violation(root, &probe, size_dirs, options, &editable)
+        .0
+        .is_none()
+}
+/// 戻せたパスだけ記録（`after`）も `base`（最初の起動の前の記録）に揃える。戻せなかったパス（`kept`）は、
+/// 記録のまま残す。
+fn align_after_to(state: &mut Value, base: &Value, kept: &[String]) {
     let mut merged = state["after"].as_object().cloned().unwrap_or_default();
-    for (relative, digest) in state["before"].as_object().into_iter().flatten() {
+    for (relative, digest) in base.as_object().into_iter().flatten() {
         if !kept.contains(relative) {
             merged.insert(relative.clone(), digest.clone());
         }
@@ -3587,7 +3941,8 @@ pub fn discard_interrupted_outputs(root: &Path, state: &mut Value, head: &str) {
     else {
         return;
     };
-    if s(state, "head") != head {
+    if s(state, "head") != head || !carried_paths(state).is_empty() {
+        // 引き継いだ出力には、前の保守の実行中の利用者の編集が入っている。何も戻さない。
         return;
     }
     let recorded = |relative: &String| after.get(relative).cloned().unwrap_or(Value::Null);
@@ -3622,7 +3977,8 @@ pub fn discard_interrupted_outputs(root: &Path, state: &mut Value, head: &str) {
         return;
     }
     let kept = discard_outputs(root, state);
-    align_after_to_before(state, &kept);
+    let base = state["before"].clone();
+    align_after_to(state, &base, &kept);
 }
 /// 保守ループの worker の期限（秒）。テスト用に、設定の下限（60 秒）より短い期限を環境変数で指定できる。
 fn loop_timeout_secs(options: &MaintenanceOptions) -> u64 {
@@ -3816,6 +4172,54 @@ fn restore_checkpoint(root: &Path, checkpoint: &Checkpoint, measured: &Value) ->
         }
     }
     failed
+}
+/// 引き継ぎのある回の戻し。全パスを `points`（起動前の内容）へ戻すか、何も戻さないかのどちらかにする。
+/// 戻す前に、現在の内容が測定値（`measured`）と一致し読めることを全パスで確かめ、1 つでも欠ければ触らない。
+/// 書き込みの途中で失敗したときは、戻した分を元の内容へ戻し直す。戻さなかったパス（全部、または空）を返す。
+fn restore_all_or_none(root: &Path, points: &Checkpoint, measured: &Value) -> Vec<String> {
+    let wanted = |bytes: &Option<Vec<u8>>| json!(bytes.as_ref().map(|b| hash(b)));
+    let changed: Vec<&(String, Option<Vec<u8>>)> = points
+        .iter()
+        .filter(|(relative, bytes)| {
+            measured.get(relative).unwrap_or(&Value::Null) != &wanted(bytes)
+        })
+        .collect();
+    let names: Vec<String> = changed.iter().map(|(relative, _)| relative.clone()).collect();
+    let mut backup: Checkpoint = Vec::new();
+    for (relative, _) in &changed {
+        let current = document_hash(root, relative).map(|v| json!(v));
+        let digest = measured.get(relative).cloned().unwrap_or(Value::Null);
+        if current.as_ref().ok() != Some(&digest) {
+            return names;
+        }
+        let bytes = match current.ok().filter(|v| !v.is_null()) {
+            Some(_) => match fs::read(root.join(relative)) {
+                Ok(data) => Some(data),
+                Err(_) => return names,
+            },
+            None => None,
+        };
+        backup.push((relative.clone(), bytes));
+    }
+    let failed = restore_checkpoint(root, points, measured);
+    if failed.is_empty() {
+        return Vec::new();
+    }
+    for (relative, bytes) in &backup {
+        let target = root.join(relative);
+        match bytes {
+            Some(data) => {
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&target, data);
+            }
+            None => {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+    names
 }
 /// 復元後の内容が記録（変更前）のハッシュと一致しているか。
 fn matches_before(root: &Path, relative: &str, before_digest: &Value) -> bool {
@@ -4295,6 +4699,8 @@ pub fn publish_locked_with(
     // commit があった）ら、worker の出力のうち現在も記録どおりのものだけを戻して、新しい保守として処理する
     // （そのまま失敗にすると以後ずっと保守されない）。
     let mut stale_note: Option<String> = None;
+    // HEAD が動いて止まった記録から引き継ぐパス（`carry_plan`）。
+    let mut carry: Option<Vec<CarryItem>> = None;
     // commit 前の `staged` で止まった記録は、HEAD が進んだら破棄して新しい保守にする。index・作業ツリー・ref には
     // 触れない（commit・push の方向へは倒さず、触らずに知らせる）。commit 後の検査で止めた印があれば併せて知らせる。
     if s(&state, "phase") == "staged"
@@ -4308,7 +4714,7 @@ pub fn publish_locked_with(
         // 変えずに）見送る。
         early_budget = worker_budget(options, Duration::from_secs(loop_timeout_secs(options)));
         if early_budget.is_none() {
-            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+            return Ok(Some(hook_budget_postponed()));
         }
         let paths = changed_document_paths(&state);
         let mut note = crate::t!(
@@ -4338,7 +4744,7 @@ pub fn publish_locked_with(
     {
         early_budget = worker_budget(options, Duration::from_secs(loop_timeout_secs(options)));
         if early_budget.is_none() {
-            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+            return Ok(Some(hook_budget_postponed()));
         }
         // worker の実行中に HEAD が動いて未コミットで残した記録は、作業ツリーを戻さない。`after` には worker の
         // 実行中に利用者が書いた編集も入るので、戻すとその編集を消してしまう。記録だけを捨て、文書は利用者の
@@ -4346,9 +4752,17 @@ pub fn publish_locked_with(
         let recorded_error = s(&state, "error");
         let head_changed_left = state["head_changed"] == json!(true)
             || state["concurrent_suspect"] == json!(true)
+            || !carried_paths(&state).is_empty()
             || crate::locale::Language::ALL.iter().any(|language| {
                 crate::locale::tr_in(*language, "maint.head_changed_uncommitted") == recorded_error
             });
+        // 送信先が同じで、判定の条件をすべて満たすときだけ、残った出力を新しい保守が引き継ぐ。
+        if head_changed_left && destination_matches(&state) {
+            // (f) 引き継ぐ内容が保守後検査のハード違反になるなら、引き継がない（引き継ぐと保守全体が
+            // 破棄されるため）。判定は新しい基点（今の HEAD）に対して行い、検査できなければ違反として扱う。
+            carry = carry_plan(root, &state, &head, documents)
+                .filter(|plan| carry_passes_hard_check(root, &head, plan, &size_dirs, options));
+        }
         let kept = if head_changed_left {
             Vec::new()
         } else {
@@ -4481,6 +4895,15 @@ pub fn publish_locked_with(
                 return Ok(Some(message));
             }
             let relative = entry.actual;
+            // 前の保守から引き継ぐパスは、変更のある文書として外さず、前の記録の変更前を `before` にする。
+            if let Some((_, previous, _)) = carry
+                .iter()
+                .flatten()
+                .find(|(carried, _, _)| *carried == relative)
+            {
+                before.insert(relative, previous.clone());
+                continue;
+            }
             let status = run_git(
                 root,
                 &[
@@ -4551,6 +4974,14 @@ pub fn publish_locked_with(
         for orphan in orphan_merge_files(&split_kinds, &before) {
             before.remove(&orphan);
         }
+        // 引き継ぐパスのどれかを対象にできなかったときは、全部を引き継がない（組がずれるため）。
+        let mut carry = carry.take().unwrap_or_default();
+        if !carry.iter().all(|(p, _, _)| before.contains_key(p)) {
+            for (p, _, _) in &carry {
+                before.remove(p);
+            }
+            carry.clear();
+        }
         let editable: Vec<String> = before.keys().cloned().collect();
         let split_dirs = split_grants(root, &split_kinds, documents, &editable);
         split_recorded_now = true;
@@ -4559,14 +4990,42 @@ pub fn publish_locked_with(
         early_budget = early_budget
             .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))));
         if early_budget.is_none() {
-            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+            return Ok(Some(hook_budget_postponed()));
         }
-        state = json!({"phase":"worker_pending","head":head,"branch":branch,"remote":remote,"ref":reference,"destination":destination,"before":before,"after":before,"ignored_before":ignored,"error":null,"history":history,"poll_fingerprint":fingerprint,"validation_dirs":validations,"kinds":kind_ids,"split_dirs":split_dirs});
+        // 引き継いだパスの `after` は今のハッシュ（worker が残した内容）。`before` は前の記録の変更前。
+        let mut after_now = before.clone();
+        for (relative, _, digest) in &carry {
+            after_now.insert(relative.clone(), digest.clone());
+        }
+        state = json!({"phase":"worker_pending","head":head,"branch":branch,"remote":remote,"ref":reference,"destination":destination,"before":before,"after":after_now,"ignored_before":ignored,"error":null,"history":history,"poll_fingerprint":fingerprint,"validation_dirs":validations,"kinds":kind_ids,"split_dirs":split_dirs});
+        if !carry.is_empty() {
+            let paths: Vec<&String> = carry.iter().map(|(p, _, _)| p).collect();
+            state["carried"] = json!(paths);
+            stale_note = Some(
+                crate::t!(
+                    "maint.head_changed_carried",
+                    paths = paths
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(crate::t!("list.separator"))
+                )
+                .to_string(),
+            );
+        }
         if let Some(note) = stale_note {
             push_note(&mut state, note);
         }
         save_publication(path, &mut state)?;
     }
+    // worker の実行中に HEAD かブランチが動いたか（追い修正の前と、保守後検査の前後で見る）。
+    let head_moved = || {
+        run_git(root, &["rev-parse", "HEAD"]) != Some(head_raw.clone())
+            || run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                != Some(branch_raw.clone())
+    };
+    // 引き継ぎのある回の、最初の起動の前の内容と記録（ハード違反で全パスを起動前へ戻すための値）。
+    let mut start_state: Option<(Checkpoint, Value)> = None;
     if ["worker_pending", "worker_failed"].contains(&s(&state, "phase").as_str()) {
         if let Some(e) = agents_layout_error(root, &size_dirs) {
             return fail(
@@ -4663,7 +5122,7 @@ pub fn publish_locked_with(
         let Some((first_timeout, limited)) = early_budget
             .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))))
         else {
-            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
+            return Ok(Some(hook_budget_postponed()));
         };
         state["phase"] = json!("worker_running");
         if let Some(m) = state.as_object_mut() {
@@ -4683,7 +5142,16 @@ pub fn publish_locked_with(
         let budget_secs = first_timeout.as_secs();
         // 起動する直前の内容と記録。その起動が終了を確認できるタイムアウトになったとき、書いた変更だけを
         // この内容へ戻す。最初の起動は変更前（`before`）の内容、追い修正は直前の記録（`after`）の内容。
-        let mut checkpoint: Option<Checkpoint> = take_checkpoint(root, &state, "before");
+        // 前の保守から引き継いだパスがあるときは、その内容（記録の `after`）が戻す先になる（起動前の内容は
+        // 変更前ではなく、引き継いだ内容のため）。引き継ぎが無いときは従来どおり変更前。
+        let has_carried = !carried_paths(&state).is_empty();
+        let mut checkpoint: Option<Checkpoint> =
+            take_checkpoint(root, &state, if has_carried { "after" } else { "before" });
+        if has_carried {
+            start_state = checkpoint
+                .clone()
+                .map(|points| (points, state["after"].clone()));
+        }
         let mut prev_after = state["after"].clone();
         let error = loop {
             crate::activity::worker(fixups, timeout);
@@ -4700,6 +5168,10 @@ pub fn publish_locked_with(
                 // phase は worker_running のまま。同じ対象コミットでは hook から再実行しない印を残す
                 // （run-now か新しい push で、終了確認を通ってから復旧する）。
                 state["worker_timed_out"] = json!(true);
+                // 期限を縮めていた回は、同じ HEAD でも次の hook が再試行する回なので、待ち行は消さない。
+                if state["worker_budget_limited"] == json!(true) {
+                    mark_postponed();
+                }
                 return fail(
                     path,
                     &mut state,
@@ -4723,6 +5195,10 @@ pub fn publish_locked_with(
                     prev_after[relative.as_str()] = Value::Null;
                     if let Some(points) = checkpoint.as_mut() {
                         points.push((relative.clone(), None));
+                    }
+                    if let Some((points, start_after)) = start_state.as_mut() {
+                        points.push((relative.clone(), None));
+                        start_after[relative.as_str()] = Value::Null;
                     }
                 }
                 save_publication(path, &mut state)?;
@@ -4835,14 +5311,28 @@ pub fn publish_locked_with(
                     // 最初の起動の期限切れ: 変更前へ戻し、同じ対象コミットでは自動で再実行しない
                     // （新しい push か run-now まで待つ）。起動前に持った生バイト列で戻す（gitignore 済みの
                     // 共有文書は git で戻せない）。持てなかったときだけ `discard_outputs` へ退避する。
+                    // 引き継ぎのある回は、全部を戻すか何も戻さないか（一部だけ戻すと移した本文が消える）。
                     let kept = match checkpoint.take() {
+                        Some(points) if has_carried => {
+                            restore_all_or_none(root, &points, &state["after"])
+                        }
                         Some(points) => restore_checkpoint(root, &points, &state["after"]),
                         None => discard_outputs(root, &state),
                     };
                     // 戻せたパスだけ記録も変更前に揃える（同じ HEAD の run-now が、戻せたパスの食い違いで
                     // 失敗しないように）。戻せなかったパスは、worker 終了時の記録のまま残す。
-                    align_after_to_before(&mut state, &kept);
+                    let base = if has_carried {
+                        prev_after.clone()
+                    } else {
+                        state["before"].clone()
+                    };
+                    align_after_to(&mut state, &base, &kept);
                     state["worker_timed_out"] = json!(true);
+                    // hook の残り時間で期限を縮めていた回の期限切れは、同じ HEAD でも次の hook が再試行する
+                    // 回なので、待ち行は消さない。
+                    if state["worker_budget_limited"] == json!(true) {
+                        mark_postponed();
+                    }
                     break Some(with_violation(if kept.is_empty() {
                         crate::t!("maint.timeout_restored", error = message)
                     } else {
@@ -4899,6 +5389,10 @@ pub fn publish_locked_with(
             if error.is_some() {
                 break error;
             }
+            // HEAD かブランチが動いていたら追い修正をしない（下の確認で未コミットのまま止める）。
+            if head_moved() {
+                break None;
+            }
             let violations = fixable_problems(root, &resolved_kinds, &allowed);
             if violations.is_empty() || fixups >= crate::kinds::MAX_FIXUPS {
                 break None;
@@ -4952,11 +5446,6 @@ pub fn publish_locked_with(
     let timeout_note = s(&state, "timeout_note");
     // worker の実行中に HEAD かブランチが動いたか。ハード違反の破棄より先に見る（動いていたら、書きかけは
     // 利用者の作業と区別できないので破棄せず、保留して次の push で新しい保守にする）。
-    let head_moved = || {
-        run_git(root, &["rev-parse", "HEAD"]) != Some(head_raw.clone())
-            || run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                != Some(branch_raw.clone())
-    };
     if let Some(e) = hard {
         if head_moved() {
             state["head_changed"] = json!(true);
@@ -4966,8 +5455,23 @@ pub fn publish_locked_with(
                 crate::t!("maint.head_changed_uncommitted"),
             );
         }
-        let kept = discard_outputs(root, &state);
-        if kept.is_empty() {
+        let kept = if carried_paths(&state).is_empty() {
+            discard_outputs(root, &state)
+        } else {
+            // 引き継ぎのある回: 起動前の内容（引き継いだ内容と HEAD の内容）へ全パスを戻すか、何も戻さない。
+            // 起動前の内容を持てていなければ（再開した記録など）何も戻さない。
+            match start_state.take() {
+                Some((points, start_after)) => {
+                    let kept = restore_all_or_none(root, &points, &state["after"]);
+                    if kept.is_empty() {
+                        state["after"] = start_after;
+                    }
+                    kept
+                }
+                None => changed_paths(&state),
+            }
+        };
+        if kept.is_empty() && carried_paths(&state).is_empty() {
             // 全部戻したので、記録も変更前の内容に揃える（後続の完了確認で「変わった」と見なさない）。
             state["after"] = state["before"].clone();
         }
@@ -5098,6 +5602,8 @@ pub fn publish_locked_with(
                 || run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
                     != Some(branch_raw)
             {
+                // 作業ツリーに残った出力は、次の保守が引き継ぐ対象にする。
+                state["head_changed"] = json!(true);
                 return fail(path, &mut state, crate::t!("maint.head_changed_checking"));
             }
             for (relative, digest) in state["after"]

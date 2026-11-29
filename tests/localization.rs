@@ -143,7 +143,10 @@ fn referenced_keys_exist_and_dictionary_has_no_unused_keys() {
         unknown.is_empty(),
         "辞書に無いキーを参照しています: {unknown:?}"
     );
-    let unused: Vec<_> = english.keys().filter(|k| !used.contains(*k)).collect();
+    let unused: Vec<_> = english
+        .keys()
+        .filter(|k| !used.contains(*k))
+        .collect();
     assert!(unused.is_empty(), "どこからも参照されないキー: {unused:?}");
 }
 

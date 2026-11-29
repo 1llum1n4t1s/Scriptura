@@ -3,7 +3,7 @@
 - **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。`config::save` / `save_to` を外から呼ばない。変更関数はロック中に呼ぶので純粋・短時間にする。
 - **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意ありの push 登録以外は `paused` + `migrated_from` になり、`enable` でだけ再開する）。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - 設定ファイルが無い状態から `update_in` で作る（`Loaded::Missing`）ときは `Config::initial()`（`[kinds.agents]`・`[kinds.design]` に `max_chars = NEW_KIND_MAX_CHARS`（3000））を使う。旧形式の移行・履歴の復元では書き足さない。キーが無い種類は上限なし。
-- `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す。
+- `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す（`poll_queue`＝保守待ちの列もこの形で、契約は [workflow.md](workflow.md)）。
 - 契約の正本は同名のテスト（`tests/{maintenance,config,kinds,timing,changelog,ops,ui,cli,plugin_layout}.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/`（改行変換しない）で固定する。
 - 状態と導入先は `src/paths.rs` が決める。テストは必ず `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
 - worker の事後検査: 作業ツリーの全体比較（無視ファイルは外す）は権限モードに関係なく行う。対象外の変更は `restricted` なら違反、`bypass` なら同時作業として保留する（[troubleshooting.md](troubleshooting.md)）。対象文書だけの同時変更は区別できない。許可パスの照合は `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。

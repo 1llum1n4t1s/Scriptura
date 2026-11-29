@@ -15,6 +15,8 @@ pub mod maintenance;
 pub mod ops;
 pub mod paths;
 pub mod process;
+// 保守待ちの列（状態 DB の `poll_queue`）。
+pub mod queue;
 // 保守履歴（状態 DB の `maintenance_runs`）。
 pub mod runlog;
 pub mod timing;

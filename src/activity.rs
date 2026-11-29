@@ -281,6 +281,20 @@ pub fn list() -> Vec<Activity> {
     found
 }
 
+/// 自分の PID と開始時刻の識別値（`Activity::process_started` と同じ値）。確認できなければ None。
+pub fn self_identity() -> Option<(u32, u64)> {
+    let pid = std::process::id();
+    match probe(pid) {
+        Probe::Running(started) => Some((pid, started.id)),
+        _ => None,
+    }
+}
+
+/// PID と開始時刻の識別値が一致するプロセスが、いま動いていると確認できるか（確認できなければ false）。
+pub fn is_running(pid: u32, process_started: u64) -> bool {
+    matches!(probe(pid), Probe::Running(started) if started.id == process_started)
+}
+
 /// 自分と同じ実行ファイルから動いている Scriptura プロセス（自分を含む。開始が古い順）。
 /// 列挙できなければ Err。
 pub fn processes() -> std::io::Result<Vec<ProcInfo>> {

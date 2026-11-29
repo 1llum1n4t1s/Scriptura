@@ -275,9 +275,25 @@ pub struct ProcItem {
     pub kind: String,
 }
 
+/// 保守待ちの列の 1 行（読み取り専用の表示。パス以外の登録内容は出さない）。
+#[derive(Clone, Debug)]
+pub struct QueueItem {
+    pub repo_name: String,
+    pub repo_root: String,
+    pub repo_index: Option<usize>,
+    /// 登録時刻（RFC 3339。`time_secs.html` が整形する）。
+    pub enqueued: String,
+    /// 待っている hook が生きているか。
+    pub waiter_alive: bool,
+    pub attempts: u32,
+    pub last_message: Option<String>,
+}
+
 /// 「実行中」パネルの内容。`/` と `/activity` が同じ include で描く。
 #[derive(Clone, Debug, Default)]
 pub struct ActivityView {
+    /// 保守待ちの列（古い順）。
+    pub queue: Vec<QueueItem>,
     /// サーバーの現在時刻（UNIX 秒。JS が経過・残りの補正に使う）。
     pub now: u64,
     pub items: Vec<ActivityItem>,
