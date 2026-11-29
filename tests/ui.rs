@@ -1305,6 +1305,7 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("1 以上の整数"), "{}", r.body);
     assert_eq!(fx.revision(), rev);
     // 全項目を空にすると定義ごと消える（上限の空欄は上限なし）。DESIGN の 3000 は残る。
     let r = fx
@@ -1737,7 +1738,7 @@ async fn kinds_table_rejects_invalid_rows_and_stale_requests() {
         ("k.design.max_chars", "abc", "DESIGN.md"),
         ("k.agents.max_bytes", "-1", "AGENTS.md"),
         ("k.architecture.split_hint", "55", "architecture"),
-        ("k.readme.max_chars", "0", "kinds.readme"),
+        ("k.readme.max_chars", "0", "README.md"),
     ] {
         let mut pairs = good.clone();
         // 先頭の行が正しくても、後の行が不正なら何も保存しない。
@@ -1746,6 +1747,11 @@ async fn kinds_table_rejects_invalid_rows_and_stale_requests() {
         let r = fx.post_exact(KINDS_ACTION, &pairs).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}");
         assert!(r.body.contains(who), "{name}: {}", r.body);
+        // 上限の欄は、数でない値も 0 も同じ「1 以上の整数」で断る（空欄が上限なし）。
+        if name.contains(".max_") {
+            assert!(r.body.contains("1 以上の整数"), "{name}: {}", r.body);
+            assert!(!r.body.contains("0 以上"), "{name}: {}", r.body);
+        }
         assert_eq!(fs::read(&fx.store.config_file).unwrap(), before, "{name}");
     }
     // 画面を開いた後に設定が変わっていたら 409 で、後の変更を上書きしない。
@@ -1816,6 +1822,9 @@ async fn kinds_table_rejects_an_unknown_timing_value() {
     let r = fx.post_exact(KINDS_ACTION, &pairs).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(r.body.contains("DESIGN.md"), "{}", r.body);
+    // 選択肢の値なので、数の文言ではなく値が不正だと知らせる。
+    assert!(r.body.contains("nightly"), "{}", r.body);
+    assert!(!r.body.contains("整数"), "{}", r.body);
     assert_eq!(fs::read(&fx.store.config_file).unwrap(), before);
 }
 
@@ -4140,6 +4149,7 @@ async fn kind_limits_are_saved_cleared_and_new_kinds_start_at_3000() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("1 以上の整数"), "{}", r.body);
     assert_eq!(fx.revision(), rev);
     // 目印の無い POST（古い画面など）は既存の上限を保つ。
     let r = fx

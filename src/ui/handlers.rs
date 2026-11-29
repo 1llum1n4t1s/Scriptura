@@ -1826,11 +1826,11 @@ pub async fn documents_save(
         Ok(d) => d,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
-    let max_chars = match parse_num(&form, "max_chars", crate::t!("ui.kind.max_chars")) {
+    let max_chars = match parse_limit(&form, "max_chars", crate::t!("ui.kind.max_chars")) {
         Ok(v) => v,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
-    let max_bytes = match parse_num(&form, "max_bytes", crate::t!("ui.kind.max_bytes")) {
+    let max_bytes = match parse_limit(&form, "max_bytes", crate::t!("ui.kind.max_bytes")) {
         Ok(v) => v,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
@@ -2069,6 +2069,17 @@ fn parse_num<T: std::str::FromStr>(
     }
 }
 
+/// 上限の欄を読む。空欄は上限なし（`None`）。数でない値も 0 も、同じ「1 以上の整数」の文言で断る。
+fn parse_limit(form: &FormData, key: &str, label: &str) -> Result<Option<u64>, String> {
+    match form.text(key) {
+        None => Ok(None),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(crate::t!("ui.kind.limit_invalid", label = label, value = v)),
+        },
+    }
+}
+
 fn normalized(form: &FormData, key: &str) -> Option<String> {
     form.get(key)
         .map(kinds::normalize_text)
@@ -2107,8 +2118,8 @@ fn parse_kind_form(form: &FormData, id: &str) -> Result<KindSettings, String> {
     };
     // 上限は欄の目印（hidden）があるときだけ読む（空欄はキー削除）。目印の無い POST は保存側で既存の値を引き継ぐ。
     if id != "changelog" && form.get("limits_field").is_some() {
-        s.max_chars = parse_num(form, "max_chars", crate::t!("ui.kind.max_chars"))?;
-        s.max_bytes = parse_num(form, "max_bytes", crate::t!("ui.kind.max_bytes"))?;
+        s.max_chars = parse_limit(form, "max_chars", crate::t!("ui.kind.max_chars"))?;
+        s.max_bytes = parse_limit(form, "max_bytes", crate::t!("ui.kind.max_bytes"))?;
     }
     // 分割の可否は欄の目印（hidden）があるときだけ読む。目印の無い POST は保存側で既存の値を引き継ぐ。
     if id != "changelog" && form.get("allow_split_field").is_some() {
@@ -2470,7 +2481,7 @@ fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>,
                 None => None,
                 Some(other) => {
                     return Err(wrap(crate::t!(
-                        "ui.kind.number_invalid",
+                        "ui.kind.choice_invalid",
                         label = crate::t!("ui.kind.summary_timing"),
                         value = other
                     )));
@@ -2484,10 +2495,10 @@ fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>,
             id: id.clone(),
         };
         if !changelog {
-            row.max_chars =
-                parse_num(form, &key("max_chars"), crate::t!("ui.kind.max_chars")).map_err(wrap)?;
-            row.max_bytes =
-                parse_num(form, &key("max_bytes"), crate::t!("ui.kind.max_bytes")).map_err(wrap)?;
+            row.max_chars = parse_limit(form, &key("max_chars"), crate::t!("ui.kind.max_chars"))
+                .map_err(wrap)?;
+            row.max_bytes = parse_limit(form, &key("max_bytes"), crate::t!("ui.kind.max_bytes"))
+                .map_err(wrap)?;
             row.allow_split = form.get(&key("allow_split")).is_some();
             row.split_hint = parse_num(form, &key("split_hint"), crate::t!("ui.kind.split_hint"))
                 .map_err(wrap)?;
