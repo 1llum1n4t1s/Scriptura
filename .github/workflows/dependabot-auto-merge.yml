@@ -67,7 +67,7 @@ jobs:
               core.info(`#${pr.number}: ${reason}`);
               report.push(`- #${pr.number}: ${reason}`);
             };
-            
+
             function versionOnlyPatch(file) {
               if (!file.patch || file.status !== 'modified') return false;
               const lines = file.patch.split('\n').filter(line => /^[+-]/.test(line) && !/^\+\+\+|^---/.test(line));
@@ -80,7 +80,7 @@ jobs:
                 && /^\s*(?:-\s*)?uses:\s*["']?[^\s@"']+@[A-Za-z0-9._/-]+["']?(?:\s*#.*)?$/.test(after[i])
                 && normalize(line).replace(/\s+#.*$/, '') === normalize(after[i]).replace(/\s+#.*$/, ''));
             }
-            
+
             async function dependencyFile(file, baseSha, sha) {
               const name = file.filename;
               if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(name)) {
@@ -111,7 +111,7 @@ jobs:
                 return false;
               }
             }
-            
+
             // 依存の固定・差し替え定義（overrides / resolutions / patchedDependencies）は人手で確認する。
             const canonicalJson = value => JSON.stringify(value, (key, item) => item && typeof item === 'object' && !Array.isArray(item)
               ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
@@ -152,7 +152,7 @@ jobs:
             for (const path of required) {
               workflows.push((await github.rest.actions.getWorkflow({owner, repo, workflow_id: path.split('/').pop()})).data);
             }
-            
+
             for (const item of prs) {
               let pr = (await github.rest.pulls.get({owner, repo, pull_number: item.number})).data;
               if (pr.state !== 'open' || pr.draft || pr.user?.id !== botId || pr.head.repo?.id !== repository.id || pr.base.ref !== branch) continue;
