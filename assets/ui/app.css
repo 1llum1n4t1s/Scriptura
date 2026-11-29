@@ -269,3 +269,12 @@ details.fold[open] > summary { margin-bottom: 12px; }
 .kinds-table .cell-pair label.checkbox { font-size: .9rem; color: var(--ink); }
 .kinds-table input:not([type=checkbox]) { width: 8.5em; min-height: 32px; padding: 4px 8px; }
 .kinds-table select { width: auto; min-width: 7em; min-height: 32px; padding: 4px 8px; }
+/* 種類ごとの詳細: 本体の行の下に全幅の行を足し、textarea の多い欄を列に押し込まない。 */
+tr:has(+ .kind-detail-row) > td { border-bottom: 0; padding-bottom: 4px; }
+.kind-detail-row > td { padding-top: 0; }
+.kind-details > summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }
+.kind-details > summary:focus-visible { outline: 2px solid var(--violet); outline-offset: 3px; }
+.kind-details[open] > summary { margin-bottom: 12px; }
+.kind-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px 14px; align-items: start; min-width: 0; }
+.kind-detail .wide { grid-column: 1 / -1; }
+.kinds-table .kind-detail input:not([type=checkbox]), .kinds-table .kind-detail select { width: 100%; min-height: 40px; padding: 9px 12px; }

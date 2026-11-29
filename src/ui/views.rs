@@ -455,15 +455,12 @@ pub struct KindRow {
     pub limits: String,
     /// 全体の上限（`[defaults]`）が効く行。欄は設定ファイル上の値のままで、実効値と注記を添える。
     pub global_limits: bool,
+    /// 全体の言語（`[defaults].language`）が設定されている（種類ごとの言語より優先する）。
+    pub global_language: bool,
     pub template: String,
     pub customized: bool,
-    /// 一覧で編集する値（設定ファイル上の値。CHANGELOG は上限・分割の欄を出さない）。
-    pub is_changelog: bool,
-    pub max_chars: String,
-    pub max_bytes: String,
-    pub allow_split: bool,
-    pub split_hint_percent: Vec<Choice>,
-    pub timing_when: Vec<Choice>,
+    /// 一覧で編集する全項目（設定ファイル上の値。種類ごとの画面と同じ値で、欄の出し分けも同じ規則）。
+    pub form: KindForm,
 }
 
 /// 「設定 › 文書」タブ。上段は「すべての文書に共通の設定」（既定の対象・言語・上限・共通の指示・除外。
@@ -480,6 +477,7 @@ pub struct DocumentsPage {
     pub ph_no_limit: String,
     pub instructions: String,
     pub instructions_max: usize,
+    pub guidance_max: usize,
     pub exclude: String,
     pub kinds: Vec<KindRow>,
 }
@@ -499,6 +497,8 @@ pub struct KindForm {
     pub instructions: String,
     pub required_headings: String,
     pub split_dir: String,
+    /// 文書を書く言語（先頭は「既存の文書に従う」で値が空）。
+    pub language: Vec<Choice>,
     /// 文字数・バイト数の上限（空欄は上限なし）。
     pub max_chars: String,
     pub max_bytes: String,
@@ -542,6 +542,8 @@ pub struct KindPage {
     pub layout: Layout,
     pub revision: String,
     pub form: KindForm,
+    /// 全体の言語が設定されている（種類ごとの言語より優先する）。
+    pub global_language: bool,
     /// 実効値の要約（組み込み既定に設定を重ねた結果）。
     pub resolved: Vec<Field>,
     pub editor: Option<TemplateEditor>,

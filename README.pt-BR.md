@@ -112,7 +112,7 @@ paused = false
 
 Os documentos a manter são gerenciados como "tipos".
 
-Na interface administrativa, as mesmas configurações são editadas em Configurações > Documentos, que também define os documentos alvo padrão (`defaults.documents`). Na tabela de tipos, é possível alterar de uma vez os limites (`max_chars` / `max_bytes`), o momento (`timing.when`) e a divisão (`allow_split`, `split_hint_percent`); os demais campos ficam na tela aberta pelo nome do tipo.
+Na interface administrativa, as mesmas configurações são editadas em Configurações > Documentos, que também define os documentos alvo padrão (`defaults.documents`). Na tabela de tipos, é possível alterar de uma vez os limites (`max_chars` / `max_bytes`), o momento (`timing.when`) e a divisão (`allow_split`, `split_hint_percent`); os demais campos também podem ser salvos de uma vez na lista, abrindo os «Detalhes» de cada linha (a tela aberta pelo nome do tipo altera os mesmos campos e é a única que edita o conteúdo do modelo).
 
 | Tipo | Alvo | Padrão |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ Estas são lidas somente do `config.toml` do usuário. Todo campo é opcional, e
 | `split_dir` | Diretório para onde o detalhe acima dos limites pode ser movido (padrão `docs/<id>`; só para tipos com `allow_split` ativado e `max_chars` / `max_bytes`; não para `changelog`). Até 20 arquivos, um assunto por arquivo. |
 | `split_hint_percent` | Percentual de um limite (`max_chars` ou `max_bytes`) a partir do qual, num documento ainda abaixo do limite, sugere-se dividir antes de alcançá-lo (não é uma violação). Valores: 50, 60, 70, 80, 90 e 0 (não sugerir); sem a chave é 80 e qualquer outro valor é erro de configuração. Não afeta tipos sem limite, com `allow_split` desativado nem `changelog`. A tela de edição do tipo na interface de administração (exceto CHANGELOG) tem uma lista suspensa. Uma configuração que escreva esta chave não pode ser lida pela 1.0.22 nem por anteriores. |
 | `instructions` | Instruções de edição adicionais (no máximo 2000 caracteres). Junto com `[defaults] instructions` (compartilhado por todos os tipos), em dois níveis, vão apenas para a seção "from user settings" no final do prompt. Elas não podem alterar os caminhos alvo, as regras de segurança nem a forma como commit e push são tratados. |
-| `language` | O idioma do documento (`ja` / `en-US`, etc.). Quando omitido, segue-se o idioma do documento existente. É o idioma dos documentos gerados e é separado do idioma das telas e da saída (os prompts do worker são em inglês, mas o comportamento de `language` não muda). Definir `language` em `[defaults]` (lista suspensa da tela «Geral») aplica um único idioma a todos os documentos e tem prioridade sobre este valor por tipo; as telas não editam mais o valor por tipo. |
+| `language` | O idioma do documento (`ja` / `en-US`, etc.). Quando omitido, segue-se o idioma do documento existente. É o idioma dos documentos gerados e é separado do idioma das telas e da saída (os prompts do worker são em inglês, mas o comportamento de `language` não muda). Definir `language` em `[defaults]` (lista suspensa da tela «Geral») aplica um único idioma a todos os documentos e tem prioridade sobre este valor por tipo; o valor por tipo pode ser escolhido na tela de cada tipo e nos «Detalhes» da lista de tipos. |
 | `required_headings` | Títulos cuja presença é verificada após a manutenção (no máximo 20). |
 | `timing` | Quando executar. Veja abaixo. |
 | `changelog` | Configurações do CHANGELOG (somente para o tipo `changelog`). Veja abaixo. |

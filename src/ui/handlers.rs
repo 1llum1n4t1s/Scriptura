@@ -1751,17 +1751,13 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<Msg>) -> R
                 name: k.document.name().to_string(),
                 builtin: k.document.is_builtin(),
                 limits: limits_text(&k),
+                global_language: cur.config.defaults.language.is_some(),
                 global_limits: !form.is_changelog
                     && (cur.config.defaults.max_chars.is_some()
                         || cur.config.defaults.max_bytes.is_some()),
                 template: template_text(&k.template),
                 customized: cur.config.kinds.contains_key(k.id()),
-                is_changelog: form.is_changelog,
-                max_chars: form.max_chars,
-                max_bytes: form.max_bytes,
-                allow_split: form.allow_split,
-                split_hint_percent: form.split_hint_percent,
-                timing_when: form.timing_when,
+                form,
             }
         })
         .collect();
@@ -1781,6 +1777,7 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<Msg>) -> R
         ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
         instructions: cur.config.defaults.instructions.clone(),
         instructions_max: kinds::INSTRUCTIONS_MAX_CHARS,
+        guidance_max: kinds::GUIDANCE_MAX_CHARS,
         exclude: cur.config.defaults.exclude.join("\n"),
         kinds: rows,
     })
@@ -1997,6 +1994,7 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         instructions: s.instructions.clone().unwrap_or_default(),
         required_headings: s.required_headings.join("\n"),
         split_dir: s.split_dir.clone().unwrap_or_default(),
+        language: document_language_choices(s.language.as_deref()),
         max_chars: num_text(s.max_chars),
         max_bytes: num_text(s.max_bytes),
         allow_split: s.allow_split.unwrap_or(defaults.allow_split),
@@ -2087,112 +2085,261 @@ fn normalized(form: &FormData, key: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// フォームから種類の設定を作る（形式の誤りだけを見る。値の規則は Config::validate）。
-fn parse_kind_form(form: &FormData, id: &str) -> Result<KindSettings, String> {
-    let builtin = kinds::is_builtin_id(id);
-    let mut s = KindSettings::default();
-    if !builtin {
-        s.guidance = normalized(form, "guidance");
-        s.paths = lines_of(form.get("paths"));
+/// 選択欄を読む。欄が無ければ None、選択肢にない値は断る（黙って既定へ戻さない）。
+fn parse_choice<T: Copy>(
+    form: &FormData,
+    key: &str,
+    label: &str,
+    options: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    match form.get(key) {
+        None => Ok(None),
+        Some(v) => options
+            .iter()
+            .find(|(name, _)| *name == v)
+            .map(|(_, value)| Some(*value))
+            .ok_or_else(|| crate::t!("ui.kind.choice_invalid", label = label, value = v)),
     }
+}
+
+/// 種類の画面のどの欄の組を、送られた値から読むか。読まない組は、保存で既存の値を保つ
+/// （`inherit_kind_fields`）。読む・保つの判定は、読み取りと引き継ぎで同じ値を使う。
+#[derive(Clone, Copy, Debug)]
+struct KindGroups {
+    /// 指示・見出し・テンプレート・分割先・タイミングの詳細・CHANGELOG の欄・カスタムの定義。
+    /// 種類ごとの画面は常に送る。一覧は行ごとの目印（`detail_field`）があるときだけ。
+    detail: bool,
+    limits: bool,
+    allow_split: bool,
+    split_hint: bool,
+    /// タイミングの when（一覧は欄が無ければ読まない）。
+    when: bool,
+    /// 言語の選択欄（欄が無ければ読まない）。
+    language: bool,
+}
+
+impl KindGroups {
+    /// `prefix` は欄名の接頭辞（種類ごとの画面は空、一覧は `k.<id>.`）。
+    fn of(form: &FormData, id: &str, prefix: &str) -> Self {
+        let has = |field: &str| form.get(&format!("{prefix}{field}")).is_some();
+        let changelog = id == "changelog";
+        let list = !prefix.is_empty();
+        Self {
+            detail: !list || has("detail_field"),
+            limits: !changelog && has("limits_field"),
+            allow_split: !changelog && has("allow_split_field"),
+            split_hint: !changelog && has("split_hint_field"),
+            when: !list || has("timing_when"),
+            language: has("language"),
+        }
+    }
+}
+
+/// フォームから種類の設定を作る（形式の誤りだけを見る。値の規則は Config::validate）。
+/// `prefix` は欄名の接頭辞（種類ごとの画面は空、一覧は `k.<id>.`）。読まなかった組は既定のまま返すので、
+/// 保存する側が `inherit_kind_fields` で既存の値を戻す。
+fn parse_kind_form(form: &FormData, id: &str, prefix: &str) -> Result<KindSettings, String> {
+    let builtin = kinds::is_builtin_id(id);
+    let changelog = id == "changelog";
+    let key = |field: &str| format!("{prefix}{field}");
+    let groups = KindGroups::of(form, id, prefix);
     // 選択欄は実際に効く値を出すので、既定と同じ値は未設定に戻す（既定を設定ファイルへ書き写さない）。
     let defaults = kind_defaults(id);
-    s.create_if_missing = unless_default(
-        match form.get("create_if_missing") {
-            Some("true") => Some(true),
-            Some("false") => Some(false),
-            _ => None,
-        },
-        defaults.create_if_missing,
-    );
-    // テンプレートは使うファイル名だけを設定する（空欄は未設定。CHANGELOG は組み込み、それ以外は使わない）。
-    s.template = form
-        .text("template_file")
-        .map(|name| format!("{}/{name}", kinds::TEMPLATES_DIR));
-    s.instructions = normalized(form, "instructions");
-    s.required_headings = lines_of(form.get("required_headings"));
-    s.split_dir = if id == "changelog" {
-        None
-    } else {
-        form.text("split_dir")
-    };
-    // 上限は欄の目印（hidden）があるときだけ読む（空欄はキー削除）。目印の無い POST は保存側で既存の値を引き継ぐ。
-    if id != "changelog" && form.get("limits_field").is_some() {
-        s.max_chars = parse_limit(form, "max_chars", crate::t!("ui.kind.max_chars"))?;
-        s.max_bytes = parse_limit(form, "max_bytes", crate::t!("ui.kind.max_bytes"))?;
+    let mut s = KindSettings::default();
+    if groups.detail {
+        if !builtin {
+            s.guidance = normalized(form, &key("guidance"));
+            s.paths = lines_of(form.get(&key("paths")));
+        }
+        s.create_if_missing = unless_default(
+            parse_choice(
+                form,
+                &key("create_if_missing"),
+                crate::t!("ui.kind.when_missing"),
+                &[("true", true), ("false", false)],
+            )?,
+            defaults.create_if_missing,
+        );
+        // テンプレートは使うファイル名だけを設定する（空欄は未設定。CHANGELOG は組み込み、それ以外は使わない）。
+        s.template = form
+            .text(&key("template_file"))
+            .map(|name| format!("{}/{name}", kinds::TEMPLATES_DIR));
+        s.instructions = normalized(form, &key("instructions"));
+        s.required_headings = lines_of(form.get(&key("required_headings")));
+        s.split_dir = if changelog {
+            None
+        } else {
+            form.text(&key("split_dir"))
+        };
     }
-    // 分割の可否は欄の目印（hidden）があるときだけ読む。目印の無い POST は保存側で既存の値を引き継ぐ。
-    if id != "changelog" && form.get("allow_split_field").is_some() {
+    if groups.language {
+        s.language = form.text(&key("language"));
+    }
+    // 上限・分割の可否・早めの分割の割合は、欄の目印（hidden）があるときだけ読む（空欄の上限はキー削除）。
+    if groups.limits {
+        s.max_chars = parse_limit(form, &key("max_chars"), crate::t!("ui.kind.max_chars"))?;
+        s.max_bytes = parse_limit(form, &key("max_bytes"), crate::t!("ui.kind.max_bytes"))?;
+    }
+    if groups.allow_split {
         s.allow_split = unless_default(
-            Some(form.get("allow_split").is_some()),
+            Some(form.get(&key("allow_split")).is_some()),
             defaults.allow_split,
         );
     }
-    // 早めの分割の割合も欄の目印があるときだけ読む（空欄の「既定」はキー削除。値の規則は Config::validate）。
-    if id != "changelog" && form.get("split_hint_field").is_some() {
-        s.split_hint_percent =
-            parse_num(form, "split_hint_percent", crate::t!("ui.kind.split_hint"))?;
+    if groups.split_hint {
+        s.split_hint_percent = parse_num(
+            form,
+            &key("split_hint_percent"),
+            crate::t!("ui.kind.split_hint"),
+        )?;
     }
     let timing = Timing {
-        when: unless_default(
-            match form.get("timing_when") {
-                Some("push") => Some(When::Push),
-                Some("release") => Some(When::Release),
-                Some("manual") => Some(When::Manual),
-                _ => None,
-            },
-            defaults.when,
-        ),
-        paths: lines_of(form.get("timing_paths")),
-        min_interval_hours: parse_num(
-            form,
-            "timing_min_interval",
-            crate::t!("ui.kind.min_interval"),
-        )?,
+        when: if groups.when {
+            unless_default(
+                parse_choice(
+                    form,
+                    &key("timing_when"),
+                    crate::t!("ui.kind.summary_timing"),
+                    &[
+                        ("push", When::Push),
+                        ("release", When::Release),
+                        ("manual", When::Manual),
+                    ],
+                )?,
+                defaults.when,
+            )
+        } else {
+            None
+        },
+        paths: if groups.detail {
+            lines_of(form.get(&key("timing_paths")))
+        } else {
+            Vec::new()
+        },
+        min_interval_hours: if groups.detail {
+            parse_num(
+                form,
+                &key("timing_min_interval"),
+                crate::t!("ui.kind.min_interval"),
+            )?
+        } else {
+            None
+        },
     };
     s.timing = (timing != Timing::default()).then_some(timing);
-    if id == "changelog" {
+    if changelog && groups.detail {
         let cl_defaults = &defaults.changelog;
         let cl = ChangelogSettings {
             format: unless_default(
-                match form.get("cl_format") {
-                    Some("existing") => Some(ChangelogFormat::Existing),
-                    Some("keep-a-changelog") => Some(ChangelogFormat::KeepAChangelog),
-                    _ => None,
-                },
+                parse_choice(
+                    form,
+                    &key("cl_format"),
+                    crate::t!("ui.kind.cl_format"),
+                    &[
+                        ("existing", ChangelogFormat::Existing),
+                        ("keep-a-changelog", ChangelogFormat::KeepAChangelog),
+                    ],
+                )?,
                 cl_defaults.format,
             ),
-            release_tag: form.text("cl_release_tag"),
+            release_tag: form.text(&key("cl_release_tag")),
             on_release: unless_default(
-                match form.get("cl_on_release") {
-                    Some("promote") => Some(OnRelease::Promote),
-                    Some("ignore") => Some(OnRelease::Ignore),
-                    _ => None,
-                },
+                parse_choice(
+                    form,
+                    &key("cl_on_release"),
+                    crate::t!("ui.kind.cl_on_release"),
+                    &[
+                        ("promote", OnRelease::Promote),
+                        ("ignore", OnRelease::Ignore),
+                    ],
+                )?,
                 cl_defaults.on_release,
             ),
             backfill: unless_default(
-                match form.get("cl_backfill") {
-                    Some("tags") => Some(Backfill::Tags),
-                    Some("none") => Some(Backfill::Off),
-                    _ => None,
-                },
+                parse_choice(
+                    form,
+                    &key("cl_backfill"),
+                    crate::t!("ui.kind.cl_backfill"),
+                    &[("tags", Backfill::Tags), ("none", Backfill::Off)],
+                )?,
                 cl_defaults.backfill,
             ),
             backfill_max_releases: parse_num(
                 form,
-                "cl_backfill_max_releases",
+                &key("cl_backfill_max_releases"),
                 crate::t!("ui.kind.backfill_releases"),
             )?,
             backfill_max_commits: parse_num(
                 form,
-                "cl_backfill_max_commits",
+                &key("cl_backfill_max_commits"),
                 crate::t!("ui.kind.backfill_commits"),
             )?,
         };
         s.changelog = (cl != ChangelogSettings::default()).then_some(cl);
     }
     Ok(s)
+}
+
+/// 画面から読まなかった値を、既存の設定（`old`）から引き継ぐ。種類ごとの画面も一覧もこれを通す。
+/// `KindSettings` の全欄を分解して並べるので、欄を足すと、ここで扱いを決めるまでコンパイルが通らない。
+/// 一覧にも画面にも欄がある値は `groups` の目印が無いときだけ、欄が無い値（`templates/` 以外の
+/// テンプレート指定）は常に引き継ぐ。
+fn inherit_kind_fields(s: &mut KindSettings, old: &KindSettings, groups: KindGroups) {
+    let KindSettings {
+        paths,
+        guidance,
+        create_if_missing,
+        template,
+        max_chars,
+        max_bytes,
+        instructions,
+        language,
+        required_headings,
+        split_dir,
+        allow_split,
+        split_hint_percent,
+        timing,
+        changelog,
+    } = old;
+    if groups.detail {
+        // ファイルではないテンプレートの指定（builtin・none など）は欄に出せないので保つ。
+        if s.template.is_none() {
+            let prefix = format!("{}/", kinds::TEMPLATES_DIR);
+            s.template = template.clone().filter(|t| !t.starts_with(&prefix));
+        }
+    } else {
+        s.paths = paths.clone();
+        s.guidance = guidance.clone();
+        s.create_if_missing = *create_if_missing;
+        s.template = template.clone();
+        s.instructions = instructions.clone();
+        s.required_headings = required_headings.clone();
+        s.split_dir = split_dir.clone();
+        s.changelog = changelog.clone();
+    }
+    if !groups.language {
+        s.language = language.clone();
+    }
+    if !groups.limits {
+        s.max_chars = *max_chars;
+        s.max_bytes = *max_bytes;
+    }
+    if !groups.allow_split {
+        s.allow_split = *allow_split;
+    }
+    if !groups.split_hint {
+        s.split_hint_percent = *split_hint_percent;
+    }
+    let old_timing = timing.clone().unwrap_or_default();
+    let mut t = s.timing.clone().unwrap_or_default();
+    if !groups.when {
+        t.when = old_timing.when;
+    }
+    if !groups.detail {
+        t.paths = old_timing.paths;
+        t.min_interval_hours = old_timing.min_interval_hours;
+    }
+    s.timing = (t != Timing::default()).then_some(t);
 }
 
 /// 設定フォルダー（config.toml のある場所）。テンプレートはこの下の `templates/` だけ。
@@ -2319,6 +2466,7 @@ fn kind_page(state: &AppState, cur: Current, form: KindForm, msg: Option<&str>) 
         .get(&form.id)
         .and_then(|k| k.template.clone());
     html(KindPage {
+        global_language: cur.config.defaults.language.is_some(),
         layout: layout(
             state,
             if form.is_new {
@@ -2390,27 +2538,13 @@ pub async fn kind_save(
         );
     }
     let builtin = kinds::is_builtin_id(&id);
-    let mut settings = match parse_kind_form(&form, &id) {
+    let mut settings = match parse_kind_form(&form, &id, "") {
         Ok(s) => s,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
-    // 画面に欄が無い値は、保存で失わせない（言語と、ファイルではないテンプレートの指定）。
+    // 画面から読まなかった値は、保存で失わせない（一覧と同じ `inherit_kind_fields`）。
     if let Some(old) = current(&state).config.kinds.get(&id) {
-        settings.language = old.language.clone();
-        if form.get("allow_split_field").is_none() {
-            settings.allow_split = old.allow_split;
-        }
-        if id == "changelog" || form.get("split_hint_field").is_none() {
-            settings.split_hint_percent = old.split_hint_percent;
-        }
-        if id == "changelog" || form.get("limits_field").is_none() {
-            settings.max_chars = old.max_chars;
-            settings.max_bytes = old.max_bytes;
-        }
-        let prefix = format!("{}/", kinds::TEMPLATES_DIR);
-        if settings.template.is_none() {
-            settings.template = old.template.clone().filter(|t| !t.starts_with(&prefix));
-        }
+        inherit_kind_fields(&mut settings, old, KindGroups::of(&form, &id, ""));
     }
     let value = if builtin && settings == KindSettings::default() {
         None
@@ -2449,16 +2583,12 @@ pub async fn kind_save(
     .await
 }
 
-/// 一覧の 1 行から読んだ値（上限・タイミング・分割だけ。ほかの項目は触らない）。
+/// 一覧の 1 行から読んだ値。種類ごとの画面と同じ `parse_kind_form`（接頭辞 `k.<id>.`）で読む。
 #[derive(Clone)]
 struct KindRowEdit {
     id: String,
-    changelog: bool,
-    max_chars: Option<u64>,
-    max_bytes: Option<u64>,
-    when: Option<When>,
-    allow_split: bool,
-    split_hint: Option<u32>,
+    groups: KindGroups,
+    settings: KindSettings,
 }
 
 /// 一覧のフォームを読む。行の目印（`k.<id>.row`）が無い種類は読まない。1 行でも不正なら、その種類名つきの文言で断る。
@@ -2466,49 +2596,32 @@ fn parse_kind_rows(form: &FormData, config: &Config) -> Result<Vec<KindRowEdit>,
     let mut rows = Vec::new();
     for d in all_documents(config) {
         let id = d.id().to_string();
-        let key = |field: &str| format!("k.{id}.{field}");
-        if form.get(&key("row")).is_none() {
+        let prefix = format!("k.{id}.");
+        if form.get(&format!("{prefix}row")).is_none() {
             continue;
         }
         let name = d.name().to_string();
-        let wrap = |e: String| crate::t!("ui.kinds.row_error", kind = name, message = e);
-        let changelog = id == "changelog";
-        let mut row = KindRowEdit {
-            when: match form.get(&key("when")) {
-                Some("push") => Some(When::Push),
-                Some("release") => Some(When::Release),
-                Some("manual") => Some(When::Manual),
-                None => None,
-                Some(other) => {
-                    return Err(wrap(crate::t!(
-                        "ui.kind.choice_invalid",
-                        label = crate::t!("ui.kind.summary_timing"),
-                        value = other
-                    )));
-                }
-            },
-            changelog,
-            max_chars: None,
-            max_bytes: None,
-            allow_split: false,
-            split_hint: None,
-            id: id.clone(),
-        };
-        if !changelog {
-            row.max_chars = parse_limit(form, &key("max_chars"), crate::t!("ui.kind.max_chars"))
-                .map_err(wrap)?;
-            row.max_bytes = parse_limit(form, &key("max_bytes"), crate::t!("ui.kind.max_bytes"))
-                .map_err(wrap)?;
-            row.allow_split = form.get(&key("allow_split")).is_some();
-            row.split_hint = parse_num(form, &key("split_hint"), crate::t!("ui.kind.split_hint"))
-                .map_err(wrap)?;
+        // 更新前の画面（`timing_when` が無い・旧欄名がある）の送信は、編集を黙って捨てないよう断る。
+        let stale = form.get(&format!("{prefix}timing_when")).is_none()
+            || ["when", "split_hint"]
+                .iter()
+                .any(|old| form.get(&format!("{prefix}{old}")).is_some());
+        if stale {
+            return Err(crate::t!("ui.kinds.stale_page", kind = name).into());
         }
-        rows.push(row);
+        let settings = parse_kind_form(form, &id, &prefix)
+            .map_err(|e| crate::t!("ui.kinds.row_error", kind = name, message = e))?;
+        rows.push(KindRowEdit {
+            groups: KindGroups::of(form, &id, &prefix),
+            settings,
+            id,
+        });
     }
     Ok(rows)
 }
 
-/// 一覧の値を設定へ当てる。変わらない種類は書き換えない。組み込みで全項目が既定に戻ったら定義ごと消す。
+/// 一覧の値を設定へ当てる。読まなかった値は既存の設定から引き継ぎ（`inherit_kind_fields`）、
+/// 変わらない種類は書き換えない。組み込みで全項目が既定に戻ったら定義ごと消す。
 fn apply_kind_rows(c: &mut Config, rows: &[KindRowEdit]) -> Result<(), String> {
     for row in rows {
         let builtin = kinds::is_builtin_id(&row.id);
@@ -2516,21 +2629,8 @@ fn apply_kind_rows(c: &mut Config, rows: &[KindRowEdit]) -> Result<(), String> {
         if !builtin && old.is_none() {
             return Err(crate::t!("ui.error.kind_undefined").into());
         }
-        let defaults = kind_defaults(&row.id);
-        let mut s = old.clone().unwrap_or_default();
-        let mut timing = s.timing.clone().unwrap_or_default();
-        // 種類の画面（`kind_save`）と同じく、既定と同じ値は未設定へ戻す（手書きの既定値も消す）。
-        // 結果が今の設定と同じ種類は、下の比較で書き換えない。
-        if let Some(w) = row.when {
-            timing.when = unless_default(Some(w), defaults.when);
-        }
-        s.timing = (timing != Timing::default()).then_some(timing);
-        if !row.changelog {
-            s.max_chars = row.max_chars;
-            s.max_bytes = row.max_bytes;
-            s.allow_split = unless_default(Some(row.allow_split), defaults.allow_split);
-            s.split_hint_percent = row.split_hint;
-        }
+        let mut s = row.settings.clone();
+        inherit_kind_fields(&mut s, &old.clone().unwrap_or_default(), row.groups);
         let new = if builtin && s == KindSettings::default() {
             None
         } else {
@@ -2602,7 +2702,7 @@ pub async fn kind_create(
             back,
         );
     }
-    let settings = match parse_kind_form(&form, &id) {
+    let settings = match parse_kind_form(&form, &id, "") {
         Ok(s) => s,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };

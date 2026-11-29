@@ -112,7 +112,7 @@ paused = false
 
 要维护的文档按“种类”管理。
 
-在管理界面中，同样的设置可以在“设置”的“文档”标签页中编辑（默认的对象文档 `defaults.documents` 也在这里设置）。在种类表中可一并更改上限（`max_chars` / `max_bytes`）、时机（`timing.when`）和拆分（`allow_split`、`split_hint_percent`）；其他项目请在从种类名称打开的页面中更改。
+在管理界面中，同样的设置可以在“设置”的“文档”标签页中编辑（默认的对象文档 `defaults.documents` 也在这里设置）。在种类表中可一并更改上限（`max_chars` / `max_bytes`）、时机（`timing.when`）和拆分（`allow_split`、`split_hint_percent`）；其他项目也可展开每行的“详细设置”，在列表中一并保存（从种类名称打开的页面同样可以更改这些项目，模板内容的编辑只在该页面）。
 
 | 种类 | 对象 | 默认 |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ paused = false
 | `split_dir` | 可将超出上限的细节移入的目录（默认 `docs/<id>`；仅对 `allow_split` 为开且设置了 `max_chars` / `max_bytes` 的类型有效；不能用于 `changelog`）。每个文件一个主题，最多 20 个。 |
 | `split_hint_percent` | 对超过上限（`max_chars` / `max_bytes` 之一）的这一比例、但仍未达到上限的文档，在达到上限之前就建议拆分（不属于违规）。取值为 50、60、70、80、90 和 0（不建议）；没有该键时为 80，其他值视为设置错误。与没有上限的类型、`allow_split` 为关的类型以及 `changelog` 无关。管理界面的类型编辑页（CHANGELOG 除外）有下拉菜单。写了此键的设置无法被 1.0.22 及更早版本读取。 |
 | `instructions` | 追加的编辑指示（最长 2000 个字符）。与 `[defaults] instructions`（所有种类共用）分为两级，仅放入提示词末尾的“来自用户设置”部分。它们不能改变对象路径、安全规则，以及 commit 和 push 的处理方式。 |
-| `language` | 文档的语言（`ja` / `en-US` 等）。省略时沿用现有文档的语言。这是生成文档的语言，与界面和输出的语言无关（worker 的提示词为英文，但 `language` 的行为不变）。 设置 `[defaults]` 中的 `language`（“常规”界面的下拉框）后，所有文档使用同一种语言，并优先于此处按类型设置的值；界面不再编辑按类型的值。 |
+| `language` | 文档的语言（`ja` / `en-US` 等）。省略时沿用现有文档的语言。这是生成文档的语言，与界面和输出的语言无关（worker 的提示词为英文，但 `language` 的行为不变）。 设置 `[defaults]` 中的 `language`（“常规”界面的下拉框）后，所有文档使用同一种语言，并优先于此处按类型设置的值；按类型的值可在各类型的页面和类型列表的“详细设置”中选择。 |
 | `required_headings` | 维护之后要检查是否存在的标题（最多 20 个）。 |
 | `timing` | 运行时机。见下文。 |
 | `changelog` | CHANGELOG 的设置（仅限 `changelog` 种类）。见下文。 |
