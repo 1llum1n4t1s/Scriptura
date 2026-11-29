@@ -279,44 +279,6 @@ fn head_change_during_worker_preserves_uncommitted_document() {
     );
 }
 #[test]
-fn tree_case_sensitive_chain_cannot_be_hidden_by_other_case_override() {
-    let f = Fixture::new();
-    let write_blob = |data: &[u8]| {
-        let mut c = Command::new("git")
-            .arg("-C")
-            .arg(&f.root)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        c.stdin.take().unwrap().write_all(data).unwrap();
-        String::from_utf8(c.wait_with_output().unwrap().stdout)
-            .unwrap()
-            .trim()
-            .to_string()
-    };
-    for (name, data) in [
-        ("AGENTS.md", vec![b'a'; 16000]),
-        ("a/AGENTS.md", vec![b'b'; 14000]),
-        ("A/AGENTS.override.md", b" ".to_vec()),
-    ] {
-        let oid = write_blob(&data);
-        f.git(&[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("100644,{oid},{name}"),
-        ]);
-    }
-    f.git(&["commit", "-m", "case distinct instructions"]);
-    assert!(
-        agents_tree_size_error(&f.root, "HEAD", &[])
-            .unwrap()
-            .contains("chain")
-    );
-}
-#[test]
 fn fetch_without_push_does_not_trigger_worker() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
@@ -1101,67 +1063,12 @@ fn checkpoint_clean_proof_requires_raw_bytes_and_index() {
     ));
 }
 #[test]
-fn individual_and_chain_size_boundaries() {
-    let f = Fixture::new();
-    fs::write(f.root.join("AGENTS.md"), vec![b'a'; 29999]).unwrap();
-    assert_eq!(agents_size_error(&f.root, &[f.root.clone()], true), None);
-    fs::write(f.root.join("AGENTS.md"), vec![b'a'; 30000]).unwrap();
-    assert!(
-        agents_size_error(&f.root, &[], true)
-            .unwrap()
-            .contains("サイズ超過")
-    );
-    fs::write(f.root.join("AGENTS.md"), vec![b'a'; 16000]).unwrap();
-    fs::create_dir(f.root.join("child")).unwrap();
-    fs::write(f.root.join("child/AGENTS.md"), vec![b'b'; 14000]).unwrap();
-    assert!(
-        agents_size_error(&f.root, &[f.root.join("child")], true)
-            .unwrap()
-            .contains("chain")
-    );
-    fs::write(f.root.join("child/AGENTS.override.md"), " \t\n").unwrap();
-    assert_eq!(
-        agents_size_error(&f.root, &[f.root.join("child")], true),
-        None
-    );
-}
-#[test]
-fn siblings_are_not_summed_but_tracked_descendants_are_checked() {
-    let f = Fixture::new();
-    for d in ["one", "two"] {
-        fs::create_dir(f.root.join(d)).unwrap();
-        fs::write(f.root.join(d).join("AGENTS.md"), vec![b'x'; 20000]).unwrap();
-    }
-    f.git(&["add", "."]);
-    assert_eq!(agents_size_error(&f.root, &[], true), None);
-    fs::write(f.root.join("two/AGENTS.md"), vec![b'x'; 30000]).unwrap();
-    assert!(agents_size_error(&f.root, &[], true).is_some());
-}
-#[test]
-fn tree_checks_bytes_chain_and_empty_override() {
-    let f = Fixture::new();
-    fs::write(f.root.join("AGENTS.md"), vec![b'a'; 16000]).unwrap();
-    fs::create_dir(f.root.join("child")).unwrap();
-    fs::write(f.root.join("child/AGENTS.md"), vec![b'b'; 14000]).unwrap();
-    f.git(&["add", "."]);
-    f.git(&["commit", "-m", "oversize chain"]);
-    assert!(
-        agents_tree_size_error(&f.root, "HEAD", &[])
-            .unwrap()
-            .contains("chain")
-    );
-    fs::write(f.root.join("child/AGENTS.override.md"), "\u{3000}\n").unwrap();
-    f.git(&["add", "."]);
-    f.git(&["commit", "-m", "empty override"]);
-    assert_eq!(agents_tree_size_error(&f.root, "HEAD", &[]), None);
-}
-#[test]
 fn nested_repository_observed_path_blocks_worker() {
     let f = Fixture::new();
     fs::create_dir(f.root.join("nested")).unwrap();
     f.git(&["init", "nested"]);
     assert!(
-        agents_size_error(&f.root, &[f.root.join("nested")], false)
+        agents_layout_error(&f.root, &[f.root.join("nested")])
             .unwrap()
             .contains("別リポジトリ")
     );
@@ -1564,29 +1471,13 @@ fn stopped_prompt_does_not_consume_prior_turn_push() {
     assert!(f.base.join("prompt.json").exists());
 }
 #[test]
-fn oversized_worker_output_is_not_committed() {
-    let f = Fixture::new();
-    let before = f.git(&["rev-parse", "HEAD"]);
-    f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap():"a".repeat(30000)}));
-    // 再実行しても直らないので、worker の出力を破棄して完了にする（commit しない・止まり続けない）。
-    assert_eq!(f.maintain(), None);
-    assert_eq!(f.git(&["rev-parse", "HEAD"]), before);
-    assert_eq!(f.state()["phase"], "complete");
-    assert!(
-        f.state()["discarded"]
-            .as_str()
-            .unwrap()
-            .contains("サイズ超過")
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
-        "instructions"
-    );
-}
-#[test]
 fn repeated_discards_do_not_grow_validation_dirs() {
-    let f = Fixture::new();
-    f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap():"a".repeat(30000)}));
+    let f = Fixture::with_config(Some(changelog_config(
+        Permission::Bypass,
+        vec![Document::Changelog],
+    )));
+    f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+    f.writes(json!({f.changelog_path(): KAC_CHANGELOG.replace("- 初版", "- 初版!")}));
     assert_eq!(f.maintain(), None);
     let count = |f: &Fixture| -> Vec<String> {
         f.state()["validation_dirs"]
@@ -1609,34 +1500,6 @@ fn repeated_discards_do_not_grow_validation_dirs() {
     }
 }
 #[test]
-fn clean_filter_expansion_is_retained_without_push() {
-    let f = Fixture::new();
-    f.stubs(&["filter"]);
-    let mut state = f.checkpoint("ready");
-    fs::write(f.root.join("AGENTS.md"), "tiny edited").unwrap();
-    state["after"]["AGENTS.md"] = json!(document_hash(&f.root, "AGENTS.md").unwrap());
-    f.save(&mut state);
-    fs::write(f.root.join(".gitattributes"), "AGENTS.md filter=expand\n").unwrap();
-    f.git(&[
-        "config",
-        "filter.expand.clean",
-        &f.base
-            .join("bin")
-            .join(exe("filter"))
-            .to_string_lossy()
-            .replace('\\', "/"),
-    ]);
-    let before = f.git(&["rev-parse", "origin/main"]);
-    assert!(f.maintain().unwrap().contains("公開 commit"));
-    assert_eq!(f.git(&["rev-parse", "origin/main"]), before);
-    assert_ne!(f.git(&["rev-parse", "HEAD"]), before);
-    assert_eq!(f.state()["phase"], "push_pending");
-    assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
-        "tiny edited"
-    );
-}
-#[test]
 fn completed_recovery_records_warnings_and_preserves_later_push() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
@@ -1651,7 +1514,7 @@ fn completed_recovery_records_warnings_and_preserves_later_push() {
     let db = open_state_db().unwrap();
     db.execute("DELETE FROM poll_cursors", []).unwrap();
     drop(db);
-    fs::write(f.root.join("AGENTS.md"), "x".repeat(30000)).unwrap();
+    fs::write(f.root.join("AGENTS.md"), "edited after send").unwrap();
     assert_eq!(
         handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root})).unwrap(),
         None
@@ -1660,7 +1523,7 @@ fn completed_recovery_records_warnings_and_preserves_later_push() {
         f.state()["warning"]
             .as_str()
             .unwrap()
-            .contains("サイズ超過")
+            .contains("送信後に対象文書が変更")
     );
     assert_eq!(f.git(&["rev-parse", "HEAD"]), commit);
     assert_eq!(f.state()["commit"], complete["commit"]);
@@ -1696,10 +1559,7 @@ fn windows_case_changed_and_relative_cwd_keep_validation() {
             .iter()
             .any(|p| p.ends_with("child/AGENTS.md"))
     );
-    assert_eq!(
-        agents_size_error(&f.root, &[PathBuf::from(&cwd)], true),
-        None
-    );
+    assert_eq!(agents_layout_error(&f.root, &[PathBuf::from(&cwd)]), None);
     let cwd = std::path::absolute(".").unwrap();
     assert!(cwd.is_absolute());
 }
@@ -1803,25 +1663,20 @@ fn scope_tracks_changed_child_override_and_root_readme_only() {
     assert_eq!(scope.readme, vec![f.root.join("README.md")]);
 }
 #[test]
-fn ignored_personal_override_is_counted_and_never_owned() {
+fn ignored_personal_override_is_never_owned() {
     let f = Fixture::new();
     fs::write(f.root.join(".gitignore"), "AGENTS.override.md\n").unwrap();
     f.git(&["add", ".gitignore"]);
     f.git(&["commit", "-m", "personal override"]);
     f.git(&["push"]);
-    fs::write(f.root.join("AGENTS.override.md"), "x".repeat(30000)).unwrap();
-    // 個人用ファイルは worker の編集対象ではない（直せないので再実行もしない）。出力を破棄して完了にする。
+    fs::write(f.root.join("AGENTS.override.md"), "personal").unwrap();
+    f.writes(json!({f.readme_path(): "maintained"}));
+    // 個人用ファイルは worker の編集対象ではない。
     assert_eq!(f.maintain(), None);
-    assert!(
-        f.state()["discarded"]
-            .as_str()
-            .unwrap()
-            .contains("サイズ超過")
-    );
     assert!(f.state()["before"].get("AGENTS.override.md").is_none());
     assert_eq!(
-        fs::read(f.root.join("AGENTS.override.md")).unwrap().len(),
-        30000
+        fs::read(f.root.join("AGENTS.override.md")).unwrap(),
+        b"personal"
     );
 }
 #[test]
@@ -1845,7 +1700,7 @@ fn committed_agents_symlink_is_fail_closed() {
     ]);
     f.git(&["commit", "-m", "symlink tree"]);
     assert!(
-        agents_tree_size_error(&f.root, "HEAD", &[])
+        agents_tree_layout_error(&f.root, "HEAD")
             .unwrap()
             .contains("実体")
     );
@@ -1896,7 +1751,7 @@ fn sent_pending_recovery_warns_without_repush() {
     state["phase"] = json!("push_pending");
     state.as_object_mut().unwrap().remove("validation_dirs");
     f.save(&mut state);
-    fs::write(f.root.join("AGENTS.md"), "x".repeat(30000)).unwrap();
+    fs::write(f.root.join("AGENTS.md"), "edited after send").unwrap();
     let commit = f.git(&["rev-parse", "HEAD"]);
     f.stub_git();
     unsafe { env::set_var("HOOK_GIT_FAIL_PUSH", "1") };
@@ -1906,7 +1761,7 @@ fn sent_pending_recovery_warns_without_repush() {
         f.state()["warning"]
             .as_str()
             .unwrap()
-            .contains("サイズ超過")
+            .contains("送信後に対象文書が変更")
     );
     assert_eq!(f.git(&["rev-parse", "HEAD"]), commit);
 }
@@ -2276,7 +2131,12 @@ fn recover_refuses_an_unknown_phase_and_a_non_object_record() {
     let before = f.publication_bytes();
     let preview = recover_publication(&f.root, false).unwrap();
     assert_eq!(preview.phase, "future_phase");
-    assert!(preview.refusal.as_deref().is_some_and(|r| r.contains("future_phase")));
+    assert!(
+        preview
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("future_phase"))
+    );
     let e = recover_publication(&f.root, true).unwrap_err();
     assert!(e.contains("future_phase"), "{e}");
     assert_eq!(f.publication_bytes(), before);
@@ -5487,358 +5347,57 @@ fn a_timed_out_fixup_with_a_rejected_split_file_is_reverted_and_not_committed() 
 }
 
 #[test]
-fn an_agents_file_over_30000_bytes_is_discarded_and_maintenance_completes() {
+fn a_large_agents_file_is_committed_when_no_limit_is_set() {
     let f = Fixture::with_config(Some(Config::legacy_all_push()));
     f.hook("UserPromptSubmit");
     f.push_change("big agents");
     let head = f.head();
-    f.writes(json!({agents_path(&f): "a".repeat(30000)}));
-    let message = f.hook("Stop").expect("破棄の通知があるはず");
+    f.writes(json!({agents_path(&f): "a".repeat(40_000)}));
+    assert_eq!(f.hook("Stop"), None);
+    // 上限は利用者が設定した値だけ。未設定なら大きさで破棄も再実行もしない。
+    assert_eq!(f.worker_runs(), 1);
+    let prompt = f.prompt_of_run(1);
+    // 以前の隠れた上限（30,000 バイト）をプロンプトに書かない。
+    let hidden_limit = (30 * 1000).to_string();
     assert!(
-        message.contains("サイズ超過") && message.contains("破棄"),
-        "{message}"
+        !prompt.contains(&hidden_limit) && !prompt.contains("30,000"),
+        "{prompt}"
     );
-    // 再実行は 1 回だけ行う。2 回目の起動でも超過量が縮まない（毎回同じ内容を書く）ので、
-    // 続けても進まないと見て打ち切り、worker の出力を破棄して完了にする。
-    assert_eq!(f.worker_runs(), 2);
-    assert!(
-        f.prompt_of_run(2)
-            .contains("AGENTS files must stay under 30000 bytes"),
-        "{}",
-        f.prompt_of_run(2)
-    );
-    assert_eq!(f.head(), head, "commit しない");
+    assert_ne!(f.head(), head, "commit される");
     assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
-        "instructions",
-        "worker の出力は元に戻す"
+        fs::read_to_string(f.root.join("AGENTS.md")).unwrap().len(),
+        40_000
     );
     let state = f.state();
     assert_eq!(state["phase"], "complete");
     assert!(state["error"].is_null());
-    let last = f.runs().pop().unwrap().run;
-    assert_eq!(last.outcome, "rejected");
-    // 棄却は完了に数えない。位置は進むので、次の push は止まらず処理される。
-    assert!(f.kind_runs().is_empty());
-    f.push_change("next");
-    f.writes(json!({f.readme_path(): "documented"}));
-    assert_eq!(f.hook("Stop"), None);
-    assert_ne!(f.head(), f.git(&["rev-parse", "HEAD~1"]).trim());
-    assert_eq!(
-        f.git(&["show", "--name-only", "--format=", "HEAD"]),
-        "README.md\n"
-    );
-}
-
-fn chain_fixture() -> Fixture {
-    // モノレポの実例: ルート 22,392 + 子 8,247 = 30,639 バイトで、HEAD の時点で既に階層の上限を超えている。
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(22_392));
-    f.commit_push_file("apps/hikyaku/AGENTS.md", &"b".repeat(8_247));
-    f
-}
-
-fn child_agents(f: &Fixture) -> String {
-    f.root
-        .join("apps/hikyaku/AGENTS.md")
-        .to_str()
-        .unwrap()
-        .to_owned()
-}
-
-#[test]
-fn an_existing_chain_excess_is_shrunk_by_the_rerun_and_committed_under_the_limit() {
-    let f = chain_fixture();
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("apps/hikyaku/notes.txt", "change");
-    // 1 回目はまだ足りない（30,247 バイト）、再実行で上限内（28,000 バイト）に収める。
-    f.writes(json!([
-        {agents_path(&f): "a".repeat(22_000)},
-        {agents_path(&f): "a".repeat(20_000), child_agents(&f): "b".repeat(8_000)}
-    ]));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_eq!(f.worker_runs(), 2);
-    // 最初のプロンプトは「既に超過している」ことと内訳・削減量を伝える。
-    let first = f.prompt_of_run(1);
-    for needle in [
-        "ALREADY exceed",
-        "AGENTS.md: 22392 bytes (editable)",
-        "apps/hikyaku/AGENTS.md: 8247 bytes (editable)",
-        "Remove at least 640 bytes in total",
-    ] {
-        assert!(first.contains(needle), "{needle}\n{first}");
-    }
-    // 再実行のプロンプトは、測り直した現在のバイト数と残りの超過量を渡す。
-    let second = f.prompt_of_run(2);
-    for needle in [
-        "total 30247 bytes",
-        "AGENTS.md: 22000 bytes (editable)",
-        "Remove at least 248 bytes in total",
-    ] {
-        assert!(second.contains(needle), "{needle}\n{second}");
-    }
-    assert_ne!(f.head(), head, "commit・push まで完了する");
-    assert_eq!(f.state()["phase"], "complete");
-    // 作業ツリーの実バイトと commit ツリーの両方が上限内。
-    let dirs = [f.root.join("apps/hikyaku")];
-    assert_eq!(agents_size_error(&f.root, &dirs, true), None);
-    assert_eq!(agents_tree_size_error(&f.root, "HEAD", &dirs), None);
-    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert!(state["discarded"].is_null(), "{state}");
     assert_eq!(
         f.git(&["rev-parse", "HEAD"]),
         f.git(&["rev-parse", "origin/main"])
     );
-}
-
-#[test]
-fn a_chain_excess_is_fixed_with_only_the_editable_members_when_they_can_absorb_it() {
-    let f = chain_fixture();
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("apps/hikyaku/notes.txt", "change");
-    // 子は利用者が編集中（許可パス外）。ルートだけで吸収できる。
-    fs::write(f.root.join("apps/hikyaku/AGENTS.md"), "b".repeat(8_300)).unwrap();
-    f.writes(json!({agents_path(&f): "a".repeat(20_000)}));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_ne!(f.head(), head);
-    let first = f.prompt_of_run(1);
-    assert!(
-        first.contains("apps/hikyaku/AGENTS.md: 8300 bytes (NOT editable this time)"),
-        "{first}"
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("apps/hikyaku/AGENTS.md")).unwrap(),
-        "b".repeat(8_300),
-        "利用者の編集は触らない"
-    );
-    assert_eq!(
-        f.git(&["show", "--name-only", "--format=", "HEAD"]),
-        "AGENTS.md\n"
-    );
-}
-
-#[test]
-fn an_unfixable_chain_excess_is_not_committed_and_the_reason_names_the_files_and_bytes() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(29_990));
-    f.commit_push_file("apps/hikyaku/AGENTS.md", &"b".repeat(300));
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("apps/hikyaku/notes.txt", "change");
-    // ルートは利用者が編集中で許可パス外。編集できる子（300 バイト）では 300 バイトの超過を吸収できない。
-    fs::write(f.root.join("AGENTS.md"), "a".repeat(29_999)).unwrap();
-    let head = f.head();
-    let message = f.hook("Stop").expect("理由つきの通知があるはず");
-    assert_eq!(f.head(), head, "commit しない");
-    assert_eq!(f.worker_runs(), 1, "吸収できない超過は再実行しない");
-    for needle in [
-        "破棄",
-        "300 bytes 以上",
-        "AGENTS.md (29999)",
-        "編集できなかったファイル",
-    ] {
-        assert!(message.contains(needle), "{needle}\n{message}");
-    }
-    assert!(!message.contains("##"), "{message}");
-    assert_eq!(f.state()["phase"], "complete");
 }
 
 #[test]
 fn a_discard_leaves_an_lf_file_clean_even_when_autocrlf_converts_the_restore() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", "a\nb\n");
+    let f = Fixture::with_config(Some(changelog_config(
+        Permission::Bypass,
+        vec![Document::Changelog],
+    )));
+    f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
     f.hook("UserPromptSubmit");
     f.push_change("autocrlf");
     // 以降の `git restore` は CRLF に変換して書き戻す（作業ツリーの元の内容は LF）。
     f.git(&["config", "core.autocrlf", "true"]);
-    f.writes(json!({agents_path(&f): "line\n".repeat(7_000)}));
+    f.writes(json!({f.changelog_path(): KAC_CHANGELOG.replace("- 初版", "- 初版!")}));
     let message = f.hook("Stop").expect("破棄の通知があるはず");
     assert!(message.contains("破棄"), "{message}");
     assert!(!message.contains("戻していないパス"), "{message}");
-    assert_eq!(fs::read(f.root.join("AGENTS.md")).unwrap(), b"a\nb\n");
+    assert_eq!(
+        fs::read(f.root.join("CHANGELOG.md")).unwrap(),
+        KAC_CHANGELOG.as_bytes()
+    );
     assert_eq!(f.git(&["status", "--porcelain"]), "");
-}
-
-#[test]
-fn a_ready_record_with_an_editable_agents_excess_resumes_with_a_rerun() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
-    let mut state = f.checkpoint("ready");
-    f.save(&mut state);
-    f.writes(json!({agents_path(&f): "short"}));
-    let head = f.head();
-    assert_eq!(f.maintain(), None);
-    assert_eq!(f.worker_runs(), 1);
-    let prompt = f.prompt_of_run(1);
-    assert!(prompt.contains("Remove at least 501 bytes"), "{prompt}");
-    assert_ne!(f.head(), head);
-    assert_eq!(f.state()["phase"], "complete");
-    assert_eq!(agents_tree_size_error(&f.root, "HEAD", &[]), None);
-}
-
-/// ルート 23,500 + 子 8,247 を HEAD に持ち、子は利用者が 7,000 バイトへ縮める変更を未コミットで持つ
-/// （子は編集できない）。作業ツリーの合計は 30,500 だが、commit されるツリーでは子は 8,247 のまま。
-fn uncommitted_shrunk_child_fixture() -> Fixture {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(23_500));
-    f.commit_push_file("apps/hikyaku/AGENTS.md", &"b".repeat(8_247));
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("apps/hikyaku/notes.txt", "change");
-    fs::write(f.root.join("apps/hikyaku/AGENTS.md"), "b".repeat(7_000)).unwrap();
-    f
-}
-
-#[test]
-fn a_non_editable_member_is_counted_at_its_committed_size_and_never_exceeds_in_the_commit() {
-    // 作業ツリーでは 29,900 だが commit されるツリーでは 31,147 になる出力は、commit せず破棄する。
-    let f = uncommitted_shrunk_child_fixture();
-    f.writes(json!({agents_path(&f): "a".repeat(22_900)}));
-    let head = f.head();
-    let message = f.hook("Stop").expect("破棄の通知があるはず");
-    assert!(message.contains("破棄"), "{message}");
-    assert_eq!(f.head(), head, "commit しない");
-    assert_eq!(
-        f.git(&["rev-parse", "HEAD"]),
-        f.git(&["rev-parse", "origin/main"])
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap().len(),
-        23_500
-    );
-    assert_eq!(f.state()["phase"], "complete");
-    // 編集できない子は HEAD の大きさで数え、必要削減量は 1,748 バイト（31,747 - 29,999）になる。
-    let first = f.prompt_of_run(1);
-    assert!(first.contains("Remove at least 1748 bytes"), "{first}");
-    assert!(
-        first.contains("apps/hikyaku/AGENTS.md: 8247 bytes (NOT editable this time)"),
-        "{first}"
-    );
-}
-
-#[test]
-fn a_rerun_that_brings_the_committed_tree_under_the_limit_is_committed() {
-    let f = uncommitted_shrunk_child_fixture();
-    f.writes(json!([
-        {agents_path(&f): "a".repeat(22_900)},
-        {agents_path(&f): "a".repeat(21_000)}
-    ]));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_eq!(f.worker_runs(), 2);
-    assert_ne!(f.head(), head);
-    assert_eq!(
-        agents_tree_size_error(&f.root, "HEAD", &[f.root.join("apps/hikyaku")]),
-        None
-    );
-    assert_eq!(
-        f.git(&["show", "--name-only", "--format=", "HEAD"]),
-        "AGENTS.md\n"
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("apps/hikyaku/AGENTS.md")).unwrap(),
-        "b".repeat(7_000),
-        "利用者の未コミットの変更は触らない"
-    );
-}
-
-#[test]
-fn a_first_run_that_grows_an_existing_excess_still_gets_the_dedicated_reruns() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
-    f.hook("UserPromptSubmit");
-    f.push_change("grow");
-    // 最初の起動は超過を 100 バイト増やす（保守そのもの）。再実行で縮めれば commit まで完了する。
-    f.writes(json!([
-        {agents_path(&f): "a".repeat(30_600)},
-        {agents_path(&f): "short"}
-    ]));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_eq!(f.worker_runs(), 2);
-    assert_ne!(f.head(), head);
-    assert_eq!(agents_tree_size_error(&f.root, "HEAD", &[]), None);
-}
-
-#[test]
-fn agents_reruns_stop_after_three_even_while_the_excess_keeps_shrinking() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(31_000));
-    f.hook("UserPromptSubmit");
-    f.push_change("slow");
-    // スタブへは環境変数で渡す。Linux は 1 つの環境変数を 128 KiB（MAX_ARG_STRLEN）までしか渡せないので、
-    // 起動 4 回分（最初の起動 + 再実行 3 回）の 4 件だけにして、合計を 128 KiB 未満に収める。
-    let sizes: Vec<Value> = [30_500, 30_400, 30_300, 30_200]
-        .iter()
-        .map(|n| json!({agents_path(&f): "a".repeat(*n)}))
-        .collect();
-    f.writes(Value::Array(sizes));
-    let head = f.head();
-    let message = f.hook("Stop").expect("破棄の通知があるはず");
-    assert!(message.contains("破棄"), "{message}");
-    // 最初の起動 + 再実行 3 回。
-    assert_eq!(f.worker_runs(), 4);
-    assert_eq!(f.head(), head);
-    assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap().len(),
-        31_000
-    );
-}
-
-#[test]
-fn a_ready_record_returns_to_the_rerun_only_once() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
-    let mut state = f.checkpoint("ready");
-    state["agents_resumed"] = json!(true);
-    f.save(&mut state);
-    let head = f.head();
-    assert_eq!(f.maintain(), None);
-    assert_eq!(f.worker_runs(), 0, "2 回目の再開では worker を起動しない");
-    assert_eq!(f.head(), head);
-    assert_eq!(f.state()["phase"], "complete");
-}
-
-#[test]
-fn a_personal_override_in_the_chain_is_not_editable_and_the_rest_absorbs_the_excess() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(20_000));
-    f.commit_push_file("apps/x/AGENTS.override.md", &"o".repeat(10_500));
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("apps/x/notes.txt", "change");
-    f.writes(json!({agents_path(&f): "a".repeat(19_000)}));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_ne!(f.head(), head);
-    let first = f.prompt_of_run(1);
-    assert!(
-        first.contains("apps/x/AGENTS.override.md: 10500 bytes (personal override, NOT editable)"),
-        "{first}"
-    );
-    // override は単体の超過として「削れ」とも言わない（階層側と矛盾しない）。
-    assert!(!first.contains("AGENTS.override.md: currently"), "{first}");
-    assert_eq!(
-        agents_tree_size_error(&f.root, "HEAD", &[f.root.join("apps/x")]),
-        None
-    );
-}
-
-#[test]
-fn a_chain_excess_is_measured_at_the_deepest_directory() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(20_000));
-    f.commit_push_file("a/AGENTS.md", &"b".repeat(10_500));
-    f.commit_push_file("a/b/AGENTS.md", &"c".repeat(5_000));
-    f.hook("UserPromptSubmit");
-    f.commit_push_file("a/b/notes.txt", "change");
-    f.writes(json!({agents_path(&f): "a".repeat(14_000)}));
-    let head = f.head();
-    assert_eq!(f.hook("Stop"), None);
-    assert_ne!(f.head(), head);
-    // 浅い `a`（30,500）ではなく、最も深い `a/b`（35,500）の必要削減量で伝える。
-    let first = f.prompt_of_run(1);
-    assert!(first.contains("applied to `a/b`"), "{first}");
-    assert!(first.contains("Remove at least 5501 bytes"), "{first}");
-    assert!(!first.contains("applied to `a`"), "{first}");
 }
 
 #[test]
@@ -6161,39 +5720,6 @@ fn a_timed_out_first_run_restores_a_gitignored_shared_document() {
         "readme"
     );
     assert_eq!(f.state()["phase"], "worker_failed");
-}
-
-#[cfg(windows)]
-#[test]
-fn a_timed_out_resumed_fixup_goes_back_to_the_ready_content() {
-    // ready からの再開（AGENTS の超過を直す追い修正）が期限切れ: 直前の ready の内容へ戻して保守後検査へ進む。
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
-    let mut state = f.checkpoint("ready");
-    fs::write(f.root.join("AGENTS.md"), "a".repeat(30_200)).unwrap();
-    state["after"]["AGENTS.md"] = json!(document_hash(&f.root, "AGENTS.md").unwrap());
-    f.save(&mut state);
-    short_worker_deadline(10);
-    unsafe { env::set_var("HOOK_STUB_SLEEP_AFTER_WRITE", "1:60") };
-    f.writes(json!({agents_path(&f): "short"}));
-    let head = f.head();
-    assert_eq!(f.maintain(), None);
-    assert_eq!(f.written_run(), "1");
-    assert_eq!(f.head(), head);
-    // ready の内容（30,200 バイト）は 30,000 バイト以上なので、保守後検査が破棄して変更前へ戻す。
-    assert_eq!(
-        fs::read_to_string(f.root.join("AGENTS.md")).unwrap().len(),
-        30_500
-    );
-    let state = f.state();
-    assert_eq!(state["phase"], "complete");
-    assert!(
-        state["discarded"]
-            .as_str()
-            .unwrap()
-            .contains("追い修正に残っていた時間"),
-        "{state}"
-    );
 }
 
 #[cfg(not(windows))]
@@ -6773,7 +6299,7 @@ fn changed_and_untracked_merge_files_are_left_alone() {
 }
 
 #[test]
-fn frozen_agents_merge_files_are_not_editable_and_a_note_is_shown() {
+fn a_large_agents_does_not_freeze_the_merge_and_no_note_is_shown() {
     for permission in BOTH {
         let mut config = Config::legacy_all_push();
         config.worker.permission = permission;
@@ -6786,20 +6312,26 @@ fn frozen_agents_merge_files_are_not_editable_and_a_note_is_shown() {
             },
         );
         let f = Fixture::with_config(Some(config));
-        f.commit_push_file("AGENTS.md", &format!("# 規約\n{}", "a".repeat(29_000)));
+        f.commit_push_file("AGENTS.md", &format!("# 規約\n{}", "a".repeat(40_000)));
         f.commit_push_file("docs/agents/a.md", &"b".repeat(2_000));
         f.hook("UserPromptSubmit");
         f.push_change("later");
         let agents = f.root.join("AGENTS.md").to_str().unwrap().to_owned();
-        f.writes(json!([{agents: format!("# 規約\n{}", "c".repeat(29_000))}]));
+        f.writes(json!([{agents: format!("# 規約\n{}", "c".repeat(40_000))}]));
         let reply = f.hook("Stop").unwrap_or_default();
-        assert!(reply.contains("統合していません"), "{permission:?} {reply}");
+        assert!(
+            !reply.contains("統合していません"),
+            "{permission:?} {reply}"
+        );
+        assert!(!f.notes().join("\n").contains("統合していません"));
+        let merging = merging_line(&f);
+        assert!(merging.contains("docs/agents/a.md"), "{merging}");
+        assert!(!merging.contains("do not change these files"), "{merging}");
         let state = f.state();
-        assert!(state["before"].get("docs/agents/a.md").is_none(), "{state}");
-        assert!(f.root.join("docs/agents/a.md").exists());
+        assert!(state["before"].get("docs/agents/a.md").is_some(), "{state}");
         if permission == Permission::Restricted {
             assert!(
-                !f.allowed_rules().iter().any(|r| r.contains("docs/agents")),
+                f.allowed_rules().iter().any(|r| r.contains("docs/agents")),
                 "{:?}",
                 f.allowed_rules()
             );
@@ -6912,51 +6444,18 @@ fn an_agents_file_in_the_agents_merge_dir_is_not_a_merge_file() {
 }
 
 #[test]
-fn a_deleted_agents_file_does_not_make_the_merge_look_frozen() {
-    let mut config = Config::legacy_all_push();
-    config.worker.permission = Permission::Bypass;
-    config.defaults.documents = vec![Document::Agents];
-    config.kinds.insert(
-        "agents".into(),
-        config::KindSettings {
-            allow_split: Some(false),
-            ..Default::default()
-        },
-    );
-    let f = Fixture::with_config(Some(config));
-    f.commit_push_file("AGENTS.md", "# 規約\n[詳細](docs/agents/a.md)\n");
-    f.commit_push_file("docs/agents/a.md", MERGE_BODY);
-    f.commit_push_file("sub/AGENTS.md", "# 子\n");
-    f.hook("UserPromptSubmit");
-    // push で削除された AGENTS.md は `documents` に入るが、実在しないので凍結の判定には入れない。
-    f.git(&["rm", "-q", "sub/AGENTS.md"]);
-    f.git(&["commit", "-m", "remove sub"]);
-    f.git(&["push"]);
-    f.writes(json!([{
-        agents_path(&f): format!("# 規約\n{MERGE_BODY}"),
-        f.root.join("docs/agents/a.md").to_str().unwrap(): "",
-    }]));
-    assert_eq!(f.hook("Stop"), None);
-    let notes = f.notes().join("\n");
-    assert!(!notes.contains("統合していません"), "{notes}");
-    assert!(f.head_files().contains(&"docs/agents/a.md".to_string()));
-    assert!(!f.root.join("docs/agents/a.md").exists());
-}
-
-#[test]
 fn a_deleted_merge_file_is_restored_when_another_hard_violation_discards_the_output() {
     for permission in BOTH {
         let f = Fixture::merge_fixture(permission, |c| {
-            c.defaults.documents = vec![Document::Readme, Document::Agents];
+            c.defaults.documents = vec![Document::Readme, Document::Changelog];
         });
-        f.commit_push_file("AGENTS.md", "# 規約\n");
-        f.push_change("agents");
+        f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+        f.push_change("changelog");
         let head = f.head();
-        let agents = f.root.join("AGENTS.md").to_str().unwrap().to_owned();
         f.writes(json!([{
             f.readme_path(): format!("# 題\n{MERGE_BODY}"),
             f.merge_path("a.md"): "",
-            agents: "x".repeat(31_000),
+            f.changelog_path(): KAC_CHANGELOG.replace("- 初版", "- 初版!"),
         }]));
         f.hook("Stop");
         assert_eq!(f.head(), head, "{permission:?}");
@@ -7126,10 +6625,10 @@ fn hook_budget_postpones_worker() {
 }
 
 #[test]
-fn hook_budget_postpones_a_fix_rerun_without_changing_the_record() {
+fn hook_budget_postpones_a_rerun_of_a_failed_worker_without_changing_the_record() {
     let f = Fixture::with_config(Some(Config::legacy_all_push()));
-    f.commit_push_file("AGENTS.md", &"a".repeat(30_500));
-    let mut state = f.checkpoint("ready");
+    f.commit_push_file("AGENTS.md", "a");
+    let mut state = f.checkpoint("worker_failed");
     f.save(&mut state);
     let record = publication_paths(&f.root).0;
     let before_record = fs::read(&record).unwrap();
@@ -7149,12 +6648,10 @@ fn hook_budget_postpones_a_fix_rerun_without_changing_the_record() {
     assert!(message.contains("worker の起動"), "{message}");
     assert_eq!(fs::read(&record).unwrap(), before_record);
     assert_eq!(f.worker_runs(), 0);
-    // 次の回は、違反だけを直す再実行になる（再実行の記録 `agents_resumed` はこのとき付く）。
+    // 次の回（締め切りに余裕あり）は、worker を起動して完了する。
     f.writes(json!({agents_path(&f): "short"}));
     assert_eq!(f.maintain_with(Permission::Bypass), None);
     assert_eq!(f.worker_runs(), 1);
-    let first = f.prompt_of_run(1);
-    assert!(first.contains("Remove at least"), "{first}");
     assert_eq!(f.state()["phase"], "complete");
 }
 

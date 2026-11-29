@@ -491,6 +491,9 @@ pub struct KindForm {
     pub instructions: String,
     pub required_headings: String,
     pub split_dir: String,
+    /// 文字数・バイト数の上限（空欄は上限なし）。
+    pub max_chars: String,
+    pub max_bytes: String,
     /// 分割を許すか（設定の値、無ければ種類の既定）。
     pub allow_split: bool,
     pub timing_when: Vec<Choice>,
@@ -504,6 +507,7 @@ pub struct KindForm {
     pub cl_backfill_max_commits: String,
     /// 空欄（既定に従う）の入力欄に出す既定値の説明（値は入れない）。
     pub ph_none: String,
+    pub ph_no_limit: String,
     pub ph_split_dir: String,
     pub ph_min_interval: String,
     pub ph_template_file: String,

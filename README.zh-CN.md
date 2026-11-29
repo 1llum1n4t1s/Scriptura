@@ -133,7 +133,7 @@ paused = false
 | `guidance` | 该文档的用途（自定义种类必填，最长 1000 个字符）。内置种类不可写。 |
 | `create_if_missing` | 对象不存在时是否允许创建（内置种类为 true，自定义种类为 false）。为 false 时，对象在不存在期间既不会出现在允许路径中，也不会出现在提示词中。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`。见下文。 |
-| `max_chars` / `max_bytes` | 对文档的限制（字符数和字节数）。两者都指定时两者都生效。`agents` 的 `max_bytes` 只能设为 29,999 以下。 设置 `[defaults]` 中的 `max_chars` / `max_bytes`（“常规”界面）后，除 CHANGELOG 外的所有文档使用相同上限，并优先于此处按类型设置的值；界面不再编辑按类型的值。 |
+| `max_chars` / `max_bytes` | 对文档的限制（字符数和字节数）。两者都指定时两者都生效。没有该键即不设上限，AGENTS 也一样。新建的 `config.toml` 会在 `[kinds.agents]` 和 `[kinds.design]` 中写入 `max_chars = 3000`，管理界面中新建的自定义类型初始值也是 3000（已有配置保持其写明的值）。 设置 `[defaults]` 中的 `max_chars` / `max_bytes`（“常规”界面）后，除 CHANGELOG 外的所有文档使用相同上限，并优先于此处按类型设置的值。管理界面的类型编辑页中，除 CHANGELOG 外的类型有最大字符数和最大字节数输入框，留空保存会删除该键，即不设上限。 |
 | `allow_split` | 是否允许把父文档中的细节移入拆分目录。默认仅 `readme` 为关，`agents`、`design` 和自定义类型为开；不能用于 `changelog`。写了此键的设置无法被 1.0.21 及更早版本读取。 |
 | `split_dir` | 可将超出上限的细节移入的目录（默认 `docs/<id>`；仅对 `allow_split` 为开且设置了 `max_chars` / `max_bytes` 的类型有效；不能用于 `changelog`）。每个文件一个主题，最多 20 个。 |
 | `instructions` | 追加的编辑指示（最长 2000 个字符）。与 `[defaults] instructions`（所有种类共用）分为两级，仅放入提示词末尾的“来自用户设置”部分。它们不能改变对象路径、安全规则，以及 commit 和 push 的处理方式。 |
@@ -142,13 +142,13 @@ paused = false
 | `timing` | 运行时机。见下文。 |
 | `changelog` | CHANGELOG 的设置（仅限 `changelog` 种类）。见下文。 |
 
-对于 `allow_split` 为关的类型，如果已经存在拆分文件（所设的 `split_dir`，否则为 `docs/<id>` 正下方已跟踪的 `*.md`），下次维护会把它们合并回父文档并删除拆分文件。AGENTS 若预计合并后无法容纳在 30,000 字节内，则不合并，只发出通知。README 默认不再拆分；已拆分到 `docs/readme` 的 README 会在下次维护时合并。要继续拆分，请在 `[kinds.readme]` 中写 `allow_split = true`。管理界面的类型编辑页有“允许拆分”复选框，`docs list --json` / `docs show --json` 会输出 `allowSplit`。
+对于 `allow_split` 为关的类型，如果已经存在拆分文件（所设的 `split_dir`，否则为 `docs/<id>` 正下方已跟踪的 `*.md`），下次维护会把它们合并回父文档并删除拆分文件。AGENTS 即使合并后很大也会合并。README 默认不再拆分；已拆分到 `docs/readme` 的 README 会在下次维护时合并。要继续拆分，请在 `[kinds.readme]` 中写 `allow_split = true`。管理界面的类型编辑页有“允许拆分”复选框，`docs list --json` / `docs show --json` 会输出 `allowSplit`。
 
 **模板**只能指定设置文件夹下的 `templates/<name>.md`（不允许使用仓库内的文件和任意绝对路径；对于 CHANGELOG，`builtin` 是内置的 Keep a Changelog 模板）。运行时会检查该文件：必须是普通文件（不是链接）、不超过 16 KiB、为 UTF-8、不含换行和制表符以外的控制字符、不含 `<<<`，并且位于仓库之外；只要有一项检查不通过，就不会启动 worker，也不会推进已处理位置，并跳过本次运行（修复文件后，下次会进行处理）。模板在新建文档时用作结构；对于已有文档，以现有结构为准。
 
 ### 维护后的检查
 
-上限（`max_chars` / `max_bytes`）、`required_headings`、AGENTS 小于 30,000 字节，以及已发布 CHANGELOG 条目的不变性，无论 worker 的权限模式（`restricted` / `bypass`）如何，都由 Rust 检查。上限或必需标题仍然违规时，会在同一次 hook 内重新运行 worker（最多 2 次）只修复这些违规；仍未解决则带警告 commit 并 push（警告会出现在 hook 提示、`run-now --json` 的 `warnings` 和历史中）。若 AGENTS 仍不小于 30,000 字节，或已发布的 CHANGELOG 条目被改动，则丢弃 worker 的输出并在不 commit 的情况下完成维护。
+上限（`max_chars` / `max_bytes`）、`required_headings` 以及已发布 CHANGELOG 条目的不变性，无论 worker 的权限模式（`restricted` / `bypass`）如何，都由 Rust 检查。上限或必需标题仍然违规时，会在同一次 hook 内重新运行 worker（最多 2 次）只修复这些违规；仍未解决则带警告 commit 并 push（警告会出现在 hook 提示、`run-now --json` 的 `warnings` 和历史中）。若已发布的 CHANGELOG 条目被改动，则丢弃 worker 的输出并在不 commit 的情况下完成维护。
 
 ### 时机（`[kinds.<id>.timing]`）
 

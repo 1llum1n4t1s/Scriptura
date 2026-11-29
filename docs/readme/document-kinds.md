@@ -16,7 +16,7 @@ Each kind can set targets, purpose, template, limits, splitting, extra instructi
 
 ### Post-maintenance checks
 
-Rust checks limits, headings, AGENTS under 30,000 bytes, and released CHANGELOG immutability in every mode. Limit or heading violations trigger up to two reruns, then commit and push with a warning. An AGENTS over 30,000 bytes or a changed released CHANGELOG entry discards the output without committing.
+Rust checks limits, headings, and released CHANGELOG immutability in every mode. The only limits are the `max_chars` / `max_bytes` you set; a kind with none has no limit, `agents` included (there is no hidden built-in size check). Limit or heading violations trigger up to two reruns, then commit and push with a warning. A changed released CHANGELOG entry discards the output without committing.
 
 ### Timing (`[kinds.<id>.timing]`)
 

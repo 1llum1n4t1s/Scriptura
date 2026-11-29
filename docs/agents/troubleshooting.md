@@ -1,7 +1,6 @@
 # 中断・期限切れからの復旧
 
 - **worker の期限切れ**: `process::capture` の `ErrorKind::TimedOut` は、終了・回収・pipe の読み切り・job の空きをすべて確認できたときだけで、これを確認できたタイムアウト（`WorkerFailure.confirmed`）とする（非 Windows の managed 実行は確認できたと扱わない）。
-  - 追い修正中・ready からの再開（`resume_fix`）: 直前の起動の終了時点のチェックポイント（`state["after"]` のハッシュと一致したもの）へ、終了確認直後のハッシュと一致する許可パスだけを戻し（新規ファイルは削除）、保守後検査へ進む（ソフト違反は `timeout_note` つきで commit・push）。戻せないパスがあれば `maint.timeout_not_restored` で止める。
   - 最初の起動: 範囲外検査と `after` の記録のあと、変更前の生バイト列を `restore_checkpoint` で戻す（持てなければ `discard_outputs`）。戻せたパスだけ `after` を `before` に揃え、戻せなかったパスは `maint.timeout_restored_kept` に挙げる（利用者の変更として扱い、編集されていれば run-now は `changed_after_record` で止まる）。`worker_failed`（`worker_timed_out`）にする。
   - 確認できないタイムアウト: 何も戻さず `maint.timeout_stopped`。phase は `worker_running` のまま `worker_timed_out` だけ保存し、次は `worker_quiescence_error` を通ってから中断復旧する。
   - 同じ HEAD では hook は再起動せず、新しい push か run-now（force）で再試行する。

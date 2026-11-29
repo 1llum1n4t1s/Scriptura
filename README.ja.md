@@ -133,7 +133,7 @@ paused = false
 | `guidance` | 何を書く文書か（カスタムは必須・1000 字以内）。組み込みには書けません。 |
 | `create_if_missing` | 対象が無いとき新規作成してよいか（組み込みは true、カスタムは false）。false なら、対象が無い間は許可パスにもプロンプトにも出しません。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<名前>.md"`。後述。 |
-| `max_chars` / `max_bytes` | 文書の上限（文字数・バイト数）。両方書けば両方適用します。`agents` の `max_bytes` は 29,999 以下にすることだけできます。 `[defaults]` の `max_chars` / `max_bytes`（「設定 › 文書」の共通設定）を設定すると、CHANGELOG を除くすべての文書に同じ上限を適用し、この種類ごとの値より優先します。画面では種類ごとの値は編集しません。 |
+| `max_chars` / `max_bytes` | 文書の上限（文字数・バイト数）。両方書けば両方適用します。キーが無ければ上限なしで、AGENTS も同じです。新しく作る `config.toml` には `[kinds.agents]`・`[kinds.design]` に `max_chars = 3000` を書き、管理画面で新しく作るカスタム種類の初期値も 3000 です（既存の設定は書かれている値のまま）。 `[defaults]` の `max_chars` / `max_bytes`（「設定 › 文書」の共通設定）を設定すると、CHANGELOG を除くすべての文書に同じ上限を適用し、この種類ごとの値より優先します。管理画面の種類の編集画面には、CHANGELOG 以外の種類に最大文字数・最大バイト数の欄があり、空欄で保存するとキーを消して上限なしになります。 |
 | `allow_split` | 親文書から詳細を分割先へ移すことを許すか。既定は `readme` だけ OFF、`agents`・`design`・カスタム種類は ON です。`changelog` には使えません。このキーを書いた設定は 1.0.21 以前では読めません。 |
 | `split_dir` | 上限を超える詳細を移してよいフォルダー（既定は `docs/<id>`。`allow_split` が ON で、`max_chars` / `max_bytes` を設定した種類だけ。`changelog` には使えません）。1 ファイル 1 話題で 20 件までです。 |
 | `instructions` | 追加の編集指示（2000 字以内）。`[defaults] instructions`（全種類共通）と 2 段で、プロンプト末尾の「利用者設定由来」の枠にだけ入ります。対象パス・安全規則・commit と push の扱いは変えられません。 |
@@ -142,13 +142,13 @@ paused = false
 | `timing` | 実行タイミング。後述。 |
 | `changelog` | CHANGELOG の設定（`changelog` 種類だけ）。後述。 |
 
-`allow_split` が OFF の種類で、すでに分割ファイル（明示した `split_dir`、無ければ `docs/<id>` 直下の追跡済みの `*.md`）があれば、次の保守で親文書へ統合して分割ファイルを削除します。AGENTS は、統合すると 30,000 バイトに収まらない見込みのときは統合せず、通知します。README は既定で分割しないため、`docs/readme` へ分割済みの README は次の保守で統合されます。分割を続けるときは `[kinds.readme]` に `allow_split = true` を書いてください。管理画面の種類の編集画面には「分割を許可」のチェックがあり、`docs list --json` / `docs show --json` は `allowSplit` を出します。
+`allow_split` が OFF の種類で、すでに分割ファイル（明示した `split_dir`、無ければ `docs/<id>` 直下の追跡済みの `*.md`）があれば、次の保守で親文書へ統合して分割ファイルを削除します。AGENTS も、大きくても統合します。README は既定で分割しないため、`docs/readme` へ分割済みの README は次の保守で統合されます。分割を続けるときは `[kinds.readme]` に `allow_split = true` を書いてください。管理画面の種類の編集画面には「分割を許可」のチェックがあり、`docs list --json` / `docs show --json` は `allowSplit` を出します。
 
 **テンプレート**は設定フォルダー配下の `templates/<名前>.md` だけを指定できます（リポジトリ内のファイルや任意の絶対パスは不可。CHANGELOG の `builtin` は Keep a Changelog 形式の埋め込みテンプレート）。実行時に、リンクでない通常ファイル・16 KiB 以内・UTF-8・改行とタブ以外の制御文字なし・`<<<` を含まない・リポジトリの外、を検査し、1 つでも満たさなければ worker を起動せず、処理済み位置も進めずに見送ります（ファイルを直すと次回処理します）。テンプレートは新規作成のときの構成として使い、既存の文書では既存の構成を優先します。
 
 ### 保守後の検査
 
-上限（`max_chars` / `max_bytes`）・`required_headings`・AGENTS が 30,000 バイト未満であること・リリース済みの CHANGELOG エントリの不変は、worker の権限モード（`restricted` / `bypass`）に関係なく Rust が検査します。上限・必須見出しが残って違反しているときは、同じ hook の中で違反だけを直す worker の再実行を最大 2 回行い、それでも残れば警告つきで commit・push します（警告は hook の通知、`run-now --json` の `warnings`、履歴に出ます）。AGENTS が 30,000 バイト以上のまま、またはリリース済みの CHANGELOG エントリを変えたときは、worker の出力を破棄して commit せずに完了します。
+上限（`max_chars` / `max_bytes`）・`required_headings`・リリース済みの CHANGELOG エントリの不変は、worker の権限モード（`restricted` / `bypass`）に関係なく Rust が検査します。上限・必須見出しが残って違反しているときは、同じ hook の中で違反だけを直す worker の再実行を最大 2 回行い、それでも残れば警告つきで commit・push します（警告は hook の通知、`run-now --json` の `warnings`、履歴に出ます）。リリース済みの CHANGELOG エントリを変えたときは、worker の出力を破棄して commit せずに完了します。
 
 ### タイミング（`[kinds.<id>.timing]`）
 

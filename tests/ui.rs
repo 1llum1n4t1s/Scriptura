@@ -1155,25 +1155,47 @@ async fn run_now_always_confirms_and_runs_as_a_background_job() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kind_form_shows_builtin_defaults_as_placeholders_without_saving_them() {
     let fx = Fx::new().await;
-    // 上限は全体設定（全般）の項目で、種類ごとの画面には出ない。
+    // 設定ファイルが無いときの画面は、新しく書く設定（AGENTS・DESIGN は 3000 文字）を見せる。
+    // CHANGELOG の画面には上限の欄が無い。
     let agents = fx.get("/settings/documents/agents").await;
     assert_eq!(agents.status, StatusCode::OK);
     assert!(
-        !agents.body.contains(r#"name="max_bytes""#),
+        agents
+            .body
+            .contains(r#"name="max_chars" inputmode="numeric" value="3000""#),
+        "{}",
+        agents.body
+    );
+    assert!(
+        agents
+            .body
+            .contains(r#"name="max_bytes" inputmode="numeric" value="" placeholder="上限なし""#),
         "{}",
         agents.body
     );
     let design = fx.get("/settings/documents/design").await;
     assert!(
-        !design.body.contains(r#"name="max_chars""#),
+        design
+            .body
+            .contains(r#"name="max_chars" inputmode="numeric" value="3000""#),
         "{}",
         design.body
     );
+    let readme = fx.get("/settings/documents/readme").await;
+    assert!(
+        readme
+            .body
+            .contains(r#"name="max_chars" inputmode="numeric" value="" placeholder="上限なし""#),
+        "{}",
+        readme.body
+    );
+    let log = fx.get("/settings/documents/changelog").await;
+    assert!(!log.body.contains(r#"name="max_chars""#), "{}", log.body);
     let common = fx.get("/settings/documents").await;
     assert!(
-        common.body.contains(
-            r#"name="max_bytes" inputmode="numeric" value="" placeholder="上限なし（既定）""#
-        ),
+        common
+            .body
+            .contains(r#"name="max_bytes" inputmode="numeric" value="" placeholder="上限なし""#),
         "{}",
         common.body
     );
@@ -1216,20 +1238,29 @@ async fn kind_form_shows_builtin_defaults_as_placeholders_without_saving_them() 
     // 既定と同じ値は未設定として保存する: 既定のまま保存しても設定には何も書かれない。
     let rev = fx.revision();
     let r = fx
-        .post("/settings/documents/agents", &[("revision", &rev)])
+        .post(
+            "/settings/documents/agents",
+            &[("revision", &rev), ("limits_field", "1")],
+        )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(fx.config().kinds.is_empty());
+    // 上限の欄を空にした AGENTS は定義ごと消える（上限なし）。DESIGN の 3000 は初期の設定として残る。
+    let only_design = |fx: &Fx| {
+        let kinds = fx.config().kinds;
+        assert_eq!(kinds.keys().collect::<Vec<_>>(), ["design"]);
+        assert_eq!(kinds["design"].max_chars, Some(3000));
+    };
+    only_design(&fx);
     let design = fx.get("/settings/documents/design").await;
     let r = fx.submit(&design.body, "/settings/documents/design").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(fx.config().kinds.is_empty());
+    only_design(&fx);
     let changelog = fx.get("/settings/documents/changelog").await;
     let r = fx
         .submit(&changelog.body, "/settings/documents/changelog")
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(fx.config().kinds.is_empty());
+    only_design(&fx);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1252,7 +1283,8 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
     assert_eq!(k.required_headings, vec!["## 概要", "## 構成"]);
     // 変更済みの種類だけ、一覧の名前の横にタグが付く。
     let list = fx.get("/settings/documents").await.body;
-    assert_eq!(list.matches("変更あり").count(), 1, "{list}");
+    // 初期の設定の DESIGN（3000 文字）にも付く。
+    assert_eq!(list.matches("変更あり").count(), 2, "{list}");
     let page = fx.get("/settings/documents/agents").await;
     assert!(!page.body.contains("<script>alert"));
     // askama の自動エスケープ（数値参照）を通っている。
@@ -1274,12 +1306,16 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(fx.revision(), rev);
-    // 全項目を空にすると定義ごと消える。
+    // 全項目を空にすると定義ごと消える（上限の空欄は上限なし）。DESIGN の 3000 は残る。
     let r = fx
-        .post("/settings/documents/agents", &[("revision", &rev)])
+        .post(
+            "/settings/documents/agents",
+            &[("revision", &rev), ("limits_field", "1")],
+        )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert!(fx.config().kinds.is_empty());
+    assert!(!fx.config().kinds.contains_key("agents"));
+    assert_eq!(fx.config().kinds["design"].max_chars, Some(3000));
     // カスタム種類の追加は対象パスの追加なので二段階確認。
     let rev = fx.revision();
     let pairs = [
@@ -1586,7 +1622,8 @@ async fn saving_defaults_without_a_config_file_records_no_overrides() {
     }
     let c = fx.config();
     let defaults = Config::default();
-    assert!(c.kinds.is_empty());
+    // 新しく作る設定には AGENTS・DESIGN の 3000 文字だけが入る（README・CHANGELOG には書かない）。
+    assert_eq!(c.kinds, Config::initial().kinds);
     assert_eq!(c.defaults, defaults.defaults);
     assert_eq!(c.enrollment.policy, Policy::Explicit);
     assert!(c.enrollment.owners.is_empty());
@@ -1634,7 +1671,8 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     assert_eq!(form.matches(r#"type="submit""#).count(), 1);
     // 種類の一覧に「設定」の列は無い。変更済みの種類だけ、名前の横にタグが付く。
     assert!(!page.body.contains("<th>設定</th>"));
-    assert!(!page.body.contains("変更あり"));
+    // 設定ファイルが無いときは、新しく書く 3000 文字の上限を持つ AGENTS・DESIGN だけに付く。
+    assert_eq!(page.body.matches("変更あり").count(), 2, "{}", page.body);
     // 保存（版の照合つき）。CHANGELOG はオプトインで、ここで既定の対象にできる。
     let rev = fx.revision();
     let r = fx
@@ -3826,13 +3864,100 @@ async fn global_limits_apply_to_every_kind_except_changelog() {
     };
     assert_eq!(resolve("readme").max_chars, Some(3000));
     assert_eq!(resolve("design").max_bytes, Some(40000));
-    // AGENTS のバイト数は 30,000 未満へ丸める。
-    assert_eq!(
-        resolve("agents").max_bytes,
-        Some(scriptura::kinds::AGENTS_MAX_BYTES)
-    );
+    // AGENTS のバイト数も丸めず、設定した値のまま使う。
+    assert_eq!(resolve("agents").max_bytes, Some(40000));
     // CHANGELOG は対象外。
     assert_eq!(resolve("changelog").max_chars, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kind_limits_are_saved_cleared_and_new_kinds_start_at_3000() {
+    let fx = Fx::new().await;
+    // 新しいカスタム種類の入力欄は 3000 文字から始まる。
+    let page = fx.get("/settings/documents/new").await;
+    assert!(
+        page.body
+            .contains(r#"name="max_chars" inputmode="numeric" value="3000""#),
+        "{}",
+        page.body
+    );
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/readme",
+            &[
+                ("revision", rev.as_str()),
+                ("limits_field", "1"),
+                ("max_chars", "2000"),
+                ("max_bytes", "50000"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let k = fx.config().kinds["readme"].clone();
+    assert_eq!((k.max_chars, k.max_bytes), (Some(2000), Some(50000)));
+    // 不正な値は保存しない。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/readme",
+            &[
+                ("revision", rev.as_str()),
+                ("limits_field", "1"),
+                ("max_chars", "abc"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(fx.revision(), rev);
+    // 目印の無い POST（古い画面など）は既存の上限を保つ。
+    let r = fx
+        .post("/settings/documents/readme", &[("revision", rev.as_str())])
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let k = fx.config().kinds["readme"].clone();
+    assert_eq!((k.max_chars, k.max_bytes), (Some(2000), Some(50000)));
+    // 目印つきの空欄で保存すると上限なしに戻る（古い値を引き継がない）。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/readme",
+            &[("revision", rev.as_str()), ("limits_field", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(!fx.config().kinds.contains_key("readme"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changelog_limits_survive_saving_from_the_screen() {
+    let fx = Fx::new().await;
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents",
+            &[
+                ("revision", rev.as_str()),
+                ("documents", "AGENTS.md"),
+                ("max_chars", "3000"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // 設定ファイルに手で書かれた CHANGELOG の上限は、画面からの保存で消えない。
+    let mut text = fs::read_to_string(&fx.store.config_file).unwrap();
+    text.push_str("\n[kinds.changelog]\nmax_chars = 9000\n");
+    fs::write(&fx.store.config_file, text).unwrap();
+    assert_eq!(fx.config().kinds["changelog"].max_chars, Some(9000));
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/settings/documents/changelog",
+            &[("revision", rev.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().kinds["changelog"].max_chars, Some(9000));
 }
 
 // ---------------------------------------------------------------------------

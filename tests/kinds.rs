@@ -263,20 +263,17 @@ fn instructions_length_and_characters() {
 }
 
 #[test]
-fn size_limits_and_agents_max_bytes() {
+fn size_limits_and_agents_accept_any_max_bytes() {
     ok("[kinds.readme]\nallow_split = true\nmax_chars = 40000\nmax_bytes = 100000\n");
     assert!(invalid("[kinds.readme]\nallow_split = true\nmax_chars = 0\n").contains("max_chars"));
     assert!(invalid("[kinds.readme]\nmax_bytes = 0\n").contains("max_bytes"));
     assert!(invalid("[kinds.readme]\nmax_bytes = -1\n").contains("kinds"));
-    // AGENTS は max_bytes を 29,999 以下に下げることだけ可（30,000 以上にできない）。
-    ok("[kinds.agents]\nmax_bytes = 29999\n");
+    // 上限は利用者が設定した値だけ。AGENTS も 30,000 以上を指定できる。
     ok("[kinds.agents]\nmax_bytes = 20000\n");
-    for over in [30000, 100000] {
-        let r = invalid(&format!("[kinds.agents]\nmax_bytes = {over}\n"));
-        assert!(r.contains("max_bytes"), "{r}");
-    }
-    // 他の種類は 30,000 以上でもよい。
-    ok("[kinds.design]\nmax_bytes = 30000\n");
+    let old_cap = 30 * 1000;
+    ok(&format!("[kinds.agents]\nmax_bytes = {old_cap}\n"));
+    ok("[kinds.agents]\nmax_bytes = 100000\n");
+    ok(&format!("[kinds.design]\nmax_bytes = {old_cap}\n"));
 }
 
 #[test]
@@ -693,27 +690,23 @@ fn plan_documents_follows_kind_data_and_existence() {
 }
 
 #[test]
-fn builtin_kinds_keep_the_legacy_fallback_and_size_only_candidates() {
+fn builtin_kinds_keep_the_legacy_fallback_candidates() {
     let root = runtime_dir("builtin");
     let kinds = resolve("", "\"AGENTS.md\", \"DESIGN.md\", \"README.md\"");
     let scope = Scope {
         agents: vec![root.join("AGENTS.md")],
-        size_only: vec![root.join("sub/AGENTS.md")],
         ..Scope::default()
     };
-    // 従来どおり: 欠落している DESIGN・README は既定の作成先を許可し、AGENTS はサイズ検証候補も入る。
+    // 従来どおり: 欠落している DESIGN・README は既定の作成先を許可する。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
-    assert_eq!(
-        plan,
-        ["AGENTS.md", "sub/AGENTS.md", "DESIGN.md", "README.md"]
-    );
+    assert_eq!(plan, ["AGENTS.md", "DESIGN.md", "README.md"]);
     // 組み込みでも create_if_missing=false なら対象が無い間は出ない。
     let kinds = resolve(
         "[kinds.design]\ncreate_if_missing = false\n",
         "\"AGENTS.md\", \"DESIGN.md\"",
     );
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
-    assert_eq!(plan, ["AGENTS.md", "sub/AGENTS.md"]);
+    assert_eq!(plan, ["AGENTS.md"]);
 }
 
 #[test]
@@ -1597,7 +1590,7 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
     let found = kinds::check_documents(&root, &agents, &agents_files);
     assert_eq!(missing(found.clone()), ["sub/AGENTS.md:docs/agents/c.md"]);
     // 追い修正の文は、宛先（入れ子の AGENTS.md）からの相対パスを示す。リポジトリ基準の例は出さない。
-    let prompt = kinds::fixup_prompt(&agents, &found, &[], &agents_files, &[]);
+    let prompt = kinds::fixup_prompt(&agents, &found, &agents_files, &[]);
     assert!(
         prompt.contains("`../docs/agents/c.md`")
             && prompt.contains("Before changing X, read ../docs/agents/c.md"),
@@ -1618,7 +1611,6 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
             path: "README.md".into(),
             file: "docs/readme/beta.md".into(),
         }],
-        &[],
         &files,
         &[],
     );
@@ -1745,19 +1737,13 @@ fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
             heading: "## 概要".into(),
         },
     ];
-    let agents = vec![kinds::AgentsOver {
-        path: "AGENTS.md".into(),
-        size: 31_000,
-        members: Vec::new(),
-        required_cut: 1_001,
-    }];
     let allowed = vec!["README.md".to_string(), "docs/readme/a.md".to_string()];
     // 許可が残っている分割先は件数と命名の規則を、残りの無い分割先は作らないことを示す。
     let split = vec![
         ("docs/readme".to_string(), 3),
         ("docs/design".to_string(), 0),
     ];
-    let prompt = kinds::fixup_prompt(&kinds, &violations, &agents, &allowed, &split);
+    let prompt = kinds::fixup_prompt(&kinds, &violations, &allowed, &split);
     for needle in [
         "create at most 3 new files directly under `docs/readme/`",
         "Do not create new files in `docs/design/` this time",
@@ -1766,14 +1752,12 @@ fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
         assert!(prompt.contains(needle), "{needle}\n{prompt}");
     }
     assert_eq!(prompt.matches("Name each new file yourself").count(), 1);
-    let prompt = kinds::fixup_prompt(&kinds, &violations, &agents, &allowed, &[]);
+    let prompt = kinds::fixup_prompt(&kinds, &violations, &allowed, &[]);
     assert!(!prompt.contains("new files directly under"), "{prompt}");
     for needle in [
         "README.md: currently 1500 characters, but at most 1000",
         "Remove at least 500 characters; aim for at most 900 characters",
         "the required heading \"## 概要\" is missing",
-        "AGENTS.md: currently 31000 bytes",
-        "Remove at least 1001 bytes; aim for at most 26999 bytes",
         "Fix only these violations and do not redo the rest of the maintenance",
         "files under `docs/readme/`",
         "[\"README.md\",\"docs/readme/a.md\"]",
@@ -1790,79 +1774,11 @@ fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
             count: 200,
             max: 100,
         }],
-        &[],
         &["CHANGELOG.md".to_string()],
         &[],
     );
     assert!(prompt.contains("Only the Unreleased section"), "{prompt}");
     assert!(!prompt.contains("files under"), "{prompt}");
-}
-
-#[test]
-fn chain_fixup_prompt_lists_members_sizes_editability_and_the_required_cut() {
-    let file = |path: &str, size: u64, is_override: bool, editable: bool| kinds::AgentsFile {
-        path: path.into(),
-        size,
-        is_override,
-        editable,
-    };
-    let over = kinds::AgentsOver {
-        path: "apps/hikyaku".into(),
-        size: 30_639,
-        members: vec![
-            file("AGENTS.md", 22_392, false, true),
-            file("apps/hikyaku/AGENTS.md", 8_247, false, true),
-        ],
-        required_cut: 640,
-    };
-    assert!(over.is_absorbable());
-    let allowed = vec![
-        "AGENTS.md".to_string(),
-        "apps/hikyaku/AGENTS.md".to_string(),
-    ];
-    let prompt = kinds::fixup_prompt(&[], &[], std::slice::from_ref(&over), &allowed, &[]);
-    for needle in [
-        "applied to `apps/hikyaku`",
-        "total 30639 bytes",
-        "Remove at least 640 bytes in total",
-        "about 3640 bytes so the total is at most 26999 bytes",
-        "- AGENTS.md: 22392 bytes (editable)",
-        "- apps/hikyaku/AGENTS.md: 8247 bytes (editable)",
-        "DESIGN.md",
-    ] {
-        assert!(prompt.contains(needle), "{needle}\n{prompt}");
-    }
-    // 編集できない構成ファイルは明示し、編集できる分で吸収できなければ再実行の対象にしない。
-    let locked = kinds::AgentsOver {
-        members: vec![
-            file("AGENTS.md", 22_392, false, false),
-            file("apps/hikyaku/AGENTS.md", 8_247, false, true),
-        ],
-        required_cut: 8_247,
-        ..over.clone()
-    };
-    assert!(!locked.is_absorbable());
-    let prompt = kinds::fixup_prompt(
-        &[],
-        &[],
-        &[kinds::AgentsOver {
-            required_cut: 640,
-            ..locked
-        }],
-        &allowed,
-        &[],
-    );
-    assert!(
-        prompt.contains("- AGENTS.md: 22392 bytes (NOT editable this time)"),
-        "{prompt}"
-    );
-    // 保守の開始時点の追記は、既存の超過が無ければ空（従来のプロンプトを変えない）。
-    assert_eq!(kinds::agents_required_note(&[]), "");
-    let note = kinds::agents_required_note(&[over]);
-    assert!(
-        note.contains("ALREADY exceed") && note.contains("640 bytes"),
-        "{note}"
-    );
 }
 
 #[test]
@@ -2068,56 +1984,6 @@ fn merging_kinds_offer_their_old_split_files_and_explain_the_merge() {
 }
 
 #[test]
-fn agents_merge_is_frozen_when_the_total_would_reach_the_limit() {
-    let root = split_repo("merge-agents");
-    write(&root, "AGENTS.md", "# A\n");
-    write(&root, "docs/agents/rules.md", &"x".repeat(29_000));
-    commit_all(&root);
-    let kinds = resolve("[kinds.agents]\nallow_split = false\n", "\"AGENTS.md\"");
-    assert_eq!(kinds[0].merge_dir.as_deref(), Some("docs/agents"));
-    let scope = Scope {
-        agents: vec![root.join("AGENTS.md")],
-        ..Scope::default()
-    };
-    // 合計が 29,999 バイト以下なら統合元を候補にする。
-    assert_eq!(
-        kinds::split_candidates(&root, &scope, &kinds[0]),
-        ["docs/agents/rules.md"]
-    );
-    assert!(kinds::merge_frozen(&root, &scope, &kinds[0]).is_empty());
-    // 超える見込みなら凍結し、候補・許可パスから外して「今回は変更しない」と伝える。
-    write(&root, "AGENTS.md", &format!("# A\n{}", "y".repeat(1_000)));
-    assert!(kinds::split_candidates(&root, &scope, &kinds[0]).is_empty());
-    assert_eq!(
-        kinds::merge_frozen(&root, &scope, &kinds[0]),
-        ["docs/agents/rules.md"]
-    );
-    assert_eq!(
-        rel(&root, &plan_documents(&root, &scope, &kinds, &[])),
-        ["AGENTS.md"]
-    );
-    let active: Vec<&ResolvedKind> = kinds.iter().collect();
-    let frame = settings_frame(&root, &scope, &active, &[]);
-    assert!(
-        frame.contains("docs/agents/rules.md")
-            && frame.contains("do not change these files this time"),
-        "{frame}"
-    );
-    assert!(!frame.contains("Merge only files"), "{frame}");
-    // 大きさを測れない AGENTS があるときも凍結する（fail-closed）。
-    write(&root, "AGENTS.md", "# A\n");
-    let unmeasured = Scope {
-        agents: vec![root.join("AGENTS.md"), root.join("sub/AGENTS.md")],
-        ..Scope::default()
-    };
-    assert!(kinds::split_candidates(&root, &unmeasured, &kinds[0]).is_empty());
-    assert_eq!(
-        kinds::merge_frozen(&root, &unmeasured, &kinds[0]),
-        ["docs/agents/rules.md"]
-    );
-}
-
-#[test]
 fn merged_files_must_be_emptied_and_their_links_removed() {
     let root = git_repo("merge-check");
     write(
@@ -2162,7 +2028,7 @@ fn merged_files_must_be_emptied_and_their_links_removed() {
     );
     assert!(found[0].message().contains("docs/readme/usage.md"));
     assert!(found[1].message().contains("docs/readme/gone.md"));
-    let prompt = kinds::fixup_prompt(&kinds, &found, &[], &files, &[]);
+    let prompt = kinds::fixup_prompt(&kinds, &found, &files, &[]);
     for needle in [
         "- docs/readme/usage.md: splitting is turned off for this kind",
         "Move its content into README.md",
@@ -2271,7 +2137,7 @@ fn fixup_prompt_tells_kinds_without_a_split_dir_to_condense_in_place() {
         max: 10,
     }];
     let allowed = vec!["README.md".to_string()];
-    let prompt = kinds::fixup_prompt(&kinds, &violations, &[], &allowed, &[]);
+    let prompt = kinds::fixup_prompt(&kinds, &violations, &allowed, &[]);
     assert!(
         prompt.contains("is not split into other files: condense it within the document"),
         "{prompt}"

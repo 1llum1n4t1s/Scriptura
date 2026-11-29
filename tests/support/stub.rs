@@ -268,10 +268,6 @@ fn main() {
             .unwrap();
         }
         std::process::exit(status.code().unwrap_or(1));
-    } else if role == "filter" {
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input).unwrap();
-        print!("{}", "x".repeat(30000));
     } else {
         eprintln!("unsupported fixture role {role}");
         std::process::exit(2)

@@ -126,7 +126,8 @@ fn update_creates_saves_and_reports_revisions() {
     // 無い状態から作る（期待する版 missing と一致）。退避は無い。
     let u = config::update_in(&s, Some(&Revision::missing()), |c, existed| {
         assert!(!existed);
-        assert_eq!(*c, Config::default());
+        // ファイルが無いところへ書くときだけ、AGENTS・DESIGN の 3000 文字を入れる。
+        assert_eq!(*c, Config::initial());
         c.defaults.exclude = vec!["x/**".into()];
         Ok(7)
     })

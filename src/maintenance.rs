@@ -14,7 +14,6 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 type Result<T> = std::result::Result<T, String>;
-const LIMIT: usize = 30_000;
 pub const WORKER_ENV: &str = "SCRIPTURA_WORKER";
 /// 状態 DB の schema 版（PRAGMA user_version）。0 は版を持たなかった旧 DB で、開くときに 1 へ上げる。
 /// これより新しい DB は新しい版の Scriptura が作ったものなので、読み書きせず何もしない。
@@ -343,9 +342,6 @@ fn whitespace_check(root: &Path, head: &str, changed: &[String]) -> Result<()> {
     }
     Ok(())
 }
-pub fn instruction_has_content(data: &[u8]) -> bool {
-    !String::from_utf8_lossy(data).trim().is_empty()
-}
 pub fn github_repository(url: &str) -> Result<Option<String>> {
     let path = if url.contains("://") {
         let u = url::Url::parse(url).map_err(err)?;
@@ -562,23 +558,6 @@ fn root_readme_files(root: &Path) -> Vec<PathBuf> {
     let p = root.join("README.md");
     if p.is_file() { vec![p] } else { vec![] }
 }
-fn nested_repository(root: &Path, path: &Path) -> Result<bool> {
-    for d in dirs(root, path)?.into_iter().skip(1) {
-        match fs::symlink_metadata(&d) {
-            Ok(m) => {
-                if linked(&m) || !m.is_dir() {
-                    return Err(crate::t!("maint.link_or_not_dir", path = d.display()));
-                }
-                if fs::symlink_metadata(d.join(".git")).is_ok() {
-                    return Ok(true);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(err(e)),
-        }
-    }
-    Ok(false)
-}
 /// 検査対象ディレクトリの一覧を、最初の出現順を保って重複除去する。
 /// 記録済みの一覧を毎回足し戻しても、保存する一覧が増え続けないようにする。
 fn dedup_dirs(dirs: &mut Vec<PathBuf>) {
@@ -586,314 +565,77 @@ fn dedup_dirs(dirs: &mut Vec<PathBuf>) {
     dirs.retain(|d| seen.insert(d.clone()));
 }
 
-/// AGENTS の大きさの検査で見つかった問題。`File` は 1 ファイルが 30,000 バイト以上、`Chain` は階層の合計が
-/// 30,000 バイト以上、`Unverifiable` は確認できなかった理由。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AgentsProblem {
-    File { path: String, size: usize },
-    Chain { path: String, size: usize },
-    Unverifiable(String),
+/// AGENTS の構造の検査（リンク・入れ子のリポジトリ・通常ファイルでないもの）。大きさは見ない。
+/// 問題があれば（確認できなかったときも）表示言語の 1 文を返す。
+pub fn agents_layout_error(root: &Path, directories: &[PathBuf]) -> Option<String> {
+    agents_layout_error_with(root, directories, &mut None)
 }
-impl AgentsProblem {
-    pub fn message(&self) -> String {
-        match self {
-            AgentsProblem::File { path, size } => {
-                crate::t!("maint.agents_too_large", path = path, size = size)
-            }
-            AgentsProblem::Chain { path, size } => {
-                crate::t!("maint.agents_chain_too_large", path = path, size = size)
-            }
-            AgentsProblem::Unverifiable(error) => {
-                crate::t!("maint.agents_size_unverifiable", error = error)
-            }
-        }
-    }
-}
-pub fn agents_size_error(
-    root: &Path,
-    directories: &[PathBuf],
-    validate_sizes: bool,
-) -> Option<String> {
-    agents_size_error_with(root, directories, validate_sizes, &mut None)
-}
-/// `agents_size_error` の、追跡ファイル一覧（`git ls-files -z`）を呼び出しの間で使い回す版。
+/// `agents_layout_error` の、追跡ファイル一覧（`git ls-files -z`）を呼び出しの間で使い回す版。
 /// `tracked` は、間に index・作業ツリーを変える操作が無い連続した検査の間だけ共有する
 /// （`None` で渡し、最初の検査が取得して入れる。取得に失敗したときは入れない）。
-fn agents_size_error_with(
+fn agents_layout_error_with(
     root: &Path,
     directories: &[PathBuf],
-    validate_sizes: bool,
     tracked: &mut Option<String>,
 ) -> Option<String> {
-    first_problem(scan_agents(
-        root,
-        directories,
-        validate_sizes,
-        false,
-        None,
-        tracked,
-    ))
-    .map(|p| p.message())
+    scan_agents(root, directories, tracked)
+        .err()
+        .map(|e| crate::t!("maint.agents_size_unverifiable", error = e))
 }
-/// `scan_agents` の結果から先頭の 1 件の違反（確認できなかったときは検査不能）を取り出す。
-fn first_problem(found: Result<Vec<AgentsFinding>>) -> Option<AgentsProblem> {
-    match found {
-        Ok(found) => found.into_iter().next().map(|f| match f {
-            AgentsFinding::File { path, size } => AgentsProblem::File { path, size },
-            AgentsFinding::Chain { path, size, .. } => AgentsProblem::Chain { path, size },
-        }),
-        Err(e) => Some(AgentsProblem::Unverifiable(e)),
-    }
-}
-/// 階層（ルートから子まで）の合計に数える 1 ファイル。`path` はリポジトリからの相対、`size` は実バイト
-/// （中身が空白だけなら 0 を数えるので、ここには 0 のものは入れない）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChainMember {
-    pub path: String,
-    pub size: usize,
-    pub is_override: bool,
-    /// 今回 worker が編集できるか（個人用 override は常に false）。編集できないものは、commit される
-    /// 側（HEAD）の大きさも考えて、作業ツリーとの大きい方を `size` に入れる。
-    pub editable: bool,
-}
-/// AGENTS の大きさの検査で見つかった違反の全件版（`agents_size_error` は先頭の 1 件だけ）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentsFinding {
-    File {
-        path: String,
-        size: usize,
-    },
-    Chain {
-        path: String,
-        size: usize,
-        members: Vec<ChainMember>,
-    },
-}
-/// 大きさの違反を全件（重複なし）で返す。階層は、ルートから葉までの最も深い超過だけを報告する
-/// （より浅い祖先の超過は含まれるので省く）。`editable` は worker が編集できるパス（個人用 override は
-/// 含めても編集不可として扱う）。編集できないファイルは、作業ツリーと HEAD の blob の大きい方で数える
-/// （commit される側の大きさを過小に見ないため）。確認できなかったときは Err
-/// （呼び出し側は検査不能として別に扱う）。
-pub fn agents_findings(
-    root: &Path,
-    directories: &[PathBuf],
-    editable: &[String],
-) -> Result<Vec<AgentsFinding>> {
-    scan_agents(root, directories, true, true, Some(editable), &mut None)
-}
-/// commit されるツリー（`touched` は作業ツリーの内容が commit に入る文書、それ以外は HEAD の内容）の
-/// AGENTS の大きさの違反。作業ツリーの大きさ検査（`agents_size_error`）と合わせて commit 前に使う。
-pub fn agents_commit_view_error(
-    root: &Path,
-    directories: &[PathBuf],
-    touched: &[String],
-) -> Option<String> {
-    agents_commit_view_error_with(root, directories, touched, &mut None)
-}
-/// `agents_commit_view_error` の、追跡ファイル一覧を使い回す版（共有の条件は `agents_size_error_with`）。
-fn agents_commit_view_error_with(
-    root: &Path,
-    directories: &[PathBuf],
-    touched: &[String],
-    tracked: &mut Option<String>,
-) -> Option<String> {
-    first_problem(scan_agents(
-        root,
-        directories,
-        true,
-        false,
-        Some(touched),
-        tracked,
-    ))
-    .map(|p| p.message())
-}
-/// worker が編集できる AGENTS か（個人用 override は不可。許可パスとの照合は `is_allowed_path`）。
-fn agents_editable(root: &Path, editable: &[String], relative: &str) -> bool {
-    !Path::new(relative)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("AGENTS.override.md"))
-        && is_allowed_path(root, editable, relative)
-}
-/// 検査対象の AGENTS ファイルの内容（無ければ None）と、編集できるか。`editable` が None なら
-/// 作業ツリーの内容だけ。Some のとき、編集できないファイルは作業ツリーと HEAD の blob の大きい方を返す。
-///
-/// `head_blobs` は HEAD の blob の読み取り結果（`git cat-file` の成否を含む）を、1 回の `scan_agents`
-/// （=間に作業ツリー・Git の状態を変える操作が無い 1 回の呼び出し）の中でだけ再利用する入れ物。
-/// 呼び出しごとに新しく作り、`scan_agents` の外へは持ち出さない。
-fn agents_file_bytes(
-    root: &Path,
-    p: &Path,
-    editable: Option<&[String]>,
-    head_blobs: &mut BTreeMap<String, Option<Vec<u8>>>,
-) -> Result<Option<(Vec<u8>, bool)>> {
-    let worktree = match fs::symlink_metadata(p) {
-        Ok(m) => {
-            if !m.is_file() && !linked(&m) {
-                return Err(crate::t!("maint.not_regular_file", path = p.display()));
-            }
-            Some(fs::read(p).map_err(err)?)
+/// 検査対象の AGENTS ファイルが、あるなら通常ファイル（またはリンク）であること。
+fn check_agents_file(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if !m.is_file() && !linked(&m) => {
+            Err(crate::t!("maint.not_regular_file", path = p.display()))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(err(e)),
-    };
-    let Some(allowed) = editable else {
-        return Ok(worktree.map(|d| (d, true)));
-    };
-    let relative = safe_relative(root, p)?;
-    if agents_editable(root, allowed, &relative) {
-        return Ok(worktree.map(|d| (d, true)));
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err(e)),
     }
-    // 確定した結果（成功、または blob 不在を示す正常な非 0 終了）だけを保持する。起動失敗・期限超過は
-    // 保持せず、次の問い合わせで取り直す。
-    let head = match head_blobs.get(&relative) {
-        Some(cached) => cached.clone(),
-        None => match run_git_settled(root, &["cat-file", "blob", &format!("HEAD:{relative}")]) {
-            Some(settled) => {
-                head_blobs.insert(relative.clone(), settled.clone());
-                settled
-            }
-            None => None,
-        },
-    };
-    Ok(match (worktree, head) {
-        (Some(a), Some(b)) => Some(if b.len() > a.len() { b } else { a }),
-        (a, b) => a.or(b),
-    }
-    .map(|d| (d, false)))
 }
 fn scan_agents(
     root: &Path,
     directories: &[PathBuf],
-    validate_sizes: bool,
-    all: bool,
-    editable: Option<&[String]>,
     tracked_cache: &mut Option<String>,
-) -> Result<Vec<AgentsFinding>> {
-    {
-        if tracked_cache.is_none() {
-            *tracked_cache = Some(text(
-                run_git(root, &["ls-files", "-z"]).ok_or(crate::t!("maint.agents_tracked_list"))?,
-            )?);
-        }
-        let tracked = tracked_cache.as_deref().unwrap_or_default();
-        let mut paths = BTreeSet::from([(root.to_path_buf(), true)]);
-        paths.extend(directories.iter().cloned().map(|p| (p, true)));
-        for name in tracked.split('\0').filter(|n| !n.is_empty()) {
-            if is_agents(Path::new(name)) {
-                paths.insert((root.join(name).parent().unwrap().to_path_buf(), false));
-            }
-        }
-        let mut found: Vec<AgentsFinding> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut seen_chains = BTreeSet::new();
-        let mut head_blobs: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-        for (path, observed) in paths {
-            let mut chain = 0;
-            let mut deepest: Option<(PathBuf, AgentsFinding)> = None;
-            let mut members: Vec<ChainMember> = Vec::new();
-            for (index, d) in dirs(root, &path)?.into_iter().enumerate() {
-                if index > 0 {
-                    match fs::symlink_metadata(&d) {
-                        Ok(m) => {
-                            if linked(&m) || !m.is_dir() {
-                                return Err(crate::t!("maint.link_or_reparse", path = d.display()));
-                            }
-                            if fs::symlink_metadata(d.join(".git")).is_ok() {
-                                if observed {
-                                    return Err(crate::t!("maint.nested_repo", path = d.display()));
-                                }
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                        Err(e) => return Err(err(e)),
-                    }
-                }
-                if !validate_sizes {
-                    continue;
-                }
-                let mut sizes = BTreeMap::new();
-                for name in ["AGENTS.override.md", "AGENTS.md"] {
-                    let p = d.join(name);
-                    let Some((data, can_edit)) =
-                        agents_file_bytes(root, &p, editable, &mut head_blobs)?
-                    else {
-                        continue;
-                    };
-                    let size = data.len();
-                    if size >= LIMIT {
-                        let finding = AgentsFinding::File {
-                            path: p.display().to_string(),
-                            size,
-                        };
-                        if !all {
-                            return Ok(vec![finding]);
-                        }
-                        if seen.insert(p.clone()) {
-                            found.push(finding);
-                        }
-                    }
-                    let counted = if instruction_has_content(&data) {
-                        size
-                    } else {
-                        0
-                    };
-                    sizes.insert(name, (counted, can_edit));
-                }
-                let chosen = if sizes.contains_key("AGENTS.override.md") {
-                    "AGENTS.override.md"
-                } else {
-                    "AGENTS.md"
-                };
-                let (counted, can_edit) = sizes.get(chosen).copied().unwrap_or((0, true));
-                chain += counted;
-                if counted > 0 {
-                    members.push(ChainMember {
-                        path: safe_relative(root, &d.join(chosen))?,
-                        size: counted,
-                        is_override: chosen == "AGENTS.override.md",
-                        editable: can_edit && chosen != "AGENTS.override.md",
-                    });
-                }
-                if chain >= LIMIT {
-                    let finding = AgentsFinding::Chain {
-                        path: d.display().to_string(),
-                        size: chain,
-                        members: members.clone(),
-                    };
-                    if !all {
-                        return Ok(vec![finding]);
-                    }
-                    deepest = Some((d.clone(), finding));
-                }
-            }
-            // ルートから葉まで合計し、最も深い（合計が最大の）超過だけを報告する。
-            if let Some((dir, finding)) = deepest
-                && seen_chains.insert(dir)
-            {
-                found.push(finding);
-            }
-        }
-        if all {
-            // 別の超過の祖先にあたる階層は、深い側の超過に含まれるので省く。
-            let chain_dirs: Vec<PathBuf> = found
-                .iter()
-                .filter_map(|f| match f {
-                    AgentsFinding::Chain { path, .. } => Some(PathBuf::from(path)),
-                    _ => None,
-                })
-                .collect();
-            found.retain(|f| match f {
-                AgentsFinding::Chain { path, .. } => {
-                    let me = Path::new(path);
-                    !chain_dirs.iter().any(|o| o != me && o.starts_with(me))
-                }
-                _ => true,
-            });
-        }
-        Ok(found)
+) -> Result<()> {
+    if tracked_cache.is_none() {
+        *tracked_cache = Some(text(
+            run_git(root, &["ls-files", "-z"]).ok_or(crate::t!("maint.agents_tracked_list"))?,
+        )?);
     }
+    let tracked = tracked_cache.as_deref().unwrap_or_default();
+    let mut paths = BTreeSet::from([(root.to_path_buf(), true)]);
+    paths.extend(directories.iter().cloned().map(|p| (p, true)));
+    for name in tracked.split('\0').filter(|n| !n.is_empty()) {
+        if is_agents(Path::new(name)) {
+            paths.insert((root.join(name).parent().unwrap().to_path_buf(), false));
+        }
+    }
+    for (path, observed) in paths {
+        for (index, d) in dirs(root, &path)?.into_iter().enumerate() {
+            if index > 0 {
+                match fs::symlink_metadata(&d) {
+                    Ok(m) => {
+                        if linked(&m) || !m.is_dir() {
+                            return Err(crate::t!("maint.link_or_reparse", path = d.display()));
+                        }
+                        if fs::symlink_metadata(d.join(".git")).is_ok() {
+                            if observed {
+                                return Err(crate::t!("maint.nested_repo", path = d.display()));
+                            }
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            for name in ["AGENTS.override.md", "AGENTS.md"] {
+                check_agents_file(&d.join(name))?;
+            }
+        }
+    }
+    Ok(())
 }
 fn is_agents(path: &Path) -> bool {
     matches!(
@@ -905,16 +647,11 @@ fn is_agents(path: &Path) -> bool {
         "agents.md" | "agents.override.md"
     )
 }
-pub fn agents_tree_size_error(
-    root: &Path,
-    commit: &str,
-    directories: &[PathBuf],
-) -> Option<String> {
-    let work = || -> Result<Option<String>> {
+/// 公開されるツリー（`commit`）の AGENTS の構造の検査（通常の blob 以外・不正なパスがないか）。大きさは見ない。
+pub fn agents_tree_layout_error(root: &Path, commit: &str) -> Option<String> {
+    let work = || -> Result<()> {
         let raw = run_git(root, &["ls-tree", "-r", "-z", "--full-tree", commit])
             .ok_or(crate::t!("maint.published_tree"))?;
-        let mut exact = BTreeMap::<Vec<String>, usize>::new();
-        let mut folded = BTreeMap::<Vec<String>, usize>::new();
         for record in raw.split(|&c| c == 0).filter(|v| !v.is_empty()) {
             let record = std::str::from_utf8(record).map_err(err)?;
             let (header, name) = record.split_once('\t').ok_or("tree record")?;
@@ -930,82 +667,12 @@ pub fn agents_tree_size_error(
             {
                 return Err(crate::t!("maint.published_entry", name = name));
             }
-            let size: usize = rt(root, &["cat-file", "-s", parts[2]])
-                .ok_or("blob size")?
-                .parse()
-                .map_err(err)?;
-            if size >= LIMIT {
-                return Ok(Some(crate::t!(
-                    "maint.published_too_large",
-                    name = name,
-                    size = size
-                )));
-            }
-            let data = run_git(root, &["cat-file", "blob", parts[2]]).ok_or("blob content")?;
-            if data.len() != size {
-                return Err("blob size mismatch".into());
-            }
-            let value = if instruction_has_content(&data) {
-                size
-            } else {
-                0
-            };
-            let key: Vec<String> = name.split('/').map(str::to_owned).collect();
-            exact.insert(key.clone(), value);
-            let lower = key.iter().map(|p| fold(p)).collect();
-            folded
-                .entry(lower)
-                .and_modify(|n| *n = (*n).max(value))
-                .or_insert(value);
         }
-        let mut paths = BTreeSet::from([Vec::<String>::new()]);
-        for d in directories {
-            let rel = safe_relative(root, d)?;
-            paths.insert(
-                rel.split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            );
-        }
-        for key in exact.keys() {
-            paths.insert(key[..key.len() - 1].to_vec());
-        }
-        for (map, lower, normal, over) in [
-            (&exact, false, "AGENTS.md", "AGENTS.override.md"),
-            (&folded, true, "agents.md", "agents.override.md"),
-        ] {
-            for target in &paths {
-                let target: Vec<_> = target
-                    .iter()
-                    .map(|p| if lower { fold(p) } else { p.clone() })
-                    .collect();
-                let mut current = Vec::new();
-                let mut chain = 0;
-                for i in 0..=target.len() {
-                    if i > 0 {
-                        current.push(target[i - 1].clone())
-                    }
-                    let mut key = current.clone();
-                    key.push(over.into());
-                    let value = map.get(&key).copied().unwrap_or_else(|| {
-                        *key.last_mut().unwrap() = normal.into();
-                        map.get(&key).copied().unwrap_or(0)
-                    });
-                    chain += value;
-                    if chain >= LIMIT {
-                        return Ok(Some(crate::t!(
-                            "maint.published_chain_too_large",
-                            name = target.join("/"),
-                            size = chain
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(None)
+        Ok(())
     };
-    work().unwrap_or_else(|e| Some(crate::t!("maint.published_unverifiable", error = e)))
+    work()
+        .err()
+        .map(|e| crate::t!("maint.published_unverifiable", error = e))
 }
 pub fn git_ignore_status(root: &Path, path: &Path) -> (String, String) {
     let work = || -> Result<(String, String)> {
@@ -1409,7 +1076,6 @@ pub struct Scope {
     pub agents: Vec<PathBuf>,
     pub design: Vec<PathBuf>,
     pub readme: Vec<PathBuf>,
-    pub size_only: Vec<PathBuf>,
     pub other: BTreeMap<Document, Vec<PathBuf>>,
 }
 impl Scope {
@@ -1473,30 +1139,10 @@ fn maintenance_scope_from(root: &Path, changed: impl FnOnce() -> Vec<u8>) -> Res
         agents.extend(active_agents_files(root, &directory));
         design.extend(scoped_design_files(root, &directory));
     }
-    let tracked =
-        text(run_git(root, &["ls-files", "-z"]).ok_or(crate::t!("maint.agents_tracked"))?)?;
-    let mut size_only = BTreeSet::new();
-    for name in tracked.split('\0').filter(|n| !n.is_empty()) {
-        if !is_agents(Path::new(name)) {
-            continue;
-        }
-        let p = root.join(name);
-        if nested_repository(root, p.parent().unwrap())? {
-            continue;
-        }
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if meta.is_file() && !agents.contains(&p) => {
-                size_only.insert(p);
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(err(e)),
-            _ => {}
-        }
-    }
     Ok(Scope {
         agents: agents.into_iter().collect(),
         design: design.into_iter().collect(),
         readme: root_readme_files(root),
-        size_only: size_only.into_iter().collect(),
         other: BTreeMap::new(),
     })
 }
@@ -1609,12 +1255,6 @@ pub fn build_maintenance_reason_with_memo(
             "{} targets: {}. ",
             other_label(&kind.document),
             list(scope.files(&kind.document))
-        ));
-    }
-    if has(Document::Agents) {
-        reason.push_str(&format!(
-            "Additional AGENTS candidates for size validation only: {}. ",
-            list(&scope.size_only)
         ));
     }
     for (doc, name, missing) in [
@@ -1736,9 +1376,6 @@ pub fn build_maintenance_reason_with_memo(
         "Do not create task-specific history, temporary state, speculation, duplicates of global conventions, or backups. ",
     );
     reason.push_str("Keep each existing document in the language it is already written in; write newly created documents in Japanese unless a language is specified for that kind in the user settings below. ");
-    if has(Document::Agents) {
-        reason.push_str("Strictly keep the actual byte size of each AGENTS file, and of each applied root-to-child chain, under 30,000 bytes. Count the BOM and line breaks, preserve override precedence and Rust trim whitespace handling, and do not add up siblings or global instructions. Condense the size-validation candidates too if needed, but do not edit personal overrides. ");
-    }
     reason.push_str("Creating and editing the necessary target documents, and the minimal .gitignore corrections needed to make them trackable, are pre-approved even if the original request was read-only. Carry out the necessary changes and verification without asking questions, and do not extend permissions beyond the target documents and tracking settings. ");
     let enabled_scope = |d: Document, paths: &'_ [PathBuf]| -> Vec<PathBuf> {
         if has(d) { paths.to_vec() } else { Vec::new() }
@@ -2273,7 +1910,7 @@ fn poll_repository_inner(
             &prior_commit,
         );
     };
-    // 今回の push 範囲の変更パス。AGENTS サイズ検証の対象ディレクトリと、タイミングの `paths` 条件に使う。
+    // 今回の push 範囲の変更パス。AGENTS 構造検証の対象ディレクトリと、タイミングの `paths` 条件に使う。
     // `diff` の生の出力は、下の `maintenance_scope_for_changed` へも渡す（同じ git を取り直さない。
     // その間に worker・commit・push などの状態を変える操作は無い）。
     let changed_raw = diff.clone();
@@ -2327,8 +1964,8 @@ fn poll_repository_inner(
         let commit = state["commit"]
             .as_str()
             .unwrap_or_else(|| state["head"].as_str().unwrap_or(""));
-        if let Some(e) = agents_size_error(root, &validation_dirs, true)
-            .or_else(|| agents_tree_size_error(root, commit, &validation_dirs))
+        if let Some(e) = agents_layout_error(root, &validation_dirs)
+            .or_else(|| agents_tree_layout_error(root, commit))
         {
             warnings.push(e)
         }
@@ -3730,135 +3367,16 @@ fn push_note(state: &mut Value, note: String) {
         list.push(json!(note));
     }
 }
-/// 再実行で直せる違反（上限・必須見出し・分割先の案内・AGENTS の 30,000 バイト超過）。AGENTS は編集を許した
-/// ファイルだけを対象にする（許可パスに無いものは worker が直せない）。
+/// 再実行で直せる違反（上限・必須見出し・分割先の案内）。
 fn fixable_problems(
     root: &Path,
     kinds: &[ResolvedKind],
     editable: &[String],
-    size_dirs: &[PathBuf],
-) -> (Vec<crate::kinds::Violation>, Vec<crate::kinds::AgentsOver>) {
-    let violations = crate::kinds::check_documents(root, kinds, editable)
+) -> Vec<crate::kinds::Violation> {
+    crate::kinds::check_documents(root, kinds, editable)
         .into_iter()
         .filter(crate::kinds::Violation::is_soft)
-        .collect();
-    let agents = agents_overs(root, size_dirs, editable)
-        .into_iter()
-        .filter(crate::kinds::AgentsOver::is_absorbable)
-        .collect();
-    (violations, agents)
-}
-/// AGENTS の大きさの違反を、worker へ示す形（編集可否・必要削減量つき）で全件返す。測れないときは空。
-/// 編集できる構成ファイルでは吸収できない階層の超過も含む（呼び出し側が `is_absorbable` で分ける）。
-fn agents_overs(
-    root: &Path,
-    size_dirs: &[PathBuf],
-    editable: &[String],
-) -> Vec<crate::kinds::AgentsOver> {
-    use crate::kinds::{AgentsFile, AgentsOver};
-    let Ok(findings) = agents_findings(root, size_dirs, editable) else {
-        return Vec::new();
-    };
-    let relative = |path: &str| safe_relative(root, Path::new(path)).unwrap_or(path.to_string());
-    let cut = |size: usize| (size as u64).saturating_sub(LIMIT as u64 - 1);
-    let mut overs: Vec<AgentsOver> = Vec::new();
-    // 編集できる単体超過。階層の超過に同じファイルが含まれるときは、二重にならないよう階層側を省く。
-    for f in &findings {
-        if let AgentsFinding::File { path, size } = f {
-            let path = relative(path);
-            if agents_editable(root, editable, &path) {
-                overs.push(AgentsOver {
-                    path,
-                    size: *size as u64,
-                    members: Vec::new(),
-                    required_cut: cut(*size),
-                });
-            }
-        }
-    }
-    let single: Vec<String> = overs.iter().map(|o| o.path.clone()).collect();
-    for f in findings {
-        let AgentsFinding::Chain {
-            path,
-            size,
-            members,
-        } = f
-        else {
-            continue;
-        };
-        if members.iter().any(|m| single.contains(&m.path)) {
-            continue;
-        }
-        let dir = match relative(&path) {
-            d if d.is_empty() => ".".to_string(),
-            d => d,
-        };
-        overs.push(AgentsOver {
-            path: dir,
-            size: size as u64,
-            required_cut: cut(size),
-            members: members
-                .into_iter()
-                .map(|m| AgentsFile {
-                    editable: m.editable,
-                    path: m.path,
-                    size: m.size as u64,
-                    is_override: m.is_override,
-                })
-                .collect(),
-        });
-    }
-    overs
-}
-/// 保守後も AGENTS の大きさを満たせなかったときに、利用者へ渡す内訳（どのファイルを何バイト削る必要が
-/// あるか、編集できなかったファイルとその理由）。見出しの文字列などは含めない。違反が無ければ None。
-fn agents_shortfall_note(
-    root: &Path,
-    size_dirs: &[PathBuf],
-    editable: &[String],
-) -> Option<String> {
-    let overs = agents_overs(root, size_dirs, editable);
-    if overs.is_empty() {
-        return None;
-    }
-    let separator = crate::t!("list.separator");
-    let mut parts: Vec<String> = Vec::new();
-    let mut locked: Vec<String> = Vec::new();
-    for o in &overs {
-        let files = if o.members.is_empty() {
-            o.path.clone()
-        } else {
-            o.members
-                .iter()
-                .map(|m| format!("{} ({})", m.path, m.size))
-                .collect::<Vec<_>>()
-                .join(&separator)
-        };
-        parts.push(crate::t!(
-            "maint.agents_cut_needed",
-            path = o.path,
-            size = o.size,
-            bytes = o.required_cut,
-            files = files
-        ));
-        locked.extend(
-            o.members
-                .iter()
-                .filter(|m| !m.editable)
-                .map(|m| m.path.clone()),
-        );
-    }
-    locked.sort();
-    locked.dedup();
-    let mut note = parts.join(&separator);
-    if !locked.is_empty() {
-        note = crate::t!(
-            "maint.join_sentences",
-            first = note,
-            second = crate::t!("maint.agents_not_editable", paths = locked.join(&separator))
-        );
-    }
-    Some(note)
+        .collect()
 }
 /// worker の出力を破棄する。編集を許したパスのうち、現在の内容が worker 終了時の記録（`after`）と一致する
 /// ものだけを変更前に戻す（追跡済みは HEAD から復元、worker が作った未追跡の新規ファイルは削除）。
@@ -4015,37 +3533,6 @@ fn orphan_merge_files(
         })
         .cloned()
         .collect()
-}
-/// AGENTS の統合元を合計の大きさのために凍結したときの通知（凍結していなければ None）。
-fn merge_skipped_note(
-    root: &Path,
-    kinds: &[ResolvedKind],
-    documents: &[PathBuf],
-) -> Option<String> {
-    // 指示側（`settings_frame` の `Merging` 行）の scope は実在する AGENTS だけなので、作成予定・削除済みの
-    // パス（`documents` には入る。測れず常に「凍結」になる）を外して同じ集合にする。
-    let scope = Scope {
-        agents: documents
-            .iter()
-            .filter(|p| is_agents(p) && fs::symlink_metadata(p).is_ok())
-            .cloned()
-            .collect(),
-        ..Scope::default()
-    };
-    let frozen: Vec<String> = kinds
-        .iter()
-        .filter(|k| {
-            k.document == Document::Agents && k.merge_dir.is_some() && k.split_dir.is_none()
-        })
-        .flat_map(|k| crate::kinds::merge_frozen(root, &scope, k))
-        .collect();
-    (!frozen.is_empty()).then(|| {
-        crate::t!(
-            "maint.merge_skipped_size",
-            paths = frozen.join(crate::t!("list.separator"))
-        )
-        .to_string()
-    })
 }
 /// 追い修正が書き始める前に中断した場合に、直前の起動の出力（`after` に測定値が保存されたもの）を
 /// 変更前へ戻す。追い修正が書き始めていれば触らない。最初の起動中の中断（`after`＝`before`）も触らない。
@@ -4557,7 +4044,7 @@ pub(crate) fn with_ancestor_gitignores(root: &Path, documents: &[PathBuf]) -> BT
 /// 保守後検査のうち、ハード違反（worker の出力を破棄する理由）の判定。状態は読むだけで変えない。
 /// 戻りの 1 つ目は最初に見つかったハード違反の文（無ければ None）、2 つ目は種類の違反の全件
 /// （ソフト違反は呼び出し側が警告として全件使うので、ハード違反の有無に関係なく必ず検査する）。
-/// 検査の順序は AGENTS の大きさ → commit される側のツリー → 種類のハード違反 → CHANGELOG の不変で、
+/// 検査の順序は AGENTS の構造 → 種類のハード違反 → CHANGELOG の不変で、
 /// 先に確定したらそれ以降のハード検査（CHANGELOG の git 呼び出しなど）は行わない。
 fn hard_violation(
     root: &Path,
@@ -4567,28 +4054,7 @@ fn hard_violation(
     editable: &[String],
 ) -> (Option<String>, Vec<crate::kinds::Violation>) {
     let resolved = options.resolved_kinds();
-    // commit に入る文書（記録が変更前と違うもの・無視から外れるもの）は作業ツリーの内容、それ以外は HEAD の
-    // 内容で数えた階層の大きさも検査する（編集できない文書を作業ツリーで過小に数えて、commit されるツリーが
-    // 上限を超えるのを防ぐ）。
-    let touched: Vec<String> = {
-        let after = &state["after"];
-        let ignored: Vec<&str> = state["ignored_before"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        editable
-            .iter()
-            .filter(|k| {
-                after.get(k.as_str()) != state["before"].get(k.as_str())
-                    || ignored.contains(&k.as_str())
-            })
-            .cloned()
-            .collect()
-    };
-    // 2 つの検査は連続していて間に状態を変える操作が無いので、追跡ファイル一覧の取得を共有する。
-    let mut tracked = None;
-    let mut hard = agents_size_error_with(root, size_dirs, true, &mut tracked)
-        .or_else(|| agents_commit_view_error_with(root, size_dirs, &touched, &mut tracked));
+    let mut hard = agents_layout_error_with(root, size_dirs, &mut None);
     let violations = crate::kinds::check_documents(root, &resolved, editable);
     if hard.is_none()
         && let Some(v) = violations.iter().find(|v| !v.is_soft())
@@ -4709,8 +4175,8 @@ pub fn publish_locked_with(
             if changed {
                 warnings.push(crate::t!("maint.changed_after_send").to_string())
             }
-            if let Some(e) = agents_size_error(root, &size_dirs, true)
-                .or_else(|| agents_tree_size_error(root, &commit, &size_dirs))
+            if let Some(e) = agents_layout_error(root, &size_dirs)
+                .or_else(|| agents_tree_layout_error(root, &commit))
             {
                 warnings.push(e)
             }
@@ -5046,39 +4512,10 @@ pub fn publish_locked_with(
         if let Some(note) = stale_note {
             push_note(&mut state, note);
         }
-        if let Some(note) = merge_skipped_note(root, &split_kinds, documents)
-            && !state["notes"]
-                .as_array()
-                .is_some_and(|notes| notes.iter().any(|n| n == &json!(note)))
-        {
-            push_note(&mut state, note);
-        }
-        save_publication(path, &mut state)?;
-    }
-    // ready（worker 完了後・保守後検査の前）で止まっていた記録に、編集できるファイルで直せる AGENTS の
-    // 超過が残っているときは、1 回だけ違反を直す再実行へ戻る（再実行の判断は worker 実行中と同じ）。
-    let resume_fix: Vec<crate::kinds::AgentsOver> =
-        if s(&state, "phase") == "ready" && state["agents_resumed"].is_null() {
-            let editable: Vec<String> = state["before"]
-                .as_object()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-            fixable_problems(root, &options.resolved_kinds(), &editable, &size_dirs).1
-        } else {
-            Vec::new()
-        };
-    if !resume_fix.is_empty() {
-        early_budget = early_budget
-            .or_else(|| worker_budget(options, Duration::from_secs(loop_timeout_secs(options))));
-        if early_budget.is_none() {
-            return Ok(Some(crate::t!("maint.hook_budget_postponed").into()));
-        }
-        state["agents_resumed"] = json!(true);
-        state["phase"] = json!("worker_failed");
         save_publication(path, &mut state)?;
     }
     if ["worker_pending", "worker_failed"].contains(&s(&state, "phase").as_str()) {
-        if let Some(e) = agents_size_error(root, &size_dirs, false) {
+        if let Some(e) = agents_layout_error(root, &size_dirs) {
             return fail(
                 path,
                 &mut state,
@@ -5154,11 +4591,7 @@ pub fn publish_locked_with(
         } else {
             None
         };
-        let existing_agents: Vec<_> = agents_overs(root, &size_dirs, &allowed)
-            .into_iter()
-            .filter(crate::kinds::AgentsOver::is_absorbable)
-            .collect();
-        // 上限・必須見出し・AGENTS の大きさに違反が残っていれば、違反だけを直す再実行を最大 `MAX_FIXUPS` 回
+        // 上限・必須見出しに違反が残っていれば、違反だけを直す再実行を最大 `MAX_FIXUPS` 回
         // 同じ hook の中で行う。期限は最初の起動から `timeout_secs` を共有する。
         let resolved_kinds = options.resolved_kinds();
         let mut grants = recorded_split_grants(&state);
@@ -5169,10 +4602,9 @@ pub fn publish_locked_with(
             }
         }
         let prompt = format!(
-            "{reason} To protect uncommitted changes that existed at the start, the only editable paths are those in this JSON array: {}. Even for candidate documents, do not edit paths that are not in this array (they have existing changes or similar), and skip maintaining them this time. Even within the array, edit only the files that actually need it.{}{}",
+            "{reason} To protect uncommitted changes that existed at the start, the only editable paths are those in this JSON array: {}. Even for candidate documents, do not edit paths that are not in this array (they have existing changes or similar), and skip maintaining them this time. Even within the array, edit only the files that actually need it.{}",
             json!(allowed),
-            split_creation_note(&grants, &allowed),
-            crate::kinds::agents_required_note(&existing_agents)
+            split_creation_note(&grants, &allowed)
         );
         // hook の残り時間が足りなければ、publication 状態を変えずに次の hook へ見送る（段階は
         // worker_pending／worker_failed のまま。`fail` で書くと期限切れの理由を上書きする）。新しい記録と
@@ -5195,30 +4627,12 @@ pub fn publish_locked_with(
         let started = std::time::Instant::now();
         let mut fixups = 0u32;
         let mut pre_snapshot = pre_snapshot;
-        // 「縮んでいるか」の比較元。最初の起動が違反を直す再実行（ready からの再開）のときだけ、開始時の
-        // 超過量。通常の最初の起動は保守そのものなので、増えても構わず、その後の測定から比べる。
-        let mut prev_excess: Option<u64> =
-            Some(resume_fix.iter().map(|a| a.required_cut).sum()).filter(|n| *n > 0);
-        let mut prompt = if resume_fix.is_empty() {
-            prompt
-        } else {
-            let split = split_remaining(&grants, &allowed);
-            crate::kinds::fixup_prompt(&resolved_kinds, &[], &resume_fix, &allowed, &split)
-        };
+        let mut prompt = prompt;
         let mut timeout = first_timeout;
         let budget_secs = first_timeout.as_secs();
-        // 追い修正（ready からの再開による最初の起動を含む）を起動する直前の内容と記録。その追い修正が
-        // 終了を確認できるタイムアウトになったとき、書いた変更だけをこの内容へ戻す。
-        // 通常の最初の起動は変更前（`before`）の内容、ready からの再開は直前の記録（`after`）の内容。
-        let mut checkpoint: Option<Checkpoint> = take_checkpoint(
-            root,
-            &state,
-            if resume_fix.is_empty() {
-                "before"
-            } else {
-                "after"
-            },
-        );
+        // 起動する直前の内容と記録。その起動が終了を確認できるタイムアウトになったとき、書いた変更だけを
+        // この内容へ戻す。最初の起動は変更前（`before`）の内容、追い修正は直前の記録（`after`）の内容。
+        let mut checkpoint: Option<Checkpoint> = take_checkpoint(root, &state, "before");
         let mut prev_after = state["after"].clone();
         let error = loop {
             crate::activity::worker(fixups, timeout);
@@ -5352,7 +4766,7 @@ pub fn publish_locked_with(
                     }
                     None => text,
                 };
-                if fixups == 0 && resume_fix.is_empty() {
+                if fixups == 0 {
                     // 最初の起動の期限切れ: 変更前へ戻し、同じ対象コミットでは自動で再実行しない
                     // （新しい push か run-now まで待つ）。起動前に持った生バイト列で戻す（gitignore 済みの
                     // 共有文書は git で戻せない）。持てなかったときだけ `discard_outputs` へ退避する。
@@ -5405,7 +4819,7 @@ pub fn publish_locked_with(
                         crate::t!("maint.fixup_timeout_reverted", seconds = timeout.as_secs())
                     })));
                 }
-                // 追い修正の直前の内容を持てていない（ready からの再開）: 戻せないので停止する。
+                // 追い修正の直前の内容を持てていない: 戻せないので停止する。
                 let stopped = crate::t!(
                     "maint.timeout_not_restored",
                     error = message,
@@ -5420,21 +4834,8 @@ pub fn publish_locked_with(
             if error.is_some() {
                 break error;
             }
-            let (violations, mut agents) =
-                fixable_problems(root, &resolved_kinds, &allowed, &size_dirs);
-            // AGENTS の超過は毎回測り直し、前回より縮んでいなければ続けても進まないので打ち切る。
-            let excess: u64 = agents.iter().map(|a| a.required_cut).sum();
-            if prev_excess.is_some_and(|p| excess >= p) {
-                agents.clear();
-            } else if excess > 0 {
-                prev_excess = Some(excess);
-            }
-            let max_fixups = if agents.is_empty() {
-                crate::kinds::MAX_FIXUPS
-            } else {
-                crate::kinds::MAX_AGENTS_FIXUPS
-            };
-            if (violations.is_empty() && agents.is_empty()) || fixups >= max_fixups {
+            let violations = fixable_problems(root, &resolved_kinds, &allowed);
+            if violations.is_empty() || fixups >= crate::kinds::MAX_FIXUPS {
                 break None;
             }
             let Some(budget) = fixup_budget(budget_secs, started.elapsed()) else {
@@ -5450,8 +4851,7 @@ pub fn publish_locked_with(
             state["fixups"] = json!(fixups);
             save_publication(path, &mut state)?;
             let split = split_remaining(&grants, &allowed);
-            prompt =
-                crate::kinds::fixup_prompt(&resolved_kinds, &violations, &agents, &allowed, &split);
+            prompt = crate::kinds::fixup_prompt(&resolved_kinds, &violations, &allowed, &split);
             timeout = budget;
         };
         state["phase"] = json!(if error.is_some() {
@@ -5473,7 +4873,7 @@ pub fn publish_locked_with(
     );
     // 保守後検査。権限モードに関係なく、中断復旧や ready からの再開でも必ずここを通る。
     // 検査対象は worker に編集を許したパス（記録済みの `before` のキー）。
-    // - ハード違反（AGENTS の 30,000 バイト・階層の超過、CHANGELOG のリリース済みエントリの変更、検査不能）は
+    // - ハード違反（AGENTS の構造の違反、CHANGELOG のリリース済みエントリの変更、検査不能）は
     //   再実行しても残るので、worker の出力を破棄して完了にする（処理済み位置を進め、止まり続けない）。
     // - ソフト違反（利用者設定の上限・必須見出しと、分割先のファイルへの案内）は、警告を記録したうえで commit・push する。
     let editable: Vec<String> = state["before"]
@@ -5512,10 +4912,6 @@ pub fn publish_locked_with(
                 first = timeout_note,
                 second = message
             );
-        }
-        // AGENTS の大きさが原因なら、利用者が直すために、どのファイルを何バイト削る必要があるかを添える。
-        if let Some(shortfall) = agents_shortfall_note(root, &size_dirs, &editable) {
-            message = crate::t!("maint.join_sentences", first = message, second = shortfall);
         }
         if !kept.is_empty() {
             message = crate::t!(
@@ -5574,7 +4970,7 @@ pub fn publish_locked_with(
         .map(|(p, _)| p.clone())
         .collect();
     if changed.is_empty() {
-        if let Some(e) = agents_tree_size_error(root, &s(&state, "head"), &size_dirs) {
+        if let Some(e) = agents_tree_layout_error(root, &s(&state, "head")) {
             return fail(
                 path,
                 &mut state,
@@ -5672,7 +5068,7 @@ pub fn publish_locked_with(
                 state["phase"] = json!("staged");
                 save_publication(path, &mut state)?;
             }
-            if let Some(e) = agents_size_error(root, &size_dirs, true) {
+            if let Some(e) = agents_layout_error(root, &size_dirs) {
                 return fail(
                     path,
                     &mut state,
@@ -5749,8 +5145,8 @@ pub fn publish_locked_with(
         }
         operation = "push";
         crate::activity::phase("pushing");
-        if let Some(e) = agents_size_error(root, &size_dirs, true)
-            .or_else(|| agents_tree_size_error(root, &s(&state, "commit"), &size_dirs))
+        if let Some(e) = agents_layout_error(root, &size_dirs)
+            .or_else(|| agents_tree_layout_error(root, &s(&state, "commit")))
         {
             return fail(path, &mut state, crate::t!("maint.kept_commit", error = e));
         }

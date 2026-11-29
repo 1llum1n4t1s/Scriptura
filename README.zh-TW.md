@@ -133,7 +133,7 @@ paused = false
 | `guidance` | 該文件的用途（自訂種類必填，最多 1000 個字元）。內建種類不可撰寫。 |
 | `create_if_missing` | 目標不存在時是否允許建立（內建種類為 true，自訂種類為 false）。為 false 時，目標不存在的期間，既不會出現在允許路徑中，也不會出現在提示詞中。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`。詳見後文。 |
-| `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。對 `agents` 而言，`max_bytes` 只能設定為 29,999 以下。 設定 `[defaults]` 中的 `max_chars` / `max_bytes`（「一般」畫面）後，除 CHANGELOG 外的所有文件使用相同上限，並優先於此處依類型設定的值；畫面不再編輯依類型的值。 |
+| `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。沒有該鍵即不設上限，AGENTS 也一樣。新建的 `config.toml` 會在 `[kinds.agents]` 與 `[kinds.design]` 中寫入 `max_chars = 3000`，管理介面中新建的自訂類型初始值也是 3000（既有設定維持其寫明的值）。 設定 `[defaults]` 中的 `max_chars` / `max_bytes`（「一般」畫面）後，除 CHANGELOG 外的所有文件使用相同上限，並優先於此處依類型設定的值。管理介面的類型編輯頁中，除 CHANGELOG 外的類型有最大字元數與最大位元組數欄位，留空儲存會刪除該鍵，即不設上限。 |
 | `allow_split` | 是否允許把父文件中的細節移入拆分目錄。預設僅 `readme` 為關，`agents`、`design` 與自訂類型為開；不能用於 `changelog`。寫了此鍵的設定無法被 1.0.21 及更早版本讀取。 |
 | `split_dir` | 可將超出上限的細節移入的目錄（預設 `docs/<id>`；僅對 `allow_split` 為開且設定了 `max_chars` / `max_bytes` 的類型有效；不能用於 `changelog`）。每個檔案一個主題，最多 20 個。 |
 | `instructions` | 額外的編輯指示（最多 2000 個字元）。它與 `[defaults] instructions`（所有種類共用）構成兩層，只會放進提示詞結尾的「來自使用者設定」區段。它們無法變更目標路徑、安全規則，或 commit 與 push 的處理方式。 |
@@ -142,13 +142,13 @@ paused = false
 | `timing` | 執行的時機。詳見後文。 |
 | `changelog` | CHANGELOG 設定（僅限 `changelog` 種類）。詳見後文。 |
 
-對於 `allow_split` 為關的類型，若已存在拆分檔案（所設的 `split_dir`，否則為 `docs/<id>` 正下方已追蹤的 `*.md`），下次維護會把它們合併回父文件並刪除拆分檔案。AGENTS 若預期合併後無法容納在 30,000 位元組內，則不合併，只發出通知。README 預設不再拆分；已拆分到 `docs/readme` 的 README 會在下次維護時合併。若要繼續拆分，請在 `[kinds.readme]` 中寫 `allow_split = true`。管理介面的類型編輯頁有「允許拆分」核取方塊，`docs list --json` / `docs show --json` 會輸出 `allowSplit`。
+對於 `allow_split` 為關的類型，若已存在拆分檔案（所設的 `split_dir`，否則為 `docs/<id>` 正下方已追蹤的 `*.md`），下次維護會把它們合併回父文件並刪除拆分檔案。AGENTS 即使合併後很大也會合併。README 預設不再拆分；已拆分到 `docs/readme` 的 README 會在下次維護時合併。若要繼續拆分，請在 `[kinds.readme]` 中寫 `allow_split = true`。管理介面的類型編輯頁有「允許拆分」核取方塊，`docs list --json` / `docs show --json` 會輸出 `allowSplit`。
 
 **範本**只能指定為設定資料夾下的 `templates/<name>.md`（不允許儲存庫內的檔案與任意的絕對路徑；對 CHANGELOG 而言，`builtin` 是內嵌的 Keep a Changelog 範本）。執行時會檢查該檔案是否為一般檔案（不是連結）、不超過 16 KiB、為 UTF-8、不含換行與 tab 以外的控制字元、不含 `<<<`，且位於儲存庫之外；只要有任何一項檢查失敗，就不會啟動 worker、不會推進已處理位置，並略過該次執行（修正檔案後，會在下一次處理）。範本會在建立新文件時作為結構使用；對既有文件而言，則以既有的結構為優先。
 
 ### 維護後檢查
 
-上限（`max_chars` / `max_bytes`）、`required_headings`、AGENTS 小於 30,000 位元組，以及已發布 CHANGELOG 項目的不變性，無論 worker 的權限模式（`restricted` / `bypass`）為何，都由 Rust 檢查。上限或必要標題仍然違規時，會在同一次 hook 內重新執行 worker（最多 2 次）只修正這些違規；仍未解決則帶警告 commit 並 push（警告會出現在 hook 通知、`run-now --json` 的 `warnings` 與歷程中）。若 AGENTS 仍不小於 30,000 位元組，或已發布的 CHANGELOG 項目被更動，則捨棄 worker 的輸出並在不 commit 的情況下完成維護。
+上限（`max_chars` / `max_bytes`）、`required_headings` 以及已發布 CHANGELOG 項目的不變性，無論 worker 的權限模式（`restricted` / `bypass`）為何，都由 Rust 檢查。上限或必要標題仍然違規時，會在同一次 hook 內重新執行 worker（最多 2 次）只修正這些違規；仍未解決則帶警告 commit 並 push（警告會出現在 hook 通知、`run-now --json` 的 `warnings` 與歷程中）。若已發布的 CHANGELOG 項目被更動，則捨棄 worker 的輸出並在不 commit 的情況下完成維護。
 
 ### 時機（`[kinds.<id>.timing]`）
 

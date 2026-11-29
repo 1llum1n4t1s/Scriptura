@@ -18,8 +18,6 @@ use crate::config::{
 };
 use crate::maintenance::Scope;
 
-/// AGENTS の `max_bytes` の上限（これ以下に下げることだけ可）。AGENTS 系は 30,000 bytes 未満が規約。
-pub const AGENTS_MAX_BYTES: u64 = 29_999;
 /// カスタム種類の最大数。
 pub const MAX_CUSTOM_KINDS: usize = 20;
 /// カスタム種類の対象パスの件数範囲。
@@ -166,8 +164,7 @@ fn blank_kind(
         create_if_missing: true,
         template,
         max_chars: None,
-        // AGENTS の 30,000 bytes 未満は既存の検査（agents_size_error）が担う。ここで上限を持たせると
-        // 従来 3 種のプロンプト・検査の文面が変わるため、既定は「上限なし」にする。
+        // 大きさの上限は利用者が設定した値だけ。隠れた既定値は持たない。
         max_bytes: None,
         instructions: String::new(),
         common_instructions: String::new(),
@@ -310,17 +307,13 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
             base.backfill_max_commits = c.backfill_max_commits.unwrap_or(base.backfill_max_commits);
         }
     }
-    // 全体設定の上限は、種類ごとの（旧）設定より優先する（CHANGELOG は上限を持たない。AGENTS は 30,000 未満へ丸める）。
+    // 全体設定の上限は、種類ごとの（旧）設定より優先する（CHANGELOG は上限を持たない）。
     if kind.document != Document::Changelog {
         if let Some(n) = config.defaults.max_chars {
             kind.max_chars = Some(n);
         }
         if let Some(n) = config.defaults.max_bytes {
-            kind.max_bytes = Some(if kind.document == Document::Agents {
-                n.min(AGENTS_MAX_BYTES)
-            } else {
-                n
-            });
+            kind.max_bytes = Some(n);
         }
     }
     // 全体設定の言語は、種類ごとの（旧）設定より優先する。
@@ -770,17 +763,6 @@ pub fn validate_kinds(config: &Config) -> Result<(), String> {
                 ));
             }
         }
-        if id == "agents"
-            && let Some(b) = s.max_bytes
-            && b > AGENTS_MAX_BYTES
-        {
-            return Err(crate::t!(
-                "kinds.agents_max_bytes",
-                field = format!("{at}.max_bytes"),
-                max = AGENTS_MAX_BYTES,
-                value = b
-            ));
-        }
         if let Some(i) = &s.instructions {
             validate_instructions(&format!("{at}.instructions"), i)?;
         }
@@ -990,7 +972,6 @@ pub fn active_kinds<'a>(
 /// 許可パスの規則の集約点。
 ///
 /// - 有効な種類ごとに、存在する対象と、`create_if_missing` で新規作成してよい対象（`missing_paths`）を入れる。
-/// - AGENTS はサイズ検証用の追加候補（`size_only`）も入れる（簡潔化のため編集を許す）。
 /// - `deleted`（今回の push で削除された AGENTS・DESIGN。呼び出し側が種類で絞り済み）は元の対象パスへの
 ///   復元を許すため最後に足す。README・CHANGELOG・カスタムの削除は「前回存在したか」をプロンプト側で
 ///   判定する（`git cat-file -e previous:<path>`）ので、ここには入らない。
@@ -1008,39 +989,22 @@ pub fn plan_documents(
 /// 呼び出し側が保守 1 回ごとに新しく作り、worker の実行などをまたいで持ち越さない。
 #[derive(Default)]
 pub struct SplitMemo {
-    /// 種類 → (候補, 凍結した統合元)。
-    by_kind: BTreeMap<String, (Vec<String>, Vec<String>)>,
+    /// 種類 → 候補。
+    by_kind: BTreeMap<String, Vec<String>>,
 }
 
 impl SplitMemo {
-    pub fn candidates(&mut self, root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
-        self.lookup(root, scope, kind).0
-    }
-
-    /// AGENTS の合計が 30,000 バイト未満に収まらない（または測れない）ため、今回は統合しない統合元
-    /// （空なら凍結していない）。凍結した統合元は候補（`candidates`）に入らない。
-    pub fn merge_frozen(&mut self, root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
-        self.lookup(root, scope, kind).1
-    }
-
-    fn lookup(
-        &mut self,
-        root: &Path,
-        scope: &Scope,
-        kind: &ResolvedKind,
-    ) -> (Vec<String>, Vec<String>) {
+    pub fn candidates(&mut self, root: &Path, _scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
         if let Some(found) = self.by_kind.get(kind.id()) {
             return found.clone();
         }
         let mut complete = true;
-        let mut frozen = Vec::new();
-        let found = split_candidates_checked(root, scope, kind, &mut complete, &mut frozen);
+        let found = dir_candidates(root, kind, &mut complete);
         // 取得に失敗した結果（空候補）は保持しない。
         if complete {
-            self.by_kind
-                .insert(kind.id().to_string(), (found.clone(), frozen.clone()));
+            self.by_kind.insert(kind.id().to_string(), found.clone());
         }
-        (found, frozen)
+        found
     }
 }
 
@@ -1063,9 +1027,6 @@ pub fn plan_documents_with(
                 .iter()
                 .map(|p| root.join(p)),
         );
-        if kind.document == Document::Agents {
-            docs.extend(scope.size_only.iter().cloned());
-        }
         docs.extend(
             memo.candidates(root, scope, kind)
                 .iter()
@@ -1349,65 +1310,14 @@ fn added_names(grant: &SplitGrant, allowed: &[String], names: Vec<String>) -> Ve
 
 /// 種類の分割先に既にある、worker が編集してよいファイル（リポジトリルート相対）。分割先の直下に追跡されて
 /// いる安全な名前の `*.md` を `MAX_SPLIT_FILES` 件まで。分割先が無い種類・リンクなどの危険な実体は含めない。
-/// 分割を許さない種類では、統合元（`merge_dir`）の同じ条件のファイルを候補にする（AGENTS で合計が
-/// 30,000 バイト未満に収まらない見込みなら凍結して含めない。`merge_frozen`）。
-pub fn split_candidates(root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
-    split_candidates_checked(root, scope, kind, &mut true, &mut Vec::new())
-}
-
-/// AGENTS の統合元のうち、凍結したもの（空なら凍結していない）。`SplitMemo::merge_frozen` と同じ。
-pub fn merge_frozen(root: &Path, scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
-    let mut frozen = Vec::new();
-    split_candidates_checked(root, scope, kind, &mut true, &mut frozen);
-    frozen
-}
-
-/// AGENTS の統合元を候補に入れると、scope 内の全 AGENTS 文書と統合元の合計が `AGENTS_MAX_BYTES` を超えるか
-/// （どれかの大きさを測れないときも true。fail-closed）。
-fn agents_merge_would_exceed(root: &Path, scope: &Scope, merge: &[String]) -> bool {
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut total: u64 = 0;
-    let paths = scope
-        .agents
-        .iter()
-        .chain(&scope.size_only)
-        .cloned()
-        .chain(merge.iter().map(|m| root.join(m)));
-    for path in paths {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        match fs::symlink_metadata(&path) {
-            Ok(m) => total = total.saturating_add(m.len()),
-            Err(_) => return true,
-        }
-    }
-    total > AGENTS_MAX_BYTES
-}
-
-/// `split_candidates` と同じ。追跡ファイルの取得（`git ls-files`）に失敗したときは `*complete` を false にする
-/// （`SplitMemo` は失敗した結果を保持せず、次の問い合わせで取り直す）。AGENTS の統合元を凍結したときは
-/// 候補を空にし、`*frozen` にその統合元を入れる。
-fn split_candidates_checked(
-    root: &Path,
-    scope: &Scope,
-    kind: &ResolvedKind,
-    complete: &mut bool,
-    frozen: &mut Vec<String>,
-) -> Vec<String> {
-    let found = dir_candidates(root, kind, complete);
-    if kind.split_dir.is_none()
-        && kind.document == Document::Agents
-        && !found.is_empty()
-        && agents_merge_would_exceed(root, scope, &found)
-    {
-        *frozen = found;
-        return Vec::new();
-    }
-    found
+/// 分割を許さない種類では、統合元（`merge_dir`）の同じ条件のファイルを候補にする。
+pub fn split_candidates(root: &Path, _scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+    dir_candidates(root, kind, &mut true)
 }
 
 /// 分割先（無ければ統合元）の直下に追跡されている安全な名前の `*.md`（`MAX_SPLIT_FILES` 件まで）。
+/// 追跡ファイルの取得（`git ls-files`）に失敗したときは `*complete` を false にする
+/// （`SplitMemo` は失敗した結果を保持せず、次の問い合わせで取り直す）。
 fn dir_candidates(root: &Path, kind: &ResolvedKind, complete: &mut bool) -> Vec<String> {
     let Some(dir) = kind.split_dir.as_ref().or(kind.merge_dir.as_ref()) else {
         return Vec::new();
@@ -2103,8 +2013,6 @@ pub fn limit_error(root: &Path, kinds: &[ResolvedKind], files: &[String]) -> Opt
 
 /// 再実行の最大回数（最初の起動を除く）。
 pub const MAX_FIXUPS: u32 = 2;
-/// AGENTS の超過が残っている間の再実行の最大回数（上限・見出しの 2 回より多い。毎回縮まなければ打ち切る）。
-pub const MAX_AGENTS_FIXUPS: u32 = 3;
 /// 再実行を始めるのに残っているべき最短の秒数。
 pub const MIN_FIXUP_SECS: u64 = 120;
 /// 上限を超えた文書を収める目標（上限に対する割合）。
@@ -2118,80 +2026,6 @@ pub fn fixup_budget(
 ) -> Option<std::time::Duration> {
     let remaining = std::time::Duration::from_secs(timeout_secs).checked_sub(elapsed)?;
     (remaining.as_secs() >= MIN_FIXUP_SECS).then_some(remaining)
-}
-
-/// AGENTS の階層（ルートから子まで）を構成する 1 ファイル。`editable` は今回 worker が編集できるか。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentsFile {
-    pub path: String,
-    pub size: u64,
-    pub is_override: bool,
-    pub editable: bool,
-}
-
-/// 再実行で直す、AGENTS の 30,000 バイト超過。`members` が空ならファイル単体（`path` はそのファイル）、
-/// 空でなければ階層の合計（`path` はディレクトリ、`size` は合計、`members` は構成ファイル）。
-/// `required_cut` は 30,000 バイト未満（29,999 以下）に戻すために最低限削る量。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentsOver {
-    pub path: String,
-    pub size: u64,
-    pub members: Vec<AgentsFile>,
-    pub required_cut: u64,
-}
-
-impl AgentsOver {
-    /// 階層の超過のうち、編集できる構成ファイルの合計が必要削減量を吸収できるか。
-    /// 単体ファイルは編集できるものだけがここに入るので常に true。
-    pub fn is_absorbable(&self) -> bool {
-        self.members.is_empty()
-            || self
-                .members
-                .iter()
-                .filter(|m| m.editable)
-                .map(|m| m.size)
-                .sum::<u64>()
-                > self.required_cut
-    }
-}
-
-/// AGENTS の超過を worker へ示す行（構成ファイルごとのバイト数・編集可否・最低削減量・目標を数値で）。
-pub fn agents_over_lines(agents: &[AgentsOver]) -> Vec<String> {
-    let target = AGENTS_MAX_BYTES * FIXUP_TARGET_PERCENT / 100;
-    let mut lines = Vec::new();
-    for a in agents {
-        if a.members.is_empty() {
-            lines.push(format!(
-                "- {}: currently {} bytes, but AGENTS files must stay under 30000 bytes. Remove at least {} bytes; aim for at most {} bytes.",
-                a.path, a.size, a.required_cut, target
-            ));
-            continue;
-        }
-        let listed = a
-            .members
-            .iter()
-            .map(|m| {
-                let state = if m.editable {
-                    "editable"
-                } else if m.is_override {
-                    "personal override, NOT editable"
-                } else {
-                    "NOT editable this time"
-                };
-                format!("  - {}: {} bytes ({state})", m.path, m.size)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        lines.push(format!(
-            "- The AGENTS files applied to `{}` are read together (root to child) and total {} bytes, but the total must stay under 30000 bytes. Remove at least {} bytes in total from the editable files below; aim to remove about {} bytes so the total is at most {} bytes. Members:\n{listed}\n  Start by moving detailed content out into other editable documents (for example DESIGN.md or files under docs/, whose file names must describe their content), leaving a short pointer to it, rather than trimming first; while doing so, merge duplicated or overlapping rules (keep each rule once, in the most general file) and drop outdated or low-value detail. The program re-measures the actual bytes after your edit.",
-            a.path,
-            a.size,
-            a.required_cut,
-            a.size.saturating_sub(target),
-            target
-        ));
-    }
-    lines
 }
 
 /// 文書の大きさの段階。上限の 80% を超えると分割の検討を促し（違反ではない）、上限に達すると既存の分割指示
@@ -2208,8 +2042,7 @@ pub enum SizeStage {
 
 /// 文字数 `chars`・バイト数 `bytes` の文書が、種類の上限（文字数・バイト数のどちらか一方でも）に対して
 /// どの段階か。80% は `n * 5 > 上限 * 4`（ちょうど 80% は含まない。u128 で比べ、あふれない）、
-/// 上限超過は `n > 上限`。AGENTS の 30,000 バイト未満は、種類の `max_bytes`（`AGENTS_MAX_BYTES` 以下に
-/// 丸め済み）で表す。
+/// 上限超過は `n > 上限`。上限は利用者が設定した `max_chars` / `max_bytes` だけ。
 pub fn size_stage(kind: &ResolvedKind, chars: u64, bytes: u64) -> SizeStage {
     let pairs = [(chars, kind.max_chars), (bytes, kind.max_bytes)];
     let any = |test: &dyn Fn(u128, u128) -> bool| {
@@ -2228,24 +2061,11 @@ pub fn size_stage(kind: &ResolvedKind, chars: u64, bytes: u64) -> SizeStage {
     }
 }
 
-/// 保守の開始時点で既に AGENTS が上限を超えているときの、最初のプロンプトへの追記（無ければ空文字）。
-/// 超過の解消そのものが必須の作業だと伝え、現在のバイト数・内訳・削減量を数値で渡す。
-pub fn agents_required_note(agents: &[AgentsOver]) -> String {
-    if agents.is_empty() {
-        return String::new();
-    }
-    format!(
-        " The AGENTS files in this repository ALREADY exceed the 30000-byte limit before this maintenance, and the program discards the whole maintenance output if the limit is still exceeded afterward. Bringing them under the limit is therefore a required part of this task, in addition to the normal maintenance:\n{}\n",
-        agents_over_lines(agents).join("\n")
-    )
-}
-
 /// 違反を直すための再実行用プロンプト（worker が読む文なので英語に固定）。
 /// 最初のプロンプトの繰り返しではなく、違反だけを具体的な数値つきで示す。
 pub fn fixup_prompt(
     kinds: &[ResolvedKind],
     violations: &[Violation],
-    agents: &[AgentsOver],
     allowed: &[String],
     split: &[(String, usize)],
 ) -> String {
@@ -2333,7 +2153,6 @@ pub fn fixup_prompt(
             }
         }
     }
-    lines.extend(agents_over_lines(agents));
     let mut creation: String = split
         .iter()
         .map(|(dir, count)| format!(" {}", split_creation_sentence(dir, *count)))
@@ -2362,20 +2181,12 @@ fn split_creation_sentence(dir: &str, count: usize) -> String {
 }
 
 /// 分割を許さない種類の `Merging` 行（worker が読む文なので英語に固定）。統合元が無ければ None。
-/// AGENTS で凍結したときは「今回は変更しない」の行にする。
 fn merging_line(
     root: &Path,
     scope: &Scope,
     kind: &ResolvedKind,
     memo: &mut SplitMemo,
 ) -> Option<String> {
-    let frozen = memo.merge_frozen(root, scope, kind);
-    if !frozen.is_empty() {
-        return Some(format!(
-            "- Merging: splitting is turned off for this kind, but merging {} into the AGENTS files would bring them to 30000 bytes or more, so do not change these files this time.",
-            frozen.join(", ")
-        ));
-    }
     let files = memo.candidates(root, scope, kind);
     if files.is_empty() {
         return None;

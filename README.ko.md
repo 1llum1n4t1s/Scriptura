@@ -133,7 +133,7 @@ paused = false
 | `guidance` | 문서의 용도(커스텀 종류는 필수, 최대 1000자). 내장 종류에는 쓸 수 없습니다. |
 | `create_if_missing` | 대상이 없을 때 생성해도 되는지 여부(내장 종류는 true, 커스텀 종류는 false). false이면 대상이 존재하지 않는 동안에는 허용 경로에도 프롬프트에도 나타나지 않습니다. |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`. 아래를 참조하십시오. |
-| `max_chars` / `max_bytes` | 문서의 상한(문자 수와 바이트 수). 둘 다 지정하면 둘 다 적용됩니다. `agents`의 `max_bytes`는 29,999 이하로만 설정할 수 있습니다. `[defaults]`의 `max_chars` / `max_bytes`(‘일반’ 화면)를 설정하면 CHANGELOG를 제외한 모든 문서에 같은 상한이 적용되며 이 종류별 값보다 우선합니다. 화면에서는 종류별 값을 더 이상 편집하지 않습니다. |
+| `max_chars` / `max_bytes` | 문서의 상한(문자 수와 바이트 수). 둘 다 지정하면 둘 다 적용됩니다. 키가 없으면 상한이 없으며 AGENTS도 같습니다. 새로 만드는 `config.toml`에는 `[kinds.agents]`와 `[kinds.design]`에 `max_chars = 3000`이 기록되고, 관리 화면에서 새로 만드는 사용자 지정 종류의 초기값도 3000입니다(기존 설정은 적힌 값 그대로). `[defaults]`의 `max_chars` / `max_bytes`(‘일반’ 화면)를 설정하면 CHANGELOG를 제외한 모든 문서에 같은 상한이 적용되며 이 종류별 값보다 우선합니다. 관리 화면의 종류 편집 화면에는 CHANGELOG 이외의 종류에 대해 최대 문자 수와 최대 바이트 수 입력란이 있으며, 비워 두고 저장하면 키가 삭제되어 상한이 없어집니다. |
 | `allow_split` | 상위 문서의 세부 내용을 분할 폴더로 옮기는 것을 허용할지 여부. 기본값은 `readme`만 OFF, `agents`·`design`·사용자 지정 종류는 ON이며 `changelog`에는 사용할 수 없습니다. 이 키를 쓴 설정은 1.0.21 이하에서는 읽을 수 없습니다. |
 | `split_dir` | 한도를 넘는 세부 내용을 옮길 수 있는 폴더(기본값 `docs/<id>`, `allow_split`이 ON이고 `max_chars` / `max_bytes`를 설정한 종류에서만 유효, `changelog`에는 사용할 수 없음). 파일 하나에 주제 하나, 최대 20개입니다. |
 | `instructions` | 추가 편집 지시(최대 2000자). `[defaults] instructions`(모든 종류가 공유)와 함께 2단계로 프롬프트 끝의 "사용자 설정에서 온" 부분에만 들어갑니다. 대상 경로, 안전 규칙, commit과 push의 처리 방식은 바꿀 수 없습니다. |
@@ -142,13 +142,13 @@ paused = false
 | `timing` | 실행 시점. 아래를 참조하십시오. |
 | `changelog` | CHANGELOG 설정(`changelog` 종류에서만). 아래를 참조하십시오. |
 
-`allow_split`이 OFF인 종류에 이미 분할 파일(지정한 `split_dir`, 없으면 `docs/<id>` 바로 아래의 추적 중인 `*.md`)이 있으면, 다음 유지 관리에서 상위 문서로 통합하고 분할 파일을 삭제합니다. AGENTS는 통합하면 30,000바이트에 들어가지 않을 것으로 보일 때 통합하지 않고 알림을 보냅니다. README는 기본적으로 분할하지 않으므로, 이미 `docs/readme`로 분할된 README는 다음 유지 관리에서 통합됩니다. 계속 분할하려면 `[kinds.readme]`에 `allow_split = true`를 쓰십시오. 관리 화면의 종류 편집 화면에는 "분할 허용" 체크박스가 있고, `docs list --json` / `docs show --json`은 `allowSplit`을 출력합니다.
+`allow_split`이 OFF인 종류에 이미 분할 파일(지정한 `split_dir`, 없으면 `docs/<id>` 바로 아래의 추적 중인 `*.md`)이 있으면, 다음 유지 관리에서 상위 문서로 통합하고 분할 파일을 삭제합니다. AGENTS도 커도 통합합니다. README는 기본적으로 분할하지 않으므로, 이미 `docs/readme`로 분할된 README는 다음 유지 관리에서 통합됩니다. 계속 분할하려면 `[kinds.readme]`에 `allow_split = true`를 쓰십시오. 관리 화면의 종류 편집 화면에는 "분할 허용" 체크박스가 있고, `docs list --json` / `docs show --json`은 `allowSplit`을 출력합니다.
 
 **템플릿**은 설정 폴더 아래의 `templates/<name>.md`로만 지정할 수 있습니다(저장소 안의 파일과 임의의 절대 경로는 허용되지 않습니다. CHANGELOG의 `builtin`은 내장된 Keep a Changelog 템플릿입니다). 실행 시점에 파일이 일반 파일(링크가 아님)이고, 16 KiB 이하이며, UTF-8이고, 개행과 탭 이외의 제어 문자가 없고, `<<<`가 없으며, 저장소 밖에 있는지 검사하며, 하나라도 실패하면 worker를 시작하지 않고 처리 완료 위치도 진행하지 않은 채 실행을 건너뜁니다(파일을 고치면 다음에 처리됩니다). 템플릿은 새 문서를 만들 때의 구조로 사용되며, 기존 문서에서는 기존 구조가 우선합니다.
 
 ### 유지 관리 후 검사
 
-한도(`max_chars` / `max_bytes`), `required_headings`, AGENTS가 30,000바이트 미만일 것, 릴리스된 CHANGELOG 항목의 불변성은 worker의 권한 모드(`restricted` / `bypass`)와 관계없이 Rust가 검사합니다. 한도나 필수 제목이 계속 위반이면 같은 hook 안에서 그 위반만 고치도록 worker를 최대 2번 다시 실행하고, 그래도 남으면 경고와 함께 commit하고 push합니다(경고는 hook 알림, `run-now --json`의 `warnings`, 기록에 표시됩니다). AGENTS가 30,000바이트 이상으로 남거나 릴리스된 CHANGELOG 항목이 바뀌면 worker의 출력을 폐기하고 commit 없이 유지보수를 마칩니다.
+한도(`max_chars` / `max_bytes`), `required_headings`, 릴리스된 CHANGELOG 항목의 불변성은 worker의 권한 모드(`restricted` / `bypass`)와 관계없이 Rust가 검사합니다. 한도나 필수 제목이 계속 위반이면 같은 hook 안에서 그 위반만 고치도록 worker를 최대 2번 다시 실행하고, 그래도 남으면 경고와 함께 commit하고 push합니다(경고는 hook 알림, `run-now --json`의 `warnings`, 기록에 표시됩니다). 릴리스된 CHANGELOG 항목이 바뀌면 worker의 출력을 폐기하고 commit 없이 유지보수를 마칩니다.
 
 ### 시점(`[kinds.<id>.timing]`)
 

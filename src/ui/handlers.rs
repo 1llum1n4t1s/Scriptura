@@ -85,7 +85,7 @@ fn current(state: &AppState) -> Current {
     let snap = config::read_at(&state.store.config_file);
     let (config, broken, missing) = match snap.loaded {
         Loaded::Ok(c) => (c, None, false),
-        Loaded::Missing => (Config::default(), None, true),
+        Loaded::Missing => (Config::initial(), None, true),
         // 理由は先頭行だけ、資格情報らしい部分は伏せる（TOML のエラーは該当行を抜粋するため）。
         Loaded::Invalid(reason) => (
             Config::default(),
@@ -323,7 +323,7 @@ where
     }
     let before = match snap.loaded {
         Loaded::Ok(c) => c,
-        Loaded::Missing => Config::default(),
+        Loaded::Missing => Config::initial(),
         Loaded::Invalid(reason) => {
             return update_error(
                 state,
@@ -1958,6 +1958,8 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         instructions: s.instructions.clone().unwrap_or_default(),
         required_headings: s.required_headings.join("\n"),
         split_dir: s.split_dir.clone().unwrap_or_default(),
+        max_chars: num_text(s.max_chars),
+        max_bytes: num_text(s.max_bytes),
         allow_split: s.allow_split.unwrap_or(defaults.allow_split),
         timing_when: value_choices(
             when_name(timing.when.unwrap_or(defaults.when)),
@@ -1994,6 +1996,7 @@ fn kind_form(id: &str, s: &KindSettings, is_new: bool) -> KindForm {
         cl_backfill_max_releases: num_text(cl.backfill_max_releases),
         cl_backfill_max_commits: num_text(cl.backfill_max_commits),
         ph_none: crate::t!("ui.kind.ph.none").to_string(),
+        ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
         ph_split_dir: crate::t!("ui.kind.ph.split_dir", value = kinds::default_split_dir(id)),
         ph_min_interval: crate::t!(
             "ui.kind.ph.value",
@@ -2062,6 +2065,11 @@ fn parse_kind_form(form: &FormData, id: &str) -> Result<KindSettings, String> {
     } else {
         form.text("split_dir")
     };
+    // 上限は欄の目印（hidden）があるときだけ読む（空欄はキー削除）。目印の無い POST は保存側で既存の値を引き継ぐ。
+    if id != "changelog" && form.get("limits_field").is_some() {
+        s.max_chars = parse_num(form, "max_chars", crate::t!("ui.kind.max_chars"))?;
+        s.max_bytes = parse_num(form, "max_bytes", crate::t!("ui.kind.max_bytes"))?;
+    }
     // 分割の可否は欄の目印（hidden）があるときだけ読む。目印の無い POST は保存側で既存の値を引き継ぐ。
     if id != "changelog" && form.get("allow_split_field").is_some() {
         s.allow_split = unless_default(
@@ -2302,7 +2310,11 @@ pub async fn kind_detail(
 
 pub async fn kind_new(State(state): State<AppState>) -> Response {
     let cur = current(&state);
-    let form = kind_form("", &KindSettings::default(), true);
+    let initial = KindSettings {
+        max_chars: Some(config::NEW_KIND_MAX_CHARS),
+        ..KindSettings::default()
+    };
+    let form = kind_form("", &initial, true);
     kind_page(&state, cur, form, None)
 }
 
@@ -2326,13 +2338,15 @@ pub async fn kind_save(
         Ok(s) => s,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
-    // 画面に欄が無い値は、保存で失わせない（種類別の上限・言語と、ファイルではないテンプレートの指定）。
+    // 画面に欄が無い値は、保存で失わせない（言語と、ファイルではないテンプレートの指定）。
     if let Some(old) = current(&state).config.kinds.get(&id) {
-        settings.max_chars = old.max_chars;
-        settings.max_bytes = old.max_bytes;
         settings.language = old.language.clone();
         if form.get("allow_split_field").is_none() {
             settings.allow_split = old.allow_split;
+        }
+        if id == "changelog" || form.get("limits_field").is_none() {
+            settings.max_chars = old.max_chars;
+            settings.max_bytes = old.max_bytes;
         }
         let prefix = format!("{}/", kinds::TEMPLATES_DIR);
         if settings.template.is_none() {

@@ -362,8 +362,8 @@ pub struct Defaults {
     /// （新規作成は日本語）。種類ごとの `language` より優先する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// 文書の最大文字数・最大バイト数。全種類に共通（CHANGELOG を除く。AGENTS はバイト数を 30,000 未満に
-    /// 丸める）。設定すると、種類ごとの（旧）`max_chars` / `max_bytes` より優先する。
+    /// 文書の最大文字数・最大バイト数。全種類に共通（CHANGELOG を除く）。
+    /// 設定すると、種類ごとの（旧）`max_chars` / `max_bytes` より優先する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -508,7 +508,24 @@ impl Default for Config {
     }
 }
 
+/// 新しく書く設定（`[kinds.agents]`・`[kinds.design]`）とカスタム種類の入力欄に入れる文字数の上限。
+/// 読み込みの既定ではなく、書き込み時にだけ入る（キーが無い設定は上限なし）。
+pub const NEW_KIND_MAX_CHARS: u64 = 3000;
+
 impl Config {
+    /// 設定ファイルが無いところへ新しく書くときの設定。AGENTS・DESIGN に 3000 文字の上限を書く。
+    /// 読み込み（ファイルが無いときの解決）には使わない（そちらは上限なし）。
+    pub fn initial() -> Self {
+        let limited = || KindSettings {
+            max_chars: Some(NEW_KIND_MAX_CHARS),
+            ..KindSettings::default()
+        };
+        let mut config = Self::default();
+        config.kinds.insert("agents".into(), limited());
+        config.kinds.insert("design".into(), limited());
+        config
+    }
+
     /// 旧動作互換（全リポジトリ・push・権限バイパス）。移行処理から使う。
     pub fn legacy_all_push() -> Self {
         Self {
@@ -1163,7 +1180,7 @@ fn acquire_config_lock(store: &Store) -> Result<rusqlite::Connection, UpdateErro
 /// 設定を楽観的排他つきで変更する（場所を指定する本体）。
 ///
 /// - `expected` が Some なら、ロック内で読んだ現在の版と一致しないと `Conflict`（何も書かない）。
-/// - `f` には現在の設定（ファイルが無ければ `Config::default()`）と「ファイルが在ったか」を渡す。
+/// - `f` には現在の設定（ファイルが無ければ `Config::initial()`）と「ファイルが在ったか」を渡す。
 ///   `f` は純粋・短時間にすること（Git・poll ロック・ネットワークを使わない）。設定ロックを持ったまま
 ///   呼ぶので、時間がかかると他の書き手を待たせる。`f` の Err は `Rejected` になり何も書かない。
 /// - 変更後は `validate` し、通らなければ `Invalid`。内容が同じ（ファイルが在り schema を正規化して等しい）
@@ -1192,7 +1209,7 @@ pub fn update_in<T>(
     let (loaded, legacy) = interpret(bytes.as_deref());
     let (original, existed) = match loaded {
         Loaded::Ok(c) => (c, true),
-        Loaded::Missing => (Config::default(), false),
+        Loaded::Missing => (Config::initial(), false),
         Loaded::Invalid(reason) => return Err(broken(reason)),
     };
     // ③ 変更と検証。

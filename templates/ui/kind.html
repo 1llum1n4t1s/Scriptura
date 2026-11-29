@@ -18,6 +18,9 @@
       {% if !form.builtin %}<label>{{ crate::locale::tr("ui.kind.paths") }}<textarea name="paths" rows="3">{{ form.paths }}</textarea></label>{% endif %}
       <label>{{ crate::locale::tr("ui.kind.when_missing") }}<select name="create_if_missing">{% for c in form.create_if_missing %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
       {% if !form.is_changelog %}<input type="hidden" name="allow_split_field" value="1"><label class="checkbox"><input type="checkbox" name="allow_split" value="1"{% if form.allow_split %} checked{% endif %}>{{ crate::locale::tr("ui.kind.allow_split") }}</label>{% endif %}
+      {% if !form.is_changelog %}<input type="hidden" name="limits_field" value="1"><label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="max_chars" inputmode="numeric" value="{{ form.max_chars }}" placeholder="{{ form.ph_no_limit }}"></label>
+      <label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="max_bytes" inputmode="numeric" value="{{ form.max_bytes }}" placeholder="{{ form.ph_no_limit }}"></label>
+      <p class="note">{{ crate::locale::tr("ui.kind.limits_note") }}</p>{% endif %}
       {% if !form.is_changelog %}<label>{{ crate::locale::tr("ui.kind.split_dir") }}<input name="split_dir" value="{{ form.split_dir }}" placeholder="{{ form.ph_split_dir }}"></label>{% endif %}
     </fieldset>
     <fieldset class="choices"><legend>{{ crate::locale::tr("ui.kind.section_timing") }}</legend>

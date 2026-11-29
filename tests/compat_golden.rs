@@ -58,7 +58,6 @@ fn present_scope(root: &PathBuf) -> Scope {
         agents: vec![root.join("AGENTS.md"), root.join("sub").join("AGENTS.md")],
         design: vec![root.join("DESIGN.md")],
         readme: vec![root.join("README.md")],
-        size_only: vec![root.join("other").join("AGENTS.md")],
         other: Default::default(),
     }
 }

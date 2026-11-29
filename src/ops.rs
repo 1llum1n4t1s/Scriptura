@@ -224,7 +224,7 @@ pub fn enable(
 ) -> OpResult<Enabled> {
     let (root, plan) = plan_enable(req).map_err(UpdateError::Rejected)?;
     // 事前確認: 壊れた設定・検証に通らない変更（未定義のカスタム種類など）では起点を記録しない。
-    let mut trial = peek(store, expected)?.unwrap_or_default();
+    let mut trial = peek(store, expected)?.unwrap_or_else(Config::initial);
     apply_enable(&mut trial, &plan);
     trial.validate().map_err(UpdateError::Invalid)?;
     maintenance::baseline(&root)
