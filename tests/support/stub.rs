@@ -123,6 +123,60 @@ fn main() {
                     .success()
             );
         }
+        if env::var("HOOK_STUB_REMOTE_ADVANCE").is_ok() {
+            // 別のセッションの push を模す。ローカルの HEAD は動かさず、リモートだけを 1 commit 進める。
+            let git = env::var_os("HOOK_REAL_GIT").unwrap();
+            let run = |args: &[&str], index: Option<&PathBuf>| {
+                let mut command = Command::new(&git);
+                command.args(args);
+                if let Some(index) = index {
+                    command.env("GIT_INDEX_FILE", index);
+                }
+                let out = command.output().unwrap();
+                assert!(out.status.success(), "{args:?}");
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            };
+            // `HOOK_STUB_REMOTE_ADVANCE_FILE` があれば、そのファイルを書き換えた木にする。
+            let tree = match env::var("HOOK_STUB_REMOTE_ADVANCE_FILE") {
+                Ok(file) => {
+                    let scratch = env::temp_dir().join(format!("remote-advance-{}", std::process::id()));
+                    let index = scratch.with_extension("index");
+                    fs::write(&scratch, "remote edit\n").unwrap();
+                    let blob = run(&["hash-object", "-w", scratch.to_str().unwrap()], None);
+                    run(&["read-tree", "HEAD"], Some(&index));
+                    run(
+                        &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{file}")],
+                        Some(&index),
+                    );
+                    let tree = run(&["write-tree"], Some(&index));
+                    let _ = fs::remove_file(&scratch);
+                    let _ = fs::remove_file(&index);
+                    tree
+                }
+                Err(_) => run(&["rev-parse", "HEAD^{tree}"], None),
+            };
+            // `HOOK_STUB_REMOTE_ADVANCE_DIVERGE` なら、開始時の HEAD の子孫にならない commit にする。
+            let diverge = env::var("HOOK_STUB_REMOTE_ADVANCE_DIVERGE").is_ok();
+            let parent = if diverge { "HEAD~1" } else { "HEAD" };
+            let commit = run(&["commit-tree", &tree, "-p", parent, "-m", "remote advance"], None);
+            let target = format!("{commit}:refs/heads/main");
+            // 別のクローンからの push と同じく、追跡ブランチ（origin/main）は進めない（push のあとで元に戻す）。
+            let tracking = run(&["rev-parse", "refs/remotes/origin/main"], None);
+            let mut push = vec!["push", "origin", target.as_str()];
+            if diverge {
+                push.insert(1, "--force");
+            }
+            assert!(
+                Command::new(&git)
+                    .args(&push)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            run(&["update-ref", "refs/remotes/origin/main", &tracking], None);
+        }
         std::process::exit(
             env::var("HOOK_STUB_EXIT")
                 .ok()

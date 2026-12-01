@@ -1,5 +1,5 @@
 # 設定と保守の契約
-- 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。保守は commit と push だけ。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
+- 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。保守は commit と push だけ（例外: 保守の実行中にリモートだけが進んだとき、開始時の HEAD の子孫で許可文書に触れないなら、公開の前に追跡ブランチを動かさずに取得し、ローカルを `merge --ff-only --no-autostash` で進める。追いつけなければ出力のパスだけを stash へ退避する。commit のあとで push が拒否されたときは、許可文書に触れていなければ保守の commit だけをリモートの上へ載せ直す。詳細は [head-change-carry-over.md](../design/head-change-carry-over.md)）。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
 - **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。`config::save` / `save_to` を外から呼ばない。変更関数はロック中に呼ぶので純粋・短時間にする。
 - **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意ありの push 登録以外は `paused` + `migrated_from` になり、`enable` でだけ再開する）。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - 設定ファイルが無い状態から `update_in` で作る（`Loaded::Missing`）ときは `Config::initial()`（`[kinds.agents]`・`[kinds.design]` に `max_chars = NEW_KIND_MAX_CHARS`（3000））を使う。旧形式の移行・履歴の復元では書き足さない。キーが無い種類は上限なし。

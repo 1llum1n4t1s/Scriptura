@@ -446,6 +446,312 @@ fn a_head_changed_record_is_carried_and_committed_by_the_next_maintenance() {
     assert_eq!(committed.target_commit, pushed);
 }
 
+impl Fixture {
+    /// worker の実行中にリモートだけが進む保守を 1 回走らせる（`edit` はリモートの新しい commit が書き換える
+    /// ファイル、`diverge` は開始時の HEAD の子孫にならない commit にする）。作業ツリーの他の変更は呼び出し側で作る。
+    fn maintain_with_remote_advance(&self, edit: Option<&str>, diverge: bool) {
+        self.hook("UserPromptSubmit");
+        self.push_change("one");
+        self.maintain_after_setup(edit, diverge);
+    }
+    fn maintain_after_setup(&self, edit: Option<&str>, diverge: bool) {
+        unsafe {
+            env::set_var("HOOK_STUB_REMOTE_ADVANCE", "1");
+            if let Some(file) = edit {
+                env::set_var("HOOK_STUB_REMOTE_ADVANCE_FILE", file);
+            }
+            if diverge {
+                env::set_var("HOOK_STUB_REMOTE_ADVANCE_DIVERGE", "1");
+            }
+        }
+        self.writes(json!({agents_path(self): "worker output"}));
+        self.hook("Stop");
+        unsafe {
+            for key in [
+                "HOOK_STUB_REMOTE_ADVANCE",
+                "HOOK_STUB_REMOTE_ADVANCE_FILE",
+                "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
+                "HOOK_STUB_WRITES",
+            ] {
+                env::remove_var(key);
+            }
+        }
+    }
+    /// 出力が stash に退避されて完了になり（出力は消えず stash にある）、作業ツリーに文書の出力が残らず、
+    /// ローカルの HEAD は動いていない。stash には出力のパスだけが入る。
+    fn assert_output_stashed_for_remote(&self, head_before: &str, output: &str) {
+        let state = self.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        let message = state["discarded"].as_str().unwrap_or_default();
+        assert!(message.contains("stash") && message.contains("AGENTS.md"), "{state}");
+        assert!(state["commit"].is_null() || state["commit"] == "", "{state}");
+        assert_eq!(self.agents_text(), "instructions");
+        assert_eq!(self.head(), head_before);
+        // 取得で追跡ブランチを進めない（進めると、poll が次の保守を始められなくなる）。
+        assert_eq!(self.git(&["rev-parse", "origin/main"]).trim(), head_before);
+        assert_eq!(self.git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(self.git(&["stash", "list"]).lines().count(), 1);
+        assert!(self.git(&["stash", "list"]).contains("Scriptura"));
+        assert_eq!(self.git(&["stash", "show", "--name-only", "stash@{0}"]).trim(), "AGENTS.md");
+        assert_eq!(self.git(&["show", "stash@{0}:AGENTS.md"]), output);
+    }
+    /// 別のクローンから、リモートへ 1 commit を push する（bot の自動マージ相当）。追跡ブランチは進まない。
+    fn bot_push(&self, file: &str) {
+        let real = env::var("HOOK_REAL_GIT").unwrap();
+        let bot = self.base.join("bot");
+        let run = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new(&real).current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        if !bot.exists() {
+            run(&self.base, &["clone", "-b", "main", self.remote.to_str().unwrap(), "bot"]);
+            run(&bot, &["config", "user.email", "bot@example.invalid"]);
+            run(&bot, &["config", "user.name", "bot"]);
+            run(&bot, &["config", "core.autocrlf", "false"]);
+        }
+        run(&bot, &["pull", "--ff-only"]);
+        fs::write(bot.join(file), "bot edit\n").unwrap();
+        run(&bot, &["add", file]);
+        run(&bot, &["commit", "-m", "bot"]);
+        run(&bot, &["push", "origin", "HEAD:main"]);
+    }
+}
+
+#[test]
+fn a_remote_that_changed_an_allowed_document_the_worker_left_alone_stashes_the_output() {
+    // worker は AGENTS.md だけを書き、リモートは README.md（許可文書）を変える。追いつくと確認で
+    // 文書が変わったことになるので、追いつかずに出力を stash へ退避して完了にする。
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    f.maintain_after_setup(Some("README.md"), false);
+    f.assert_output_stashed_for_remote(&head, "worker output");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_staged_record_is_stashed_without_leaving_anything_in_the_index() {
+    let f = Fixture::new();
+    f.stub_git();
+    f.writes(json!({agents_path(&f): "changed"}));
+    unsafe { env::set_var("HOOK_GIT_FAIL_COMMIT", "1") };
+    assert!(f.maintain().unwrap().contains("commit"));
+    assert_eq!(f.state()["phase"], "staged");
+    unsafe {
+        env::remove_var("HOOK_GIT_FAIL_COMMIT");
+        env::remove_var("HOOK_STUB_WRITES");
+    }
+    let head = f.head();
+    f.bot_push("AGENTS.md");
+    let _ = f.maintain();
+    f.assert_output_stashed_for_remote(&head, "changed");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_staged_record_catches_up_and_refreshes_its_index() {
+    let f = Fixture::new();
+    f.stub_git();
+    f.writes(json!({agents_path(&f): "changed"}));
+    unsafe { env::set_var("HOOK_GIT_FAIL_COMMIT", "1") };
+    assert!(f.maintain().unwrap().contains("commit"));
+    unsafe {
+        env::remove_var("HOOK_GIT_FAIL_COMMIT");
+        env::remove_var("HOOK_STUB_WRITES");
+    }
+    f.bot_push("source.txt");
+    assert_eq!(f.maintain(), None);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "changed");
+    assert_eq!(f.git(&["show", "HEAD:source.txt"]), "bot edit\n");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.head()
+    );
+}
+
+#[test]
+fn a_remote_that_advanced_without_touching_the_output_is_caught_up_and_published() {
+    let f = Fixture::new();
+    f.maintain_with_remote_advance(None, false);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert!(state["notes"].to_string().contains("進めてから"), "{state}");
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "worker output");
+    assert_eq!(f.git(&["log", "-2", "--format=%s"]).lines().nth(1), Some("remote advance"));
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert_eq!(f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(), f.head());
+}
+
+#[test]
+fn a_remote_that_changed_another_file_is_caught_up_and_published() {
+    let f = Fixture::new();
+    f.maintain_with_remote_advance(Some("source.txt"), false);
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "worker output");
+    assert_eq!(f.git(&["show", "HEAD:source.txt"]), "remote edit\n");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert_eq!(f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(), f.head());
+}
+
+#[test]
+fn a_remote_that_touched_the_output_path_stashes_the_output() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    f.maintain_after_setup(Some("AGENTS.md"), false);
+    f.assert_output_stashed_for_remote(&head, "worker output");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_remote_that_is_not_a_descendant_stashes_the_output() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    f.maintain_after_setup(None, true);
+    f.assert_output_stashed_for_remote(&head, "worker output");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_fast_forward_blocked_by_local_changes_stashes_only_the_output_and_keeps_the_branch() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    // 利用者の未コミットの編集が、リモートの新しい commit と衝突する。
+    fs::write(f.root.join("source.txt"), "local dirty").unwrap();
+    f.maintain_after_setup(Some("source.txt"), false);
+    // stash には出力のパスだけが入り、利用者の編集は作業ツリーに残る。
+    f.assert_output_stashed_for_remote(&head, "worker output");
+    assert_eq!(fs::read_to_string(f.root.join("source.txt")).unwrap(), "local dirty");
+}
+
+impl Fixture {
+    /// push が失敗して push_pending（commit 済み）で止まった保守を作る。
+    fn stop_with_a_failed_push(&self) -> String {
+        self.hook("UserPromptSubmit");
+        self.push_change("one");
+        self.stub_git();
+        self.writes(json!({agents_path(self): "changed"}));
+        unsafe { env::set_var("HOOK_GIT_FAIL_PUSH", "1") };
+        let first = self.hook("Stop").expect("push の失敗で止まるはず");
+        assert!(first.contains("push"), "{first}");
+        unsafe { env::remove_var("HOOK_STUB_WRITES") };
+        assert_eq!(self.state()["phase"], "push_pending");
+        self.head()
+    }
+}
+
+#[test]
+fn a_rejected_push_is_rebased_onto_the_remote_and_published() {
+    let f = Fixture::new();
+    let commit = f.stop_with_a_failed_push();
+    f.bot_push("source.txt");
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    let note = f.hook("Stop").expect("載せ直しの通知があるはず");
+    assert!(note.contains("載せ直"), "{note}");
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert_ne!(f.head(), commit);
+    assert_eq!(f.git(&["log", "-2", "--format=%s"]).lines().nth(1), Some("bot"));
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "changed");
+    assert_eq!(f.git(&["show", "HEAD:source.txt"]), "bot edit\n");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.head()
+    );
+}
+
+#[test]
+fn a_rebased_commit_whose_push_fails_again_is_resumed_by_the_next_poll() {
+    // 載せ直したあとにまた push が失敗しても、記録の head は移っているので、処理対象の push（moved_from）で
+    // 再開できなければならない。
+    let f = Fixture::new();
+    f.stop_with_a_failed_push();
+    f.bot_push("source.txt");
+    let _ = f.hook("Stop");
+    let state = f.state();
+    assert_eq!(state["phase"], "push_pending", "{state}");
+    assert!(!state["moved_from"].as_str().unwrap_or_default().is_empty(), "{state}");
+    let started_from = state["moved_from"].as_str().unwrap().to_owned();
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    let _ = f.hook("Stop");
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.head()
+    );
+    // 処理済み位置は開始時の push のまま（載せ直しで間に入った bot の commit も次の保守の範囲に入る）。
+    assert_eq!(f.cursor().map(|c| c.1), Some(started_from));
+}
+
+#[test]
+fn a_rebased_commit_published_by_the_user_keeps_the_cursor_at_the_start_push() {
+    let f = Fixture::new();
+    f.stop_with_a_failed_push();
+    f.bot_push("source.txt");
+    let _ = f.hook("Stop");
+    let state = f.state();
+    assert_eq!(state["phase"], "push_pending", "{state}");
+    let started_from = state["moved_from"].as_str().unwrap().to_owned();
+    // 利用者が載せ直された commit を自分で公開してから、保守が再開する。
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    f.git(&["push", "origin", "HEAD:main"]);
+    let _ = f.hook("Stop");
+    // 次の保守の範囲は開始時の push から始まる（間の bot の commit も入る）。
+    let runs = f.runs();
+    let bases: Vec<_> = runs.iter().map(|r| (r.run.base_commit.clone(), r.run.target_commit.clone(), r.run.outcome.clone())).collect();
+    let last = runs.last().expect("保守の履歴があるはず");
+    // 範囲の始点は、最初の保守の始点のまま（開始時の push より後には進まない）。
+    assert_eq!(last.run.base_commit, runs[0].run.base_commit, "{bases:?} started={started_from}");
+    assert_ne!(last.run.base_commit, f.head());
+}
+
+#[test]
+fn a_rejected_push_with_a_remote_change_to_a_document_keeps_the_commit_and_stops() {
+    let f = Fixture::new();
+    let commit = f.stop_with_a_failed_push();
+    f.bot_push("README.md");
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    let message = f.hook("Stop").expect("止まるはず");
+    assert!(message.contains("公開せずに止め"), "{message}");
+    assert_eq!(f.head(), commit);
+    assert_eq!(f.state()["phase"], "push_pending");
+}
+
+#[test]
+fn a_caught_up_record_that_stops_before_the_commit_is_resumed_by_the_next_poll() {
+    // 追いついた（ローカルを進めた）あとで commit が失敗して止まっても、記録の head は移っているので、
+    // 処理対象の push（moved_from）で再開できなければならない（出力が作業ツリーに残り続けない）。
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    f.stub_git();
+    f.bot_push("source.txt");
+    f.writes(json!({agents_path(&f): "changed"}));
+    unsafe { env::set_var("HOOK_GIT_FAIL_COMMIT", "1") };
+    let first = f.hook("Stop").expect("commit の失敗で止まるはず");
+    assert!(first.contains("commit"), "{first}");
+    unsafe {
+        env::remove_var("HOOK_GIT_FAIL_COMMIT");
+        env::remove_var("HOOK_STUB_WRITES");
+    }
+    assert!(!f.state()["moved_from"].as_str().unwrap_or_default().is_empty());
+    let _ = f.hook("Stop");
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "changed");
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
 #[test]
 fn an_output_with_a_hard_violation_is_not_carried() {
     // 引き継ぐ内容が保守後検査のハード違反（CHANGELOG のリリース済み節の改変）になるなら引き継がない。
@@ -851,6 +1157,9 @@ impl Fixture {
                 "HOOK_STUB_GH_BLOCK_AFTER",
                 "HOOK_CHILD_EXIT",
                 "HOOK_STUB_HEAD_CHANGE",
+                "HOOK_STUB_REMOTE_ADVANCE",
+                "HOOK_STUB_REMOTE_ADVANCE_FILE",
+                "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
                 "HOOK_GIT_UNCERTAIN_OPERATION",
                 "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
                 "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
@@ -1063,6 +1372,9 @@ impl Drop for Fixture {
                 "HOOK_STUB_GH_BLOCK_AFTER",
                 "HOOK_CHILD_EXIT",
                 "HOOK_STUB_HEAD_CHANGE",
+                "HOOK_STUB_REMOTE_ADVANCE",
+                "HOOK_STUB_REMOTE_ADVANCE_FILE",
+                "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
                 "HOOK_GIT_UNCERTAIN_OPERATION",
                 "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
                 "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
