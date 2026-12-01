@@ -1,16 +1,14 @@
 # 設定と保守の契約
-- 監視範囲外（`watch.folders` が空・どのフォルダーの配下でもない・`watch.exclude` の配下・対象外のブランチ・サブモジュール）・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。保守は commit と push だけ（例外: リモート先行時の追いつき・stash 退避・保守の commit の載せ直し。[remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。リポジトリの登録（`enable` / `disable`・`[[repository]]`・`[enrollment]`・`paused`）は無い。廃止した `worker.max_budget_usd` は拒否する。
-- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。`config::save` / `save_to` を外から呼ばず、変更関数は純粋・短時間にする。
-- **schema は 4 で保存する**。1〜3・省略は旧形式で、読み込み時に変換する（`[[repository]]`・`[enrollment]`・`consent`・`mode` は捨て、`watch.folders` は空。登録は移行しない。次の hook か CLI の書き込みが 1 回だけ保存して件数を通知する。旧版のバイナリは schema 4 を `schema_newer` の Invalid として扱い、保守も書き込みもせず通知だけする）。`[watch]`（`folders`・`exclude`・`branches`）は、絶対パス・重複なし・各最大 64 件（`branches` は空文字なし）で、違反すると設定全体が不正。詳細は [watch-folders.md](../design/watch-folders.md)。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
-- 設定ファイルが無い状態から `update_in` で作るときは `Config::initial()`（agents・design に `max_chars = NEW_KIND_MAX_CHARS`（3000））を使う。移行・復元では書き足さず、キーが無い種類は上限なし。
-- 範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加・履歴の復元）は、保存前に poll ロックの下で `maintenance::record_watch_expanded(before, after)` が `poll_metadata.watch_expansions`（`{at, before}` の列、上限 32 件で古いものから捨てる。互換で最新の時刻を `watch_expanded_at` にも書く）へ記録し、hook は push の時刻（整数秒）より後の最初の記録（`floor(at) > pushed_at`）の `before` で範囲内だったかを見て、範囲外・不明の push だけを見送る（`Watch::skip_reason`。`run-now` は判定しない）。hook は poll ロックの中で設定を読み直し、その範囲で照合・判定する（読めなければ何もしない）。手での設定編集は、hook が最後に見た範囲（`poll_metadata.watch_seen`。初回は範囲なしとみなす）との差で拡大を補って記録し、記録の時刻は設定ファイルの更新時刻（最後に見た時刻以上・現在時刻以下）にする。保守の実行中は poll ロックを待たないので、範囲を広げる操作は `maint.busy` で断る。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す（`poll_queue` もこの形。[poll-queue.md](../design/poll-queue.md)）。
-- 契約の正本は同名のテスト（`tests/{maintenance,config,kinds,timing,changelog,ops,ui,cli,plugin_layout}.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/`（改行変換しない）で固定する。
-- 状態と導入先は `src/paths.rs` が決める。テストは必ず `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
-- worker の事後検査: 作業ツリーの全体比較（無視ファイルは外す）は権限モードに関係なく行う。対象外の変更は `restricted` なら違反、`bypass` なら触れずに残し文書の出力だけを公開する（[concurrent-bypass-changes.md](../design/concurrent-bypass-changes.md)）。許可パスの照合は `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
-- 文書の種類は組み込み 4 種と `[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
-- **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）の違反は、違反だけを直す再実行のあと、ソフト（警告つき公開）とハード（出力を破棄）に分ける（[limit-violation-handling.md](../design/limit-violation-handling.md)）。上限は利用者設定の `max_chars` / `max_bytes` だけ（AGENTS の隠れた上限は無い）。AGENTS は構造（`agents_layout_error` / `agents_tree_layout_error`）だけ検査する。
-- **commit 前の `diff --check`** は、HEAD の版の行末がすべて CRLF のパスだけ `core.whitespace` に `cr-at-eol` を足して行う（LF・混在の文書の CR と行末の空白は違反のまま）。
-- **分割先（`split_dir`）と分割の許可（`allow_split`）**: 分割は種類ごとの許可制で、省略時は README だけ OFF（CHANGELOG には書けない）。OFF の種類は分割ファイルを親文書へ統合する。名前・作成・統合・事後検査と、早めの分割の割合（`split_hint_percent`: 0・50・60・70・80・90、省略は 80）は [split-dir-contract.md](split-dir-contract.md)。
-- **CHANGELOG の契約**: worker が編集してよいのは `Unreleased` 節だけで、リリース済み節は変えない。未リリース節の判定・版の節への移動・履歴の渡し方は [changelog-contract.md](changelog-contract.md)。
-- **保守履歴**: worker を起動した保守と失敗した回（hook・run-now）だけを、`poll_repository_with` の後に 1 回 `maintenance_runs` へ書く（`runlog::record`。ベストエフォート、本文・差分は持たない）。上限は DESIGN.md。
-- `ops::restore` は、監視の範囲が広がる版（フォルダーの追加・除外の解除・ブランチの追加）を復元するとき、保存前に範囲の拡大を記録する。
+- 監視範囲外・サブモジュール・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」（壊れた設定は書き換えない）。保守は commit と push だけ（例外は [remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。登録は無く、廃止した `worker.max_budget_usd` は拒否する。
+- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・`Revision` 照合・`config-history/` への退避（50 件）・アトミック保存）。変更関数は純粋・短時間にする。
+- **schema は 4 で保存する**。旧形式（1〜3）の変換と `[watch]` の検査・範囲の拡大の記録（`maint.busy` を含む）は [watch-folders.md](../design/watch-folders.md)。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
+- 設定ファイルが無いときは `Config::initial()`（agents・design に `max_chars = 3000`）で作る。移行・復元では書き足さない。`ops::restore` も範囲が広がるなら拡大を記録する。
+- 状態 DB の版は 1 のまま、新しい表は `CREATE TABLE IF NOT EXISTS` で足す（[poll-queue.md](../design/poll-queue.md)）。
+- 契約の正本は同名のテスト（`tests/*.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/` で固定する。テストは `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
+- worker の事後検査: 作業ツリーの全体比較は常に行い、対象外の変更は `restricted` なら違反、`bypass` なら残して文書の出力だけを公開する（[concurrent-bypass-changes.md](../design/concurrent-bypass-changes.md)）。許可パスは `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
+- 種類は組み込み 4 種とカスタム（最大 20、固定パス・ASCII・文書拡張子。id `new` は予約）。**CHANGELOG とカスタムはオプトイン**。組み込みの `paths` / `guidance`、カスタムの組み込み対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・重複のパスは拒否する。
+- **種類の検査は権限モードに関係なく Rust が行う**。上限（`max_chars` / `max_bytes` だけ）・`required_headings`・分割の違反は、違反だけを直す再実行の後にソフトとハードに分ける（[limit-violation-handling.md](../design/limit-violation-handling.md)）。AGENTS は構造だけ検査する。
+- **commit 前の `diff --check`** は、HEAD の版が全行 CRLF のパスだけ `cr-at-eol` を足す。
+- **分割**は種類ごとの許可制（省略時は README だけ OFF、CHANGELOG は不可）。OFF の種類は分割ファイルを統合する。詳細と `split_hint_percent` は [split-dir-contract.md](split-dir-contract.md)。
+- **CHANGELOG** は `Unreleased` 節だけ編集できる（[changelog-contract.md](changelog-contract.md)）。
+- **保守履歴**は worker を起動した回と失敗した回だけを `maintenance_runs` へ 1 回書く（`runlog::record`、ベストエフォート）。
