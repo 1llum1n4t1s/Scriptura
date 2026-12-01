@@ -4,7 +4,7 @@
 
 Scriptura 会在你向自己的仓库 push 之后，于后台维护 `AGENTS.md` / `DESIGN.md` / `README.md`（以及作为可选项的 `CHANGELOG.md` 和用户自定义的文档）。它由 Claude Code 的 hook 启动（在通过 Bash 或 PowerShell 工具执行 `git push` 之后，以及会话开始时补处理遗漏的 push），维护工作由 Claude Code CLI 执行（默认是 `claude -p --model claude-sonnet-5-5 --effort medium`）。
 
-- **默认安全。** 在你用 `scriptura enable`（或在管理界面）注册仓库之前，什么都不会运行，而启用需要远程仓库（remote）和上游分支（upstream）。没有审核步骤：每次 push 之后，worker 会更新对象文档，Scriptura 会自动 commit 并 push；维护后的检查发现对象文档之外有改动时，不会 commit。同意记录和以前的 `propose` 模式（更新提案）已被移除（参见“旧设置的迁移”）。
+- **默认安全。** 在你用 `scriptura watch add --path <文件夹>`（或在管理界面）指定监视文件夹之前，什么都不会运行，而且只处理对这些文件夹下的仓库的 push。没有审核步骤：每次 push 之后，worker 会更新对象文档，Scriptura 会自动 commit 并 push；维护后的检查发现对象文档之外有改动时，不会 commit。仓库注册（`enable` / `disable`）、同意记录和以前的 `propose` 模式（更新提案）已被移除（参见“旧设置的迁移”）。
 - 设置只从用户主目录下的单个文件（`config.toml`）及其同级的 `templates/` 文件夹读取。仓库内文件所做的启用或配置一律不读取（这样，仅仅 clone 了别人的仓库，也绝不会触发自动行为）。
 - 设置也可以在 `scriptura ui`（基于浏览器的管理界面，见下文）中编辑。
 
@@ -59,16 +59,16 @@ worker 不会继承桌面会话的中继设置，因此请事先在独立的 CLI
 
 ## 首次设置
 
-在你希望维护的仓库中，执行以下任一操作。
+把包含你希望维护的仓库的文件夹（存放你的仓库的上级文件夹，或单个仓库）指定为监视文件夹。无需逐个注册仓库。执行以下任一操作。
 
-- 如果已安装插件：在 Claude Code 中运行 `/scriptura:setup`（它会先在聊天中确认文档将被自动 commit 并 push，然后运行 `scriptura enable`）。
+- 如果已安装插件：在 Claude Code 中运行 `/scriptura:setup`（它会先在聊天中确认文档将被自动 commit 并 push，然后运行 `scriptura watch add`）。
 - 直接通过命令行：
 
 ```powershell
-scriptura enable --repo D:\Dev\MyRepo
+scriptura watch add --path D:\Dev
 ```
 
-`enable` 需要远程仓库、分支（不能是 detached HEAD）和上游分支；省略 `--branches` 时只以当前分支为对象。此后，每次 push 之后文档都会被自动 commit 并 push（参见“费用与数据传输”）。注册之前，`enable` 会把“当前的 push 状态”记录为已处理，因此启用之前的 push 之后也不会被处理。以前的 `--mode` 和 `--accept-consent` 选项已被移除，指定它们会报错并被拒绝。
+`--path` 是已存在文件夹的绝对路径。只有当 hook 收到的仓库根目录位于该文件夹之下（包括完全一致；按路径段比较，Windows 下不区分大小写），不在排除项（`watch exclude add --path <文件夹>`，包括其下的所有内容；`pause` 效果相同）之下，并且当前分支是目标分支（默认是 `main` 和 `master`；可用 `watch branches set <分支>...` 修改）时，才会进行维护。不会遍历文件夹，子模块不在对象之内。扩大范围的操作（添加文件夹、解除排除、添加分支、恢复历史）会把该时刻记录到状态 DB，此前的 push 之后也不会被处理（`run-now` 不受影响）。此后，每次符合条件的 push 之后文档都会被自动 commit 并 push（参见“费用与数据传输”）。以前的 `scriptura enable` / `disable` 以及 `--mode`、`--accept-consent` 选项已被移除，指定它们会报错并被拒绝。
 
 ## 配置文件
 
@@ -78,12 +78,17 @@ scriptura enable --repo D:\Dev\MyRepo
 | macOS | `~/Library/Application Support/Scriptura/config.toml` |
 | Linux | `$XDG_CONFIG_HOME/scriptura/config.toml`（默认为 `~/.config/scriptura/config.toml`） |
 
-可以用 `SCRIPTURA_CONFIG`（文件的绝对路径）或 `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）覆盖。它通常由 `enable` / `disable` / `pause` / `resume` 和管理界面改写，因此无需手动编辑。配置损坏、含未知键，或 `schema` 版本过新时，会退回为“什么都不做”，且 `enable` 等命令会失败而不改写它。
+可以用 `SCRIPTURA_CONFIG`（文件的绝对路径）或 `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）覆盖。它通常由 `watch` / `pause` / `resume` 和管理界面改写，因此无需手动编辑。配置损坏、含未知键，或 `schema` 版本过新时，会退回为“什么都不做”，且 `watch add` 等命令会失败而不改写它。
 
-保存时总是写入 `schema = 3`。`schema` 为 1、2 或省略（由旧版 Scriptura 写入）的文件会被当作旧格式，在读取时转换（参见“旧设置的迁移”）；比 3 更新的 schema 会退回到“什么都不做”。旧版 Scriptura 读取 schema 3 的文件时同样什么都不做，因此同时使用插件版和 Setup 版时，请两者都更新。
+保存时总是写入 `schema = 4`。`schema` 为 1 至 3 或省略（由旧版 Scriptura 写入）的文件会被当作旧格式，在读取时转换（不会沿用仓库注册；参见“旧设置的迁移”）；比 4 更新的 schema 会退回到“什么都不做”。旧版 Scriptura 读取 schema 4 的文件时同样什么都不做，因此同时使用插件版和 Setup 版时，请两者都更新。
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]                            # 监视文件夹（绝对路径；留空或省略表示什么都不做；最多 64 个）
+exclude = ["D:/Dev/Scratch"]                    # 连同其下内容一起排除（代替暂停；最多 64 个）
+branches = ["main", "master"]                   # 目标分支（省略时为 main 和 master）
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md"]
@@ -95,18 +100,9 @@ effort = "medium"
 timeout_secs = 1200                             # 60..=1500（比 hook 的 1800 秒短）
 permission = "restricted"                       # restricted / bypass
 claude_path = ""                                # 留空表示在 PATH 中查找（指定时为绝对路径）
-
-[enrollment]
-policy = "explicit"                             # explicit / remote-owner / all
-owners = []                                     # 用于 remote-owner，例如 "github.com/acme"
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-remote = "github.com/me/myrepo"                 # 预期的 push 目标（不一致则跳过）
-branches = ["main"]                             # 留空表示不限制
-documents = ["README.md"]
-paused = false
 ```
+
+`folders` 和 `exclude` 是绝对路径；相对路径、空项或（规范化后）重复项会使整个设置无效，什么都不会运行。`defaults.documents`、`[kinds.*]` 和 `[worker]` 对所有被监视的仓库共用，不能按仓库修改。
 
 ## 文档种类
 
@@ -120,7 +116,7 @@ paused = false
 | `changelog` | 根目录的 `CHANGELOG.md` | **可选启用**（仅当 `documents` 中列出 `CHANGELOG.md` 时） |
 | 自定义（`[kinds.<id>]`） | 在 `paths` 中以固定路径列出的文档（最多 20 种；id 以小写字母开头，由小写字母、数字和连字符组成，最长 32 个字符） | 仅当 `documents` 中列出该 id 时 |
 
-对象种类列在 `defaults.documents` 中（会被各仓库的 `documents` 覆盖），可以用文档名（`"CHANGELOG.md"`）或 id（`"changelog"`；自定义种类则用其 id）来写。只有原来 3 种的配置，只要不写任何按种类的设置，行为就与以往完全一致（传给 worker 的提示词也相同）。
+对象种类列在 `defaults.documents` 中，可以用文档名（`"CHANGELOG.md"`）或 id（`"changelog"`；自定义种类则用其 id）来写。只有原来 3 种的配置，只要不写任何按种类的设置，行为就与以往完全一致（传给 worker 的提示词也相同）。
 
 ### 按种类设置（`[kinds.<id>]`）
 
@@ -175,10 +171,13 @@ paused = false
 - 用标签匹配版本时，去掉 `release_tag` 固定前缀（`v*` 的 `v`、`release-*` 的 `release-` 等）后的版本名也视为匹配（`## [1.2.0]`）。`## Version 1.2.0`、`## 2026-01-01 (v1.2.0)`、`## [v1.2.0]` 这样的标题也对应标签 `1.2.0`。以 BOM 开头的文档，其第一行的标题也能识别。违规原因不会输出标题文字，而是用编号给出，例如“第 n 个版本节”。对于已发布节的链接引用定义，还会检查其内容和顺序是否被保留，以及现有标签是否被重新定义。
 - 限制：无法检测只 push 标签的情况（`git push --tags`）。它会在下一次分支 push 时，或使用 `--follow-tags` 时被识别。维护 `CHANGELOG.md` 时，更新同一文件的发布流程可能会产生冲突（`doctor` 会指出这一点）。
 
-### 配置示例（schema 3）
+### 配置示例（schema 4）
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md", "CHANGELOG.md", "architecture"]
@@ -206,15 +205,11 @@ required_headings = ["Overview"]
 [kinds.architecture.timing]
 paths = ["src/**", "Cargo.toml"]
 min_interval_hours = 24
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-documents = ["README.md", "CHANGELOG.md"]
 ```
 
 ## 设置的写入与变更历史
 
-所有设置的写入，无论来自 CLI、管理界面还是旧用户的自动迁移，都走同一条路径（`src/ops.rs` 和 `config::update_in`）。写入者通过状态文件夹中的 `config-lock.sqlite3` 串行化，管理界面会比对它所显示的版本（文件的 SHA-256；文件不存在时为 `missing`），如果文件已在别处被改动，则不保存并提示你重新加载（CLI 不比对版本）。保存之前，会把先前的内容保存到状态文件夹的 `config-history/` 中（保留 50 条），并且保存是原子的。已损坏的配置不会被改写。没有任何变化的操作既不保存，也不保存历史。在管理界面的“设置变更历史”中，可以查看差异并恢复；恢复之前的内容同样会保存到历史中。当恢复会新增注册（包括已暂停的）时，会在保存之前记录每个注册的起点（用于避免处理启用之前的 push 的位置）。会新增有效注册（既未暂停，也不是被迁移停止的）或把注册变为有效的恢复会被拒绝，并引导到 `enable`（它会检查远程仓库和上游分支）；被迁移停止的注册也不能通过恢复来重新启用。
+所有设置的写入，无论来自 CLI 还是管理界面，都走同一条路径（`src/ops.rs` 和 `config::update_in`）。写入者通过状态文件夹中的 `config-lock.sqlite3` 串行化，管理界面会比对它所显示的版本（文件的 SHA-256；文件不存在时为 `missing`），如果文件已在别处被改动，则不保存并提示你重新加载（CLI 不比对版本）。保存之前，会把先前的内容保存到状态文件夹的 `config-history/` 中（保留 50 条），并且保存是原子的。已损坏的配置不会被改写。没有任何变化的操作既不保存，也不保存历史。在管理界面的“设置变更历史”中，可以查看差异并恢复；恢复之前的内容同样会保存到历史中。当恢复会扩大监视范围（添加文件夹、解除排除、添加分支）时，会在保存之前记录该时刻，使范围扩大之前的 push 之后不会被处理。
 
 ## 管理界面（`scriptura ui`）
 
@@ -231,8 +226,8 @@ scriptura ui --autostart on|off
 - **“应用更新”面板（仅 Setup 版）**：“设置 › 应用”（`/settings/app#updates`）中的“应用更新”面板显示当前版本，提供自动更新和登录时常驻的复选框、“检查更新”按钮，以及“安装更新”按钮（有新版本时显示）。检查会忽略 24 小时的间隔，且不会下载。安装会下载并验证签名者；如果安装目录中没有其他 Scriptura 进程（hook、worker、另一个管理界面）在运行，也没有正在执行的 run-now，就请求更新器应用更新并结束管理界面（否则不做任何事，并提示稍后重试；不会强制终止任何进程）。常驻时由更新器启动新版本，已打开的标签页会在重启完成后自动重新登录（若未恢复，请从托盘（菜单栏）图标重新打开管理界面）。从终端启动的管理界面只会退出。托盘菜单中的“检查更新”会打开 `/settings/app?check_updates=1#updates` 并自动开始检查。没有 JavaScript 时，同样的按钮仍可使用，结果显示在单独的界面中。在非 Setup 版中，面板只显示“仅 Setup 版可用”。
 - **防护**：每次启动生成的一次性密钥 URL（`/auth?key=…`）只能兑换一次会话 cookie（`HttpOnly; SameSite=Strict`）（没有该 cookie，响应为 401）。Host 必须只能是 `127.0.0.1:<port>` 或 `localhost:<port>`；如果存在 Origin，则必须同源；POST 要求同源（`Origin` 或 `Sec-Fetch-Site`）以及 CSRF 令牌。响应头会加上 CSP、`nosniff`、`no-store` 等，并且绝不显示机密值。由于浏览器不按端口隔离 cookie，该 cookie 也会发送给同一台 PC 上运行在其他 127.0.0.1 端口的服务（同一用户的进程本来就能接触设置文件，因此唯一的顾虑是权限不同的本地服务）。
 - **冲突**：保存时会比对它所显示的版本，如果文件已在别处被改动，则提示你重新加载。
-- **确认界面**：启用仓库（文档会被自动 commit 并 push）、把权限切换为 `bypass`、把自动注册策略改为 `all` / `remote-owner`（你 push 的所有仓库，或所列所有者名下的所有仓库都会被维护）、添加自定义种类的对象路径、移除注册，以及 `run-now`（以及恢复到包含这些内容的历史版本），第一次提交时不会写入，而是显示变更清单并要求一次性确认（10 分钟内有效）。
-- **界面**：页眉有四项（语言选择在页脚）：概览（警告、实时显示正在运行和等待中的维护与进程、最近的维护、仓库状态）/ 仓库（注册、自动注册策略、启用、暂停、恢复、移除、对象文档、`run-now`；详情页把操作放在标题处，内部信息折叠，重新启用和移除放在最下方；被设置迁移停止的注册不显示“恢复”按钮而显示说明，并把重新启用放在上方）/ 维护历史（结果、提交、原因）/ 设置（`/settings/documents`）。设置以标签页显示：文档（用一个表单保存所有文档共用的设置：默认的对象文档、语言、上限、共用的指示、排除项；在第二个标签页（`?tab=common` / `?tab=kinds`）中添加、编辑、删除文档种类和编辑 `templates/` 中的模板；每行的详细设置显示实际生效的值，与默认相同的值按未设置保存）/ 维护运行 / 应用（更新、登录时常驻、版本、设置文件；`/settings/app`）/ 设置变更历史（变更历史、差异、恢复）/ 诊断。以前的“常规”（`/settings/general`）“文档种类”“更新提案”“同意”界面已被移除（旧 URL 返回 404）。“维护运行”界面中的模型和 effort 通过列表选择，而不是手动输入：模型列表为内置列表；若已设置环境变量 `ANTHROPIC_API_KEY`，点击“更新模型列表”按钮会从 Anthropic API 将最新模型获取到内存中（Scriptura 不保存也不显示密钥，仅打开界面不会联网，已保存但不在列表中的值会作为“不在列表中”保留）。时间按运行界面的电脑的本地时区显示（`YYYY-MM-DD HH:MM`），保存格式和 CLI 的 JSON 不变。`run-now` 耗时较长，因此在后台运行，你可以在界面上查看其状态。
+- **确认界面**：扩大监视范围的操作（添加文件夹、解除排除、添加分支；其下仓库的文档会被自动 commit 并 push）、把权限切换为 `bypass`、添加自定义种类的对象路径，以及 `run-now`（以及恢复到包含这些内容的历史版本），第一次提交时不会写入，而是显示变更清单并要求一次性确认（10 分钟内有效）。
+- **界面**：页眉有四项（语言选择在页脚）：概览（警告、实时显示正在运行和等待中的维护与进程、最近的维护、仓库状态）/ 仓库（编辑监视文件夹、排除项和目标分支，以及状态 DB 中已有记录的仓库列表；详情页（`/repos/view?root=…`）把操作（`run-now`、暂停 = 加入排除项 / 恢复 = 解除排除）放在标题处，内部信息折叠；概览在监视文件夹为空时提示添加；仓库注册、启用、移除的界面已移除，来自旧界面的提交不会保存任何内容并提示重新加载）/ 维护历史（结果、提交、原因）/ 设置（`/settings/documents`）。设置以标签页显示：文档（用一个表单保存所有文档共用的设置：默认的对象文档、语言、上限、共用的指示、排除项；在第二个标签页（`?tab=common` / `?tab=kinds`）中添加、编辑、删除文档种类和编辑 `templates/` 中的模板；每行的详细设置显示实际生效的值，与默认相同的值按未设置保存）/ 维护运行 / 应用（更新、登录时常驻、版本、设置文件；`/settings/app`）/ 设置变更历史（变更历史、差异、恢复）/ 诊断。以前的“常规”（`/settings/general`）“文档种类”“更新提案”“同意”界面已被移除（旧 URL 返回 404）。“维护运行”界面中的模型和 effort 通过列表选择，而不是手动输入：模型列表为内置列表；若已设置环境变量 `ANTHROPIC_API_KEY`，点击“更新模型列表”按钮会从 Anthropic API 将最新模型获取到内存中（Scriptura 不保存也不显示密钥，仅打开界面不会联网，已保存但不在列表中的值会作为“不在列表中”保留）。时间按运行界面的电脑的本地时区显示（`YYYY-MM-DD HH:MM`），保存格式和 CLI 的 JSON 不变。`run-now` 耗时较长，因此在后台运行，你可以在界面上查看其状态。
 - **维护历史**：每次启动了 worker 的维护运行，以及在启动前就失败的尝试（由 hook 或 `run-now` 触发），都会记录到状态 DB（`maintenance_runs`），并显示在“维护历史”中（可按仓库筛选，每页 50 条）：触发方式、种类、结果（已提交并推送 / 无变更 / 已拒绝 / 已暂停 / 失败 / 结果未知）、各文档新增和删除的行数、范围与结果提交，以及原因。不保存文档正文和差异。每个仓库最多保留最新 200 条，总计 2,000 条，重复出现的相同失败会合并为一行，并以“×次数”显示。既未启动 worker 也未失败的运行（例如没有到期的种类）不会记录。
 
 ## 输出语言
@@ -245,13 +240,15 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 
 | 命令 | 说明 |
 | --- | --- |
-| `enable --repo <path> [--branches a,b] [--documents AGENTS.md,README.md]` | 注册并启用一个仓库（此后文档会被自动 commit 并 push）；被设置迁移停止的注册也用它重新启用。需要远程仓库、分支和上游分支，省略 `--branches` 时以当前分支为对象。`--documents` 接受 4 种内置种类（包括 `CHANGELOG.md`；不区分大小写）以及设置中定义的自定义种类的 id。已移除的 `--mode` / `--accept-consent` 选项和已移除的 `review` / `apply` / `discard` 命令会报错并被拒绝（`<state>/proposals/` 中遗留的补丁仍可用 `git apply` 应用）。 |
-| `disable --repo <path>` | 移除注册。 |
-| `pause [--repo <path>]` / `resume [--repo <path>]` | 暂停 / 恢复（省略 `--repo` 时为当前目录所在的仓库）。 |
-| `status` | 显示安装状态、设置、注册（各自的 `paused` 和 `migratedFrom`）、worker 设置、设置文件是否仍为旧格式（`legacy`），以及 Setup 版的信息（`setup`：是否受管理、packId、版本、可执行文件、自动更新、登录时管理界面是否常驻（`trayAutostart`）、上次检查 / 失败的时间、已下载的版本、注册结果，以及遗留的旧独立安装）。`installedVersion` 来自独立 `install` 的记录（`install.json`，若不存在则取早期版本的 `current.json`）。 `installForm` 表示正在运行的程序的安装形式（`setup` = Setup 版，`standalone` = 独立 `install`，`other` = 插件内置或开发构建），而 `installed` 仅表示独立 `install` 的安装位置是否存在可执行文件。 |
+| `watch list` | 显示监视文件夹、排除项和目标分支（包括生效的值，即未指定时的 main 和 master）。 |
+| `watch add --path <folder>` / `watch remove --path <folder>` | 添加 / 移除监视文件夹（已存在文件夹的绝对路径；最多 64 个）。添加会扩大范围，因此此前的 push 不会被处理。 |
+| `watch exclude add --path <folder>` / `watch exclude remove --path <folder>` | 连同其下内容一起排除 / 解除排除（解除会扩大范围）。 |
+| `watch branches set <branch>...` / `watch branches reset` | 设置目标分支 / 恢复默认（main、master）（添加分支会扩大范围）。 |
+| `pause [--repo <path>]` / `resume [--repo <path>]` | 把该仓库（省略 `--repo` 时为当前目录所在的仓库）加入排除项 / 解除排除。已移除的 `enable` / `disable`（仓库注册）、`--mode` / `--accept-consent` 选项以及 `review` / `apply` / `discard` 命令会报错并被拒绝（`<state>/proposals/` 中遗留的补丁仍可用 `git apply` 应用）。 |
+| `status` | 显示安装状态、设置、监视范围（`watch`：`folders`、`exclude`、`branches`、`effectiveBranches`）、worker 设置、设置文件是否仍为旧格式（`legacy`），以及 Setup 版的信息（`setup`：是否受管理、packId、版本、可执行文件、自动更新、登录时管理界面是否常驻（`trayAutostart`）、上次检查 / 失败的时间、已下载的版本、注册结果，以及遗留的旧独立安装）。`installedVersion` 来自独立 `install` 的记录（`install.json`，若不存在则取早期版本的 `current.json`）。 `installForm` 表示正在运行的程序的安装形式（`setup` = Setup 版，`standalone` = 独立 `install`，`other` = 插件内置或开发构建），而 `installed` 仅表示独立 `install` 的安装位置是否存在可执行文件。 |
 | `doctor [--verify]` | 诊断环境和设置（见下文）。 |
-| `run-now [--repo <path>] [--documents <id,...>]` | 不等待 push，立即运行一次维护（仅限已注册且未暂停的仓库；忽略时机，处理所有已启用的种类）。文档与正常运行一样被 commit 并 push。`--documents` 用于缩小要处理的种类（未定义的种类，或在该仓库中被禁用的种类，会被拒绝且不启动 worker）。**注意**：缩小范围的 `run-now` 同样会推进已处理位置，因此范围之外的种类不会针对该次 push 被维护。成功时 `outcome` 为 `completed`。 |
-| `recover --repo <path> [--apply] [--json]` | 用于在用户自行确认状态之后，从以 fail-closed 方式停止的维护记录（结果不明的 commit / push、未能恢复 index、无法确定中断原因等）中脱离。不带 `--apply` 时只显示记录（阶段、错误、相关提交、已更改的文档、index 中残留的路径、被中断 worker 的退出确认、记录中的 HEAD 与当前 HEAD），不写入任何内容。`--apply` 只删除记录（将其置为 complete），不改变工作树、index、提交、ref、remote、设置和游标，也不会重新执行 commit、add、push。删除之后，从下一次 push 或 `run-now` 起恢复维护（同一次 push 被视为新的维护）。HEAD 领先于 upstream 时停止的记录，删除之后也要等到 push 或还原后才会恢复维护。它不读取设置，因此也可用于未注册或已暂停的仓库的记录。被中断的 worker 仍在运行、另一次维护正在执行、正在应用更新，或记录处于未知阶段（由更新版本写入）时，会以 exit 1 拒绝。在 `--apply` 会被拒绝的情形（被中断的 worker 仍在运行、未知阶段）下，不带 `--apply` 的显示会给出原因并以 exit 0 结束。在无法确认 worker 是否已退出的环境（`pwsh`、`ps` 不可用）中，附带 `--apply` 即视为用户的确认并删除记录，显示时会给出提示。没有记录或记录已完成时，输出“没有记录”并以 exit 0 结束，不写入任何内容。`--json` 输出 `ok`、`repo`、`phase`、`error`、`commits`（`kind`、`sha`）、`changedPaths`、`indexPaths`、`workerCheck`、`recordHead`、`currentHead`（取不到时为 null）、`applied`、`message`。仅限 CLI，没有管理界面按钮，也没有插件技能。 |
+| `run-now [--repo <path>] [--documents <id,...>]` | 不等待 push，立即运行一次维护（仅限位于监视文件夹之下、未被排除且当前分支为目标分支的仓库，其他情况会说明原因并拒绝；忽略时机，处理所有已启用的种类）。文档与正常运行一样被 commit 并 push。`--documents` 用于缩小要处理的种类（未定义的种类，或在该仓库中被禁用的种类，会被拒绝且不启动 worker）。**注意**：缩小范围的 `run-now` 同样会推进已处理位置，因此范围之外的种类不会针对该次 push 被维护。成功时 `outcome` 为 `completed`。 |
+| `recover --repo <path> [--apply] [--json]` | 用于在用户自行确认状态之后，从以 fail-closed 方式停止的维护记录（结果不明的 commit / push、未能恢复 index、无法确定中断原因等）中脱离。不带 `--apply` 时只显示记录（阶段、错误、相关提交、已更改的文档、index 中残留的路径、被中断 worker 的退出确认、记录中的 HEAD 与当前 HEAD），不写入任何内容。`--apply` 只删除记录（将其置为 complete），不改变工作树、index、提交、ref、remote、设置和游标，也不会重新执行 commit、add、push。删除之后，从下一次 push 或 `run-now` 起恢复维护（同一次 push 被视为新的维护）。HEAD 领先于 upstream 时停止的记录，删除之后也要等到 push 或还原后才会恢复维护。它不读取设置，因此也可用于监视范围之外或已被排除的仓库的记录。被中断的 worker 仍在运行、另一次维护正在执行、正在应用更新，或记录处于未知阶段（由更新版本写入）时，会以 exit 1 拒绝。在 `--apply` 会被拒绝的情形（被中断的 worker 仍在运行、未知阶段）下，不带 `--apply` 的显示会给出原因并以 exit 0 结束。在无法确认 worker 是否已退出的环境（`pwsh`、`ps` 不可用）中，附带 `--apply` 即视为用户的确认并删除记录，显示时会给出提示。没有记录或记录已完成时，输出“没有记录”并以 exit 0 结束，不写入任何内容。`--json` 输出 `ok`、`repo`、`phase`、`error`、`commits`（`kind`、`sha`）、`changedPaths`、`indexPaths`、`workerCheck`、`recordHead`、`currentHead`（取不到时为 null）、`applied`、`message`。仅限 CLI，没有管理界面按钮，也没有插件技能。 |
 | `docs list [--repo <path>]` / `docs show <id> [--repo <path>]` | 列出文档种类（内置和自定义），并显示其中一种的详情（启用或禁用、对象路径及其是否存在、限制、时机、模板状态、上次完成时间；`show` 还会输出已配置的 guidance 和追加指示。只读，不会输出文档内容）。 |
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 启动管理界面（见上文；`--tray` 使其常驻）/ 切换 Setup 版的登录时常驻设置。不能使用 `--json`。 |
 | `connect claude-code [--apply] [--executable <absolute path>]` / `--remove [--apply]` | 注册 settings.json 的 hook（逐个 hook 地替换Scriptura 的旧 hook）/ 只移除 Scriptura 的 hook。在传入 `--apply` 之前仅为预览。 |
@@ -262,8 +259,8 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 
 ## 安全
 
-- **可选启用**：在注册仓库（`enable` 或管理界面）之前，什么都不会运行，甚至不会创建状态文件夹。注册只保存在用户自己的设置文件中。
-- **自动 commit 并 push**：worker 在你真实的工作树中运行，Scriptura 会不经询问就 commit 并 push 对象文档。因此 `enable` 要求有远程仓库、分支和上游分支，而且下面的运行后检查发现问题时不会 commit。请只对可以接受这种做法的仓库启用；以前的 propose 模式（更新提案）已不存在。
+- **可选启用**：在指定监视文件夹（`watch add` 或管理界面）之前，什么都不会运行，甚至不会创建状态文件夹。范围只保存在用户自己的设置文件中。
+- **自动 commit 并 push**：worker 在你真实的工作树中运行，Scriptura 会不经询问就 commit 并 push 对象文档；下面的运行后检查发现问题时不会 commit。请选择监视文件夹，使其中只包含可以接受这种做法的仓库，其余的用 `exclude` 排除；以前的 propose 模式（更新提案）已不存在。
 - **敏感模式**：`.env*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `id_ed25519*` / `**/secrets/**` / `.git/config` 在 `restricted` 时会作为 worker 的 Read / Edit 拒绝规则（`--disallowedTools`）生效。你可以用 `exclude` 追加，但不能替换它们来移除其中任何一项。在 `bypass`（兼容旧版；跳过所有权限提示）下，这些规则不会生效。
 - **运行后检查**：如果 worker 改动了对象文档（和 `.gitignore`）之外的内容，其结果不会被采用。由于 worker 在用户真实的工作树中运行，无论权限模式如何，都会在 worker 前后比对工作树中已跟踪和未跟踪的文件（`target/` 等被忽略的文件无法与用户同时进行的工作区分，因此不在比对范围内）。发现对象之外的改动时，`restricted` 视为 worker 违规并按失败处理；`bypass` 则视为用户同时进行的工作并且不触碰（工作树和 index 保持原样，也不纳入 commit），只把文档的输出限定路径后 commit 和 push。公开之前如果对象文档与记录不一致，会因可能存在同时编辑而把输出存入 stash。局限：如果只有对象文档被同时改动，则无法与 worker 的输出区分，可能被一并 commit，因此维护运行期间请不要编辑对象文档。commit 和 push 的结果不确定时不会重新运行，而是通过状态 DB 进行核对。上限、必需标题和已发布 CHANGELOG 条目的不变性，与权限模式无关，一律会被检查（见上文）。
 - **环境清洁**：来自父会话（如桌面应用）的中继设置，会从传给 worker 的环境变量中移除。
@@ -276,7 +273,7 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 
 `scriptura doctor [--verify] [--json]` 会为每个项目返回 `{id, status, detail}`（status 为 `ok` / `warn` / `fail` / `info`）。只要有任何一个 `fail`，退出码就是 1。
 
-它会检查受支持的平台、`git`、`claude`（可执行文件的解析）、`claude auth status`（在与 worker 相同的环境中运行，只看退出码和 `authMethod`）、`gh`（仅当存在已启用的 GitHub 仓库时）、设置（包括表示旧格式设置的 `configLegacy`、表示被迁移停止的注册的 `migratedStopped`，以及表示已移除的更新提案遗留补丁的 `legacyProposals`）、状态文件夹是否可写、hook 的重复注册以及 `allowManagedHooksOnly` / `disableAllHooks`。对于 Setup 版，它还会报告插件与 Setup 版之间的重复注册（`setupPlugin`）、Setup 版的 hook 是否存在（`setupHook`）、遗留的旧独立安装（`legacyInstall`）以及自动更新状态（`autoUpdate`）（非 Setup 版只有一个 `info` 项目 `setup`）。`kinds` 项目会检查文档种类的模板是否可读（位置和大小），并在限制小于现有文档当前大小时（下次维护可能被驳回）、以及存在维护 `CHANGELOG.md` 的仓库时（与发布流程冲突）报告 `info`。`--verify` 只检查插件随附的 `SHA256SUMS` 中列出的二进制文件（`bin/scriptura.exe` 和 `libexec/scriptura-*`）的 SHA-256（启动器、hook 和技能不在检查范围内；插件之外的可执行文件也不在范围内）。
+它会检查受支持的平台、`git`、`claude`（可执行文件的解析）、`claude auth status`（在与 worker 相同的环境中运行，只看退出码和 `authMethod`）、`gh`（仅当监视范围内存在 GitHub 仓库时）、设置（包括表示旧格式设置的 `configLegacy` 以及表示已移除的更新提案遗留补丁的 `legacyProposals`）、监视文件夹（`watch`；为空或有不存在的文件夹时给出警告，也会诊断状态 DB 中已知的仓库根目录）、状态文件夹是否可写、hook 的重复注册以及 `allowManagedHooksOnly` / `disableAllHooks`。对于 Setup 版，它还会报告插件与 Setup 版之间的重复注册（`setupPlugin`）、Setup 版的 hook 是否存在（`setupHook`）、遗留的旧独立安装（`legacyInstall`）以及自动更新状态（`autoUpdate`）（非 Setup 版只有一个 `info` 项目 `setup`）。`kinds` 项目会检查文档种类的模板是否可读（位置和大小），并在限制小于现有文档当前大小时（下次维护可能被驳回）、以及存在维护 `CHANGELOG.md` 的仓库时（与发布流程冲突）报告 `info`。`--verify` 只检查插件随附的 `SHA256SUMS` 中列出的二进制文件（`bin/scriptura.exe` 和 `libexec/scriptura-*`）的 SHA-256（启动器、hook 和技能不在检查范围内；插件之外的可执行文件也不在范围内）。
 
 ## 状态与存储位置
 
@@ -287,25 +284,21 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 
 把 `SCRIPTURA_HOME` 设为绝对路径后，状态位于 `<SCRIPTURA_HOME>/state`，安装位置位于 `<SCRIPTURA_HOME>/app`，设置位于 `<SCRIPTURA_HOME>/config.toml`。也可以用 `SCRIPTURA_DB` 仅把状态 DB 移到别处。模板放在与设置文件相同文件夹的 `templates/` 中。不会向 Claude Code 的主目录写入任何内容（`connect claude-code --apply` / `--remove`、Setup 版的自动注册以及 `uninstall-setup --apply` 改写 `settings.json` 时除外）。Setup 版的安装位置（Windows 为 `%LOCALAPPDATA%\ScripturaApp`）由 Velopack 管理，并会在更新时被替换，因此不会在那里保存任何状态或设置。
 
-## 旧用户的自动迁移
+## 旧设置的迁移（移除注册、同意和 propose）
 
-运行过旧版 Scriptura（没有设置文件的版本）且仍保留状态 DB 的用户，在没有设置文件的情况下运行 hook 时，会恰好一次地自动创建一个与以前行为相同的设置文件（所有仓库、`push` 模式、权限 bypass），并收到相应通知。新用户不会创建任何东西。如果想缩小对象范围，请用 `enable` 重新注册，并设置 `policy = "explicit"`。
-
-## 旧设置的迁移（移除同意和 propose）
-
-- 设置文件现在总是以 `schema = 3` 保存。`schema` 为 1、2 或省略的文件会被当作旧格式，在读取时转换；下一次 hook（或任何设置变更）会一次性以 schema 3 保存，把先前的内容保存到 `config-history/`，并一次性通知被停止的注册数量。
-- 有同意且实际以 `push` 模式运行的注册会原样继续运行。其他注册（`propose`、`off` 或没有同意）会被暂停并记录来源（`migrated_from`），在你用 `scriptura enable --repo <path>` 或管理界面重新启用之前什么都不做（由于 `enable` 会检查远程仓库和上游分支，`resume` 和从历史恢复都不能让它们重新运行）。`status` 会显示 `migratedFrom`，`doctor` 也会报告这些注册。
-- `enrollment.policy` 为 `all` / `remote-owner` 时会恢复为 `explicit`（保留 owners），但文件里有同意且 `defaults.mode = "push"` 的情况除外。
-- 删除 `consent` 和 `mode` 键。仍带有它们的 schema 3 文件无效，什么都不会运行。
+- 设置文件现在总是以 `schema = 4` 保存。`schema` 为 1 至 3 或省略的文件会被当作旧格式，在读取时转换；下一次 hook（或任何设置变更）会一次性以 schema 4 保存，把先前的内容保存到 `config-history/`，并一次性通知被丢弃的注册数量。
+- **仓库注册（`[[repository]]`）和自动注册策略（`[enrollment]`）不会迁移。** 更新后监视文件夹为空，在你用 `scriptura watch add --path <文件夹>` 或管理界面添加文件夹之前，不会维护任何仓库。`defaults`、`[kinds.*]` 和 `[worker]` 等设置会保留。
+- 旧的 `consent` 和 `mode` 键也会被丢弃。`status` 用 `legacy`、`doctor` 用 `configLegacy` 报告仍为旧格式的设置。
+- 为没有设置文件的旧用户自动创建与以前行为相同的设置文件（所有仓库、`push` 模式、权限 bypass）的迁移已被移除。
 - `<state>/proposals/` 中遗留的补丁既不会被读取，也不会被删除。不需要的话请手动删除；尚未应用的补丁可以用 `git apply` 应用。使用完即丢的克隆（`work-*`）也不再被自动清理。
-- 旧版 Scriptura 读取 schema 3 的文件时什么都不做，因此同时使用插件版和 Setup 版时，请两者都更新。
+- 旧版 Scriptura 读取 schema 4 的文件时什么都不做，因此同时使用插件版和 Setup 版时，请两者都更新。
 
 ## 不支持 / 未验证
 
 - 尚未在真机上验证任何内容（开发和验证都在 Windows 上进行）。已配置在 GitHub 提供的运行器上用 CI 检查：Linux（x64 / arm64）运行 Setup 版的隔离 E2E，macOS 进行构建、测试、签名和公证；macOS 上应用更新尚未验证。macOS Intel 不在范围内。Setup 版面向 macOS 和 Linux 的代码（LaunchAgent、XDG 自动启动、进程检测，以及签名和位置检查）移植自 Remnifold 的实现，甚至尚未确认能否在 Windows 上编译（仅在 CI 中确认）。
 - 在 Windows 上，登录时的 Run 值不会继承 `SCRIPTURA_HOME`（macOS 的 LaunchAgent 和 Linux 的自动启动项会继承）。
 - 在 worker 运行期间被中断的维护，会在确认 worker 已结束后才恢复（Windows 用 PowerShell 7，没有则用 Windows PowerShell 5.1；其他平台用 `ps`）。只有无法确认时（例如没有 `ps` 或执行失败）才会跳过。非 Windows 的路径尚未在真机上验证。
-- 通过分支 + PR 发布计划在之后实现。自定义种类仅限固定路径（glob 和子目录扫描将在之后实现），按种类覆盖 model 和 effort、按仓库的种类设置（`[repository.kinds]`）、强制应用模板，以及从 CLI 编辑设置（`set`），也计划在之后实现。
+- 通过分支 + PR 发布计划在之后实现。自定义种类仅限固定路径（glob 和子目录扫描将在之后实现），按种类覆盖 model 和 effort、按监视文件夹的种类设置、强制应用模板，以及从 CLI 编辑设置（`set`），也计划在之后实现。
 - 管理界面的常驻（`ui --tray`）仅支持 Windows 和 macOS（不支持 Linux）。图标是临时设计（Windows 上是运行时绘制的图案，macOS 上是系统符号）。在 macOS 上，已在真机上确认启动以及用 Ctrl+C 退出，但菜单栏图标的显示、点击和菜单尚未目视确认。登录时常驻，以及应用更新后启动常驻界面（Setup 版），尚未在实际安装中验证。
 
 ## 验证

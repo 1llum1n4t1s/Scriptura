@@ -2,9 +2,7 @@
 mod common;
 use common::Scratch;
 use rusqlite::Connection;
-use scriptura::config::{
-    self, Config, Document, MigratedFrom, Permission, Policy, Repository, Worker,
-};
+use scriptura::config::{self, Config, Document, Permission, Watch, Worker};
 use scriptura::maintenance::*;
 use serde_json::{Value, json};
 use std::{
@@ -16,6 +14,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 static ENV: Mutex<()> = Mutex::new(());
+
+/// 全リポジトリで push 後に保守する設定（push・権限バイパス・3 文書）。`watch.folders` は空のままで、
+/// `Fixture::set_config` が空のときだけ作業フォルダー全体を監視対象にする。
+fn all_push_config() -> Config {
+    Config {
+        worker: Worker {
+            effort: "high".into(),
+            permission: Permission::Bypass,
+            ..Worker::default()
+        },
+        ..Config::default()
+    }
+}
 
 /// 実行ファイルの名前（Windows は `.exe` 付き、それ以外は拡張子なし）。
 /// スタブは `file_stem` で役割を決めるので、どちらの名前でも同じ役割になる。
@@ -1139,9 +1150,9 @@ struct Fixture {
     _scratch: Scratch,
 }
 impl Fixture {
-    /// 旧動作相当の設定（policy=all・push・bypass・同意あり・3 文書）を置いた環境。
+    /// 作業フォルダー全体を監視する設定（push・bypass・3 文書）を置いた環境。
     fn new() -> Self {
-        Self::with_config(Some(Config::legacy_all_push()))
+        Self::with_config(Some(all_push_config()))
     }
     /// 利用者設定を `SCRIPTURA_CONFIG` の一時ファイルへ置く（None なら設定ファイル無し）。
     fn with_config(config: Option<Config>) -> Self {
@@ -1250,24 +1261,19 @@ impl Fixture {
     fn config_path(&self) -> PathBuf {
         self.base.join("config.toml")
     }
+    /// 設定を保存する。`watch.folders` が空なら、作業フォルダー全体（このテストの全リポジトリ）を監視する。
     fn set_config(&self, config: &Config) {
-        config::save_to(&self.config_path(), config).unwrap();
+        let mut config = config.clone();
+        if config.watch.folders.is_empty() {
+            config.watch.folders = vec![self.base.to_string_lossy().into_owned()];
+        }
+        config::save_to(&self.config_path(), &config).unwrap();
     }
-    /// 登録リポジトリ 1 件だけを対象にする設定（policy=explicit）。
-    fn registered_config(&self, edit: impl FnOnce(&mut Repository)) -> Config {
-        let mut config = Config::legacy_all_push();
-        config.enrollment.policy = Policy::Explicit;
-        let mut repo = Repository {
-            root: self.root.to_string_lossy().into_owned(),
-            remote: None,
-            branches: vec![],
-            documents: None,
-            exclude: vec![],
-            paused: false,
-            migrated_from: None,
-        };
-        edit(&mut repo);
-        config.repository.push(repo);
+    /// 作業フォルダーの主リポジトリ（`root`）だけを監視する設定。`edit` で除外・ブランチを足す。
+    fn watch_config(&self, edit: impl FnOnce(&mut Watch)) -> Config {
+        let mut config = all_push_config();
+        config.watch.folders = vec![self.root.to_string_lossy().into_owned()];
+        edit(&mut config.watch);
         config
     }
     /// source.txt を変更して commit・push する（新しい push を 1 つ作る）。
@@ -2513,6 +2519,8 @@ fn parent_death_closes_worker_job() {
 #[test]
 fn first_push_on_new_branch_after_monitor_start_is_processed() {
     let f = Fixture::new();
+    // 既定は main・master だけなので、topic も対象に加える。
+    f.set_config(&f.watch_config(|w| w.branches = vec!["main".into(), "topic".into()]));
     f.hook("UserPromptSubmit");
     // Reflog timestamps have second precision; make the monitor-before-push ordering explicit.
     open_state_db()
@@ -2796,18 +2804,22 @@ fn state_created_by_the_new_version_never_triggers_legacy_migration() {
     assert_eq!(f.hook("Stop"), None);
     assert!(!f.config_path().exists());
     assert!(!f.base.join("prompt.json").exists());
-    // enable 相当の baseline だけで作られた DB でも同じ（fixture は環境変数を共有するので先に破棄する）。
+    // 位置の初期化だけで作られた DB（設定は無い）でも同じ（fixture は環境変数を共有するので先に破棄する）。
     drop(f);
     let g = Fixture::with_config(None);
-    baseline(&g.root).unwrap();
+    let init = PollOptions {
+        initialize: true,
+        ..PollOptions::default()
+    };
+    poll_repository_with(&g.root, init, None, &PollPlan::Silent).unwrap();
     assert!(g.cursor().is_some());
-    g.push_change("push after baseline only");
+    g.push_change("push after initialization only");
     assert_eq!(g.hook("Stop"), None);
     assert!(!g.config_path().exists());
     assert!(!g.base.join("prompt.json").exists());
 }
 #[test]
-fn legacy_state_without_config_migrates_once_and_behaves_as_before() {
+fn legacy_state_without_config_no_longer_creates_a_config() {
     let f = Fixture::new();
     assert_eq!(f.hook("UserPromptSubmit"), None);
     // 設定導入前の旧利用者（版を持たない user_version=0 の状態 DB だけがある）の状態にする。
@@ -2815,34 +2827,17 @@ fn legacy_state_without_config_migrates_once_and_behaves_as_before() {
     fs::remove_file(f.config_path()).unwrap();
     f.push_change("new push");
     f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented change"}));
-    let message = f.hook("Stop").unwrap();
-    assert!(message.contains("引き継"), "{message}");
-    match config::load_from(&f.config_path()) {
-        config::Loaded::Ok(c) => {
-            assert_eq!(c.schema, 3);
-            assert_eq!(c.enrollment.policy, Policy::All);
-            assert_eq!(c.worker.permission, Permission::Bypass);
-            assert_eq!(c.defaults.documents, Document::ALL.to_vec());
-        }
-        other => panic!("{other:?}"),
-    }
-    // 従来と同一の動作: worker が走り、文書 commit が push される。
-    assert_eq!(f.state()["phase"], "complete");
-    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]).trim(), "3");
-    assert_eq!(
-        f.git(&["rev-parse", "HEAD"]),
-        f.git(&["rev-parse", "origin/main"])
-    );
-    // 2 回目以降は案内も設定の書き直しも無い。
-    let text = fs::read_to_string(f.config_path()).unwrap();
+    // 旧利用者向けの設定の自動作成は廃止した。設定が無ければ何もしない。
     assert_eq!(f.hook("Stop"), None);
-    assert_eq!(fs::read_to_string(f.config_path()).unwrap(), text);
-    // 状態 DB は schema 版を持つ。
+    assert!(!f.config_path().exists());
+    assert!(!f.base.join("prompt.json").exists());
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]).trim(), "2");
+    // 状態 DB は版 0 のまま触れない。
     let db = Connection::open(state_db_path()).unwrap();
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, STATE_SCHEMA_VERSION);
+    assert_eq!(version, 0);
 }
 impl Fixture {
     /// 止まった記録（error 付き）を置く。
@@ -3040,73 +3035,334 @@ fn recover_refuses_an_unknown_phase_and_a_non_object_record() {
     assert_eq!(f.publication_bytes(), b"[1]");
 }
 #[test]
-fn unenrolled_repositories_are_ignored_silently() {
-    let mut unenrolled = Config::legacy_all_push();
-    unenrolled.enrollment.policy = Policy::Explicit;
-    let mut elsewhere = unenrolled.clone();
-    elsewhere.repository.push(Repository {
-        root: "/somewhere/else".into(),
-        remote: None,
-        branches: vec![],
-        documents: None,
-        exclude: vec![],
-        paused: false,
-        migrated_from: None,
-    });
-    for config in [unenrolled, elsewhere] {
-        let f = Fixture::with_config(Some(config));
-        assert_eq!(f.hook("UserPromptSubmit"), None);
+fn unwatched_excluded_and_off_branch_repositories_are_ignored_silently() {
+    // 監視するフォルダーが空・別のフォルダー・除外・対象外のブランチは、状態 DB にも触れず通知もしない。
+    for case in ["empty", "elsewhere", "excluded", "excluded-parent", "branch"] {
+        let f = Fixture::with_config(None);
+        let base = f.base.to_string_lossy().into_owned();
+        let mut config = all_push_config();
+        match case {
+            "empty" => {}
+            "elsewhere" => config.watch.folders = vec![f.base.join("not-the-repo").to_string_lossy().into_owned()],
+            "excluded" => {
+                config.watch.folders = vec![base];
+                config.watch.exclude = vec![f.root.to_string_lossy().into_owned()];
+            }
+            "excluded-parent" => {
+                config.watch.folders = vec![base.clone()];
+                config.watch.exclude = vec![base];
+            }
+            _ => {
+                config.watch.folders = vec![base];
+                config.watch.branches = vec!["release".into()];
+            }
+        }
+        // 空の folders は `set_config` が補うので、そのまま保存する。
+        config::save_to(&f.config_path(), &config).unwrap();
+        assert_eq!(f.hook("UserPromptSubmit"), None, "{case}");
         f.push_change("ignored push");
-        assert_eq!(f.hook("Stop"), None);
-        assert!(!state_db_path().exists());
-        assert!(!f.base.join("prompt.json").exists());
+        assert_eq!(f.hook("Stop"), None, "{case}");
+        assert!(!state_db_path().exists(), "{case}");
+        assert!(!f.base.join("prompt.json").exists(), "{case}");
     }
 }
 #[test]
-fn remote_mismatch_and_disallowed_branch_hold_the_cursor() {
+fn watched_repositories_follow_the_default_and_configured_branches() {
+    // 既定は main・master。main 以外のブランチは、設定した名前だけが対象になる。
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
-    let before = f.cursor().unwrap();
-    f.push_change("held push");
-    f.set_config(&f.registered_config(|r| r.remote = Some("github.com/acme/other".into())));
-    let message = f.hook("Stop").unwrap();
-    assert!(message.contains("remote"), "{message}");
-    assert_eq!(f.cursor().unwrap(), before);
-    f.set_config(&f.registered_config(|r| r.branches = vec!["develop".into()]));
-    let message = f.hook("Stop").unwrap();
-    assert!(message.contains("ブランチ"), "{message}");
-    assert_eq!(f.cursor().unwrap(), before);
+    f.git(&["checkout", "-b", "feature"]);
+    f.git(&["push", "-u", "origin", "feature"]);
+    f.push_change("feature push");
+    assert_eq!(f.hook("Stop"), None);
     assert!(!f.base.join("prompt.json").exists());
-    // 設定が整うと、位置を進めていなかった push が処理される。
-    f.set_config(&f.registered_config(|r| r.branches = vec!["main".into()]));
+    f.set_config(&f.watch_config(|w| w.branches = vec!["feature".into()]));
+    f.hook("UserPromptSubmit");
+    f.push_change("feature push again");
     assert_eq!(f.hook("Stop"), None);
     assert!(f.base.join("prompt.json").exists());
-    assert_ne!(f.cursor().unwrap(), before);
+}
+impl Fixture {
+    /// 監視の初期化（hook）をしない、リモート付きのリポジトリを `base` の下に作る。
+    fn plain_repo(&self, name: &str) -> PathBuf {
+        let root = self.base.join(name);
+        let remote = self.base.join(format!("remote-{name}.git"));
+        fs::create_dir_all(&root).unwrap();
+        repo_git(&root, &["init", "-b", "main"]);
+        repo_git(&root, &["config", "user.email", "test@example.invalid"]);
+        repo_git(&root, &["config", "user.name", "Hook fixture"]);
+        repo_git(&root, &["config", "core.autocrlf", "false"]);
+        for (file, body) in [
+            ("source.txt", "initial"),
+            ("AGENTS.md", "instructions"),
+            ("DESIGN.md", "design"),
+            ("README.md", "readme"),
+        ] {
+            fs::write(root.join(file), body).unwrap();
+        }
+        repo_git(&root, &["add", "."]);
+        repo_git(&root, &["commit", "-m", "initial"]);
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare"])
+                .arg(&remote)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        repo_git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        repo_git(&root, &["push", "-u", "origin", "main"]);
+        root
+    }
 }
 #[test]
-fn paused_and_migrated_stops_advance_the_cursor_without_running() {
-    for off in ["paused", "migrated"] {
-        let f = Fixture::new();
-        f.hook("UserPromptSubmit");
-        let before = f.cursor().unwrap();
-        f.push_change("skipped push");
-        f.set_config(&f.registered_config(|r| {
-            r.paused = true;
-            if off == "migrated" {
-                r.migrated_from = Some(MigratedFrom::Off);
-            }
-        }));
-        assert_eq!(f.hook("Stop"), None);
-        assert_ne!(f.cursor().unwrap(), before, "{off}");
-        assert!(!f.base.join("prompt.json").exists());
-        // 有効に戻しても、見送った過去の push は処理しない。
-        f.set_config(&f.registered_config(|_| {}));
-        assert_eq!(f.hook("Stop"), None);
-        assert!(!f.base.join("prompt.json").exists(), "{off}");
-        f.push_change("processed push");
-        assert_eq!(f.hook("Stop"), None);
-        assert!(f.base.join("prompt.json").exists(), "{off}");
+fn a_submodule_is_never_watched() {
+    let f = Fixture::with_config(Some(all_push_config()));
+    let origin = f.plain_repo("repo-sub");
+    let remote = repo_git(&origin, &["remote", "get-url", "origin"]);
+    f.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-b",
+        "main",
+        remote.trim(),
+        "sub",
+    ]);
+    let sub = f.root.join("sub");
+    repo_git(&sub, &["config", "user.email", "test@example.invalid"]);
+    repo_git(&sub, &["config", "user.name", "Hook fixture"]);
+    assert!(!repo_git(&sub, &["rev-parse", "--show-superproject-working-tree"]).trim().is_empty());
+    let hook = |event: &str| handle_hook(&json!({"hook_event_name":event,"cwd":sub})).unwrap();
+    assert_eq!(hook("UserPromptSubmit"), None);
+    settle_after_monitor_start();
+    push_in(&sub, "submodule push");
+    assert_eq!(hook("Stop"), None);
+    assert!(!state_db_path().exists());
+    assert!(!f.base.join("prompt.json").exists());
+}
+#[test]
+fn expanding_the_watch_scope_skips_pushes_made_before_the_expansion() {
+    let excluded = |f: &Fixture| f.watch_config(|w| w.exclude = vec![f.root.to_string_lossy().into_owned()]);
+    // 記録しなければ、除外している間の push は除外を外した後の最初の hook で処理されてしまう（比較用）。
+    // （最後に見た範囲と現在の範囲が同じに戻るので、手での編集の補完も働かない。）
+    let f = Fixture::new();
+    f.set_config(&f.watch_config(|_| {}));
+    f.hook("UserPromptSubmit");
+    f.set_config(&excluded(&f));
+    f.push_change("while excluded");
+    assert_eq!(f.hook("Stop"), None);
+    assert!(!f.base.join("prompt.json").exists());
+    f.set_config(&f.watch_config(|_| {}));
+    assert_eq!(f.hook("Stop"), None);
+    assert!(f.base.join("prompt.json").exists(), "記録が無ければ過去の push が処理される");
+    drop(f);
+    // 範囲が広がった時刻を記録すると、それより前の push は処理せず、カーソルだけを進める。
+    let f = Fixture::new();
+    f.set_config(&f.watch_config(|_| {}));
+    f.hook("UserPromptSubmit");
+    let before = f.cursor().unwrap();
+    f.set_config(&excluded(&f));
+    f.push_change("while excluded");
+    assert_eq!(f.hook("Stop"), None);
+    f.set_config(&f.watch_config(|_| {}));
+    settle_after_monitor_start();
+    record_watch_expanded(&excluded(&f).watch, &f.watch_config(|_| {}).watch).unwrap();
+    settle_after_monitor_start();
+    assert_eq!(f.hook("Stop"), None);
+    assert!(!f.base.join("prompt.json").exists(), "拡大前の push は処理しない");
+    let after = f.cursor().unwrap();
+    assert_ne!(after, before, "カーソルは現在の位置へ進む");
+    // 拡大の後の push は通常どおり処理する。
+    f.push_change("after expansion");
+    assert_eq!(f.hook("Stop"), None);
+    assert!(f.base.join("prompt.json").exists());
+    assert_ne!(f.cursor().unwrap(), after);
+}
+#[test]
+fn a_repository_first_seen_after_an_expansion_skips_its_earlier_pushes() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    let c = f.plain_repo("repo-c");
+    // 監視の開始後だが、範囲が広がる前の push（カーソルが無い初見のリポジトリ）。
+    push_in(&c, "before expansion");
+    settle_after_monitor_start();
+    record_watch_expanded(&Watch::default(), &folders_watch(&f.base)).unwrap();
+    settle_after_monitor_start();
+    let hook = |cwd: &std::path::Path| {
+        handle_hook(&json!({"hook_event_name":"Stop","cwd":cwd})).unwrap()
+    };
+    assert_eq!(hook(&c), None);
+    assert!(!f.base.join("prompt.json").exists());
+    assert_eq!(repo_git(&c, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    // 次の push からは処理する。
+    push_in(&c, "after expansion");
+    assert_eq!(hook(&c), None);
+    assert!(f.base.join("prompt.json").exists());
+}
+#[test]
+fn run_now_ignores_the_watch_expansion_time() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("before expansion");
+    record_watch_expanded(&Watch::default(), &folders_watch(&f.base)).unwrap();
+    settle_after_monitor_start();
+    f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented"}));
+    let report = run_now_reported(&f.root, options_with(Permission::Bypass)).unwrap();
+    assert_eq!(report.message, None);
+    assert!(f.base.join("prompt.json").exists());
+}
+/// 指定したフォルダーだけを監視する範囲。
+fn folders_watch(folder: &std::path::Path) -> Watch {
+    Watch {
+        folders: vec![folder.to_string_lossy().into_owned()],
+        ..Watch::default()
     }
+}
+/// 範囲内の主リポジトリ A と、監視の外のリポジトリ B（`repo-b`）を用意する。A は初期化済み。
+fn watched_a_and_unwatched_b(f: &Fixture) -> PathBuf {
+    f.set_config(&f.watch_config(|_| {}));
+    f.hook("UserPromptSubmit");
+    f.plain_repo("repo-b")
+}
+fn hook_in(cwd: &std::path::Path) -> Option<String> {
+    handle_hook(&json!({"hook_event_name":"Stop","cwd":cwd})).unwrap()
+}
+#[test]
+fn an_in_scope_pending_push_survives_expanding_the_watch_to_another_folder() {
+    let f = Fixture::new();
+    let b = watched_a_and_unwatched_b(&f);
+    let before = f.watch_config(|_| {}).watch;
+    // どちらも拡大の前の push。A は範囲内だったので、拡大の後の hook で保守する。B は範囲外だったので見送る。
+    f.push_change("pending push in scope");
+    push_in(&b, "push while unwatched");
+    let after = f.watch_config(|w| w.folders.push(b.to_string_lossy().into_owned()));
+    f.set_config(&after);
+    settle_after_monitor_start();
+    record_watch_expanded(&before, &after.watch).unwrap();
+    settle_after_monitor_start();
+    assert_eq!(hook_in(&b), None);
+    assert!(!f.base.join("prompt.json").exists(), "拡大前の範囲外の push は処理しない");
+    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert_eq!(hook_in(&f.root), None);
+    assert!(f.base.join("prompt.json").exists(), "範囲内だった push は処理する");
+    // 拡大の後の B の push は処理する。
+    fs::remove_file(f.base.join("prompt.json")).unwrap();
+    push_in(&b, "push after expansion");
+    assert_eq!(hook_in(&b), None);
+    assert!(f.base.join("prompt.json").exists());
+}
+#[test]
+fn a_hand_edited_expansion_is_recorded_by_the_next_hook() {
+    let f = Fixture::new();
+    let b = watched_a_and_unwatched_b(&f);
+    f.push_change("pending push in scope");
+    push_in(&b, "push while unwatched");
+    // ops を通さずに設定ファイルを直接広げる（記録は無い）。記録の時刻は設定ファイルの更新時刻なので、
+    // push と別の秒に書く。
+    settle_after_monitor_start();
+    f.set_config(&f.watch_config(|w| w.folders.push(b.to_string_lossy().into_owned())));
+    settle_after_monitor_start();
+    assert_eq!(hook_in(&b), None);
+    assert!(!f.base.join("prompt.json").exists(), "手で広げる前の範囲外の push は処理しない");
+    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert_eq!(hook_in(&f.root), None);
+    assert!(f.base.join("prompt.json").exists(), "範囲内だった push は処理する");
+    // 記録は 2 件。最初の hook が範囲なしからの拡大として補った分と、手での拡大の分（拡大前の範囲は A だけ）。
+    let db = Connection::open(state_db_path()).unwrap();
+    let stored: String = db
+        .query_row("SELECT value FROM poll_metadata WHERE name='watch_expansions'", [], |r| r.get(0))
+        .unwrap();
+    let list: Vec<Value> = serde_json::from_str(&stored).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list[0]["before"]["folders"].is_null());
+    assert_eq!(list[1]["before"]["folders"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn the_first_hand_written_scope_skips_pushes_made_before_the_config_was_written() {
+    // 最後に見た範囲が無いときは範囲なしとみなすので、手で書いた最初の範囲より前の push は見送る
+    // （既知のリポジトリのカーソル更新前の push も、初見のリポジトリの監視開始より後の push も）。
+    let f = Fixture::with_config(None);
+    let init = PollOptions {
+        initialize: true,
+        ..PollOptions::default()
+    };
+    poll_repository_with(&f.root, init, None, &PollPlan::Silent).unwrap();
+    settle_after_monitor_start();
+    let b = f.plain_repo("repo-b");
+    f.push_change("push before the config exists");
+    push_in(&b, "push before the config exists");
+    settle_after_monitor_start();
+    f.set_config(&f.watch_config(|w| w.folders = vec![f.base.to_string_lossy().into_owned()]));
+    settle_after_monitor_start();
+    assert_eq!(hook_in(&f.root), None);
+    assert_eq!(hook_in(&b), None);
+    assert!(!f.base.join("prompt.json").exists(), "設定を書く前の push は処理しない");
+    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    // 設定を書いた後の push は処理する。
+    f.push_change("push after the config was written");
+    assert_eq!(hook_in(&f.root), None);
+    assert!(f.base.join("prompt.json").exists());
+}
+#[test]
+fn a_push_made_after_a_hand_edit_but_before_the_hook_is_maintained() {
+    // 記録の時刻は設定ファイルの更新時刻。編集の後・hook の前に行った push は見送らない。
+    let f = Fixture::new();
+    let b = watched_a_and_unwatched_b(&f);
+    settle_after_monitor_start();
+    f.set_config(&f.watch_config(|w| w.folders.push(b.to_string_lossy().into_owned())));
+    settle_after_monitor_start();
+    push_in(&b, "push after the hand edit");
+    assert_eq!(hook_in(&b), None);
+    assert!(f.base.join("prompt.json").exists());
+}
+#[test]
+fn a_push_right_after_an_expansion_in_the_same_second_is_maintained() {
+    // reflog の時刻は整数秒。拡大と同じ秒の中の push を、拡大より前とみなさない。
+    let f = Fixture::new();
+    f.set_config(&f.watch_config(|_| {}));
+    f.hook("UserPromptSubmit");
+    settle_after_monitor_start();
+    record_watch_expanded(&Watch::default(), &f.watch_config(|_| {}).watch).unwrap();
+    f.push_change("push right after the expansion");
+    assert_eq!(f.hook("Stop"), None);
+    assert!(f.base.join("prompt.json").exists());
+}
+#[test]
+fn an_expansion_recorded_without_its_earlier_range_skips_pushes_before_it() {
+    // 旧版の記録（時刻だけ）は、拡大前の範囲が分からないので、これまでどおり見送る。
+    let f = Fixture::new();
+    f.set_config(&f.watch_config(|_| {}));
+    f.hook("UserPromptSubmit");
+    f.push_change("pending push");
+    settle_after_monitor_start();
+    let db = Connection::open(state_db_path()).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO poll_metadata VALUES ('watch_expanded_at', ?1)",
+        [scriptura::timing::now_secs().to_string()],
+    )
+    .unwrap();
+    drop(db);
+    settle_after_monitor_start();
+    assert_eq!(f.hook("Stop"), None);
+    assert!(!f.base.join("prompt.json").exists());
+}
+#[test]
+fn expansion_records_are_capped_oldest_first() {
+    let f = Fixture::new();
+    for _ in 0..40 {
+        record_watch_expanded(&Watch::default(), &folders_watch(&f.base)).unwrap();
+    }
+    let db = Connection::open(state_db_path()).unwrap();
+    let stored: String = db
+        .query_row("SELECT value FROM poll_metadata WHERE name='watch_expansions'", [], |r| r.get(0))
+        .unwrap();
+    let list: Vec<Value> = serde_json::from_str(&stored).unwrap();
+    assert_eq!(list.len(), 32);
+    let times: Vec<f64> = list.iter().map(|e| e["at"].as_f64().unwrap()).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]));
 }
 /// 1 回の保守で、index の一覧（`git ls-files -v -s -z`）は文書の候補ごとではなく 1 回だけ取得する
 /// （git の起動回数の削減。`GIT_TRACE2_EVENT` で起動を数える）。
@@ -3138,35 +3394,32 @@ fn one_maintenance_lists_the_index_once_for_all_candidates() {
         .count();
     assert_eq!(listings, 1, "index の一覧の取得は 1 回");
 }
-/// 旧形式（schema 2）の設定ファイルの本文。`defaults.mode` と同意の有無を引数で変える。
-fn old_format_config(root: &std::path::Path, consent: bool, mode: &str, policy: &str) -> String {
+/// 旧形式（schema 3）の設定ファイルの本文。リポジトリの登録と、あれば自動登録の方針を持つ。
+fn old_format_config(root: &std::path::Path, policy: Option<&str>) -> String {
     let root = root.to_string_lossy().replace('\\', "/");
-    format!(
-        "schema = 2\n{}[defaults]\nmode = \"{mode}\"\n[enrollment]\npolicy = \"{policy}\"\n[[repository]]\nroot = \"{root}\"\n",
-        if consent {
-            "[consent]\nversion = 1\naccepted_at = \"2026-01-01T00:00:00Z\"\nsource = \"cli\"\n"
-        } else {
-            ""
-        }
-    )
+    let enrollment = policy
+        .map(|p| format!("[enrollment]\npolicy = \"{p}\"\n"))
+        .unwrap_or_default();
+    format!("schema = 3\n{enrollment}[[repository]]\nroot = \"{root}\"\n")
 }
 
 #[test]
 fn hook_converts_an_old_format_config_once_and_notifies_once() {
     let f = Fixture::new();
-    // 旧 propose の登録 + 自動登録 all。変換で登録は止まり、policy は explicit に戻る。
-    let old = old_format_config(&f.root, true, "propose", "all");
+    // 旧形式の登録 1 件と自動登録 all。変換で登録も方針も捨てる（移行しない）。
+    let old = old_format_config(&f.root, Some("all"));
     fs::write(f.config_path(), &old).unwrap();
     let message = f.hook("UserPromptSubmit").expect("変換の通知がある");
     assert!(
-        message.contains("新形式") && message.contains("1 件") && message.contains("explicit"),
+        message.contains("schema 4") && message.contains("1 件") && message.contains("[watch]"),
         "{message}"
     );
-    assert!(message.contains("enable"), "{message}");
     let saved = fs::read_to_string(f.config_path()).unwrap();
-    assert!(saved.contains("schema = 3"), "{saved}");
-    assert!(saved.contains("migrated_from = \"propose\""), "{saved}");
-    assert!(!saved.contains("[consent]"), "{saved}");
+    assert!(saved.contains("schema = 4"), "{saved}");
+    assert!(
+        !saved.contains("[[repository]]") && !saved.contains("[enrollment]"),
+        "{saved}"
+    );
     // 変更前の内容が設定の変更履歴へ退避される。
     let history = state_db_path().parent().unwrap().join("config-history");
     let saved_old: Vec<_> = fs::read_dir(&history)
@@ -3179,68 +3432,36 @@ fn hook_converts_an_old_format_config_once_and_notifies_once() {
     assert_eq!(f.hook("UserPromptSubmit"), None);
     assert_eq!(fs::read_to_string(f.config_path()).unwrap(), saved);
     assert_eq!(fs::read_dir(&history).unwrap().count(), 1);
-    // 移行で止めた登録は worker を起動せず、処理済み位置だけを進める。
-    let before = f.cursor().unwrap();
-    f.push_change("push while stopped");
+    // 監視するフォルダーが空なので、push があっても何もしない。
+    f.push_change("push while nothing is watched");
     assert_eq!(f.hook("Stop"), None);
-    assert_ne!(f.cursor().unwrap(), before);
+    assert!(!state_db_path().exists());
     assert!(!f.base.join("prompt.json").exists());
     assert_eq!(fs::read_to_string(f.config_path()).unwrap(), saved);
 }
 
 #[test]
-fn hook_keeps_a_consented_push_registration_running_after_conversion() {
+fn hook_converts_an_old_format_config_without_registrations_silently() {
     let f = Fixture::new();
-    // 同意あり・push の登録は変換後もそのまま動く。止めた登録も方針の変更も無いので通知しない。
-    fs::write(
-        f.config_path(),
-        old_format_config(&f.root, true, "push", "explicit"),
-    )
-    .unwrap();
+    fs::write(f.config_path(), "schema = 3\n[defaults]\ndocuments = [\"readme\"]\n").unwrap();
+    // 捨てた登録も方針も無いので通知しない。設定の他の項目は保つ。
     assert_eq!(f.hook("UserPromptSubmit"), None);
     let saved = fs::read_to_string(f.config_path()).unwrap();
-    assert!(
-        saved.contains("schema = 3") && !saved.contains("migrated_from"),
-        "{saved}"
-    );
-    f.push_change("push after conversion");
-    f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented"}));
-    assert_eq!(f.hook("Stop"), None);
-    assert!(f.base.join("prompt.json").exists());
-    assert_eq!(f.state()["phase"], "complete");
-    assert_eq!(
-        f.git(&["rev-parse", "HEAD"]),
-        f.git(&["rev-parse", "origin/main"])
-    );
-}
-
-#[test]
-fn hook_stops_everything_for_an_old_format_config_without_consent() {
-    let f = Fixture::new();
-    fs::write(
-        f.config_path(),
-        old_format_config(&f.root, false, "push", "explicit"),
-    )
-    .unwrap();
-    let message = f.hook("UserPromptSubmit").expect("変換の通知がある");
-    assert!(message.contains("1 件"), "{message}");
-    assert!(
-        fs::read_to_string(f.config_path())
-            .unwrap()
-            .contains("migrated_from = \"unconsented\"")
-    );
-    f.push_change("push without consent");
-    assert_eq!(f.hook("Stop"), None);
-    assert!(!f.base.join("prompt.json").exists());
+    assert!(saved.contains("schema = 4") && saved.contains("README.md"), "{saved}");
 }
 
 #[test]
 fn repository_local_files_never_enable_maintenance() {
-    let enabling = toml::to_string_pretty(&Config::legacy_all_push()).unwrap();
-    let mut explicit = Config::legacy_all_push();
-    explicit.enrollment.policy = Policy::Explicit;
-    for user_config in [None, Some(explicit)] {
-        let f = Fixture::with_config(user_config);
+    for elsewhere in [false, true] {
+        let f = Fixture::with_config(None);
+        let mut enabling = all_push_config();
+        enabling.watch.folders = vec![f.base.to_string_lossy().into_owned()];
+        let enabling = toml::to_string_pretty(&enabling).unwrap();
+        if elsewhere {
+            let mut user = all_push_config();
+            user.watch.folders = vec![f.base.join("not-the-repo").to_string_lossy().into_owned()];
+            config::save_to(&f.config_path(), &user).unwrap();
+        }
         fs::create_dir_all(f.root.join(".scriptura")).unwrap();
         for name in [
             ".scriptura.toml",
@@ -3266,7 +3487,7 @@ fn repository_local_files_never_enable_maintenance() {
 }
 #[test]
 fn documents_setting_narrows_prompt_and_allowed_paths() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.defaults.documents = vec![Document::Readme];
     let f = Fixture::with_config(Some(config));
     f.hook("UserPromptSubmit");
@@ -3357,18 +3578,6 @@ fn broken_config_does_nothing_with_a_single_message() {
         // 壊れた設定は書き換えない。
         assert_eq!(fs::read_to_string(f.config_path()).unwrap(), text);
     }
-}
-#[test]
-fn baseline_records_the_current_push_without_processing_it() {
-    let f = Fixture::new();
-    f.push_change("before enabling");
-    baseline(&f.root).unwrap();
-    assert!(f.cursor().is_some());
-    assert_eq!(f.hook("Stop"), None);
-    assert!(!f.base.join("prompt.json").exists());
-    f.push_change("after enabling");
-    assert_eq!(f.hook("Stop"), None);
-    assert!(f.base.join("prompt.json").exists());
 }
 #[test]
 fn run_now_processes_the_current_state_even_when_already_recorded() {
@@ -3865,7 +4074,7 @@ fn out_of_scope_change_blocks_retry_until_reverted() {
 
 /// README とカスタム種類 `architecture`（`docs/ARCHITECTURE.md`）を対象にした push モードの設定。
 fn kinds_config(edit: impl FnOnce(&mut Config)) -> Config {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.kinds.insert(
         "architecture".into(),
         config::KindSettings {
@@ -4462,7 +4671,7 @@ fn invalid_template_holds_the_run_without_worker_or_cursor_change() {
 
 #[test]
 fn changelog_is_maintained_as_a_normal_kind() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.defaults.documents = vec![Document::Readme, Document::Changelog];
     let f = Fixture::with_config(Some(config));
     f.commit_push_file("CHANGELOG.md", "# Changelog\n");
@@ -4528,7 +4737,7 @@ fn run_now_resolves_changelog_but_holds_for_an_unresolvable_custom_kind() {
 #[test]
 fn plan_no_longer_holds_for_changelog_or_custom_kinds() {
     let process = |documents: Vec<Document>| {
-        let mut config = Config::legacy_all_push();
+        let mut config = all_push_config();
         config.kinds.insert(
             "architecture".into(),
             config::KindSettings {
@@ -4538,7 +4747,8 @@ fn plan_no_longer_holds_for_changelog_or_custom_kinds() {
             },
         );
         config.defaults.documents = documents;
-        let decision = config::resolve(&config, std::path::Path::new("D:/x"), &[], "main");
+        config.watch.folders = vec!["D:/x".into()];
+        let decision = config::resolve(&config, std::path::Path::new("D:/x"), "main");
         assert!(decision.skip_reason.is_none());
         match plan_for_decision(&decision) {
             PollPlan::Process(options) => options.resolved_kinds().len(),
@@ -4684,7 +4894,7 @@ fn no_due_kind_skips_the_worker_and_advances_the_cursor() {
 
 #[test]
 fn no_due_kind_keeps_the_cursor_while_a_publication_is_unfinished() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     for id in ["agents", "design", "readme"] {
         set_timing(
             &mut config,
@@ -4825,7 +5035,7 @@ fn unfinished_publication_resumes_with_every_kind_when_some_kind_is_due() {
 
 #[test]
 fn release_kind_is_due_when_a_reachable_tag_has_no_changelog_section() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.defaults.documents = vec![Document::Readme, Document::Changelog];
     set_timing(
         &mut config,
@@ -4909,9 +5119,8 @@ fn kind_runs_table_keeps_the_state_schema_version_and_legacy_detection() {
     }
     // 表が無い DB の読み取りは空（作成も書き込みもしない）。
     assert!(f.kind_runs().is_empty());
-    fs::remove_file(f.config_path()).unwrap();
-    let message = f.hook("UserPromptSubmit").unwrap();
-    assert!(message.contains("引き継"), "{message}");
+    // 旧利用者向けの設定の自動作成は廃止した。設定があれば、状態 DB は版 1 へ移行されるだけで通知は無い。
+    assert_eq!(f.hook("UserPromptSubmit"), None);
     let db = Connection::open(&path).unwrap();
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -4966,7 +5175,7 @@ fn absent_custom_kind_never_makes_a_push_due_by_itself() {
 const KAC_CHANGELOG: &str = "# Changelog\n\n## [Unreleased]\n\n- 新機能 A\n\n## [1.0.0] - 2026-01-01\n\n- 初版\n\n[Unreleased]: https://example.invalid/compare/v1.0.0...HEAD\n[1.0.0]: https://example.invalid/releases/v1.0.0\n";
 
 fn changelog_config(permission: Permission, documents: Vec<Document>) -> Config {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.worker.permission = permission;
     config.defaults.documents = documents;
     config
@@ -5262,7 +5471,7 @@ fn no_active_kind_never_starts_a_worker_even_when_every_push_is_due_or_forced() 
 fn no_document_to_maintain_advances_without_a_worker_or_kind_runs() {
     // 従来 3 種でも、対象が存在せず作成も許されない構成では処理する文書が無い。worker を起動せず位置だけ進め、
     // 最終完了は更新しない。
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.defaults.documents = vec![Document::Design];
     config
         .kinds
@@ -5522,7 +5731,7 @@ fn committed_and_unchanged_runs_are_recorded_and_later_hooks_add_no_rows() {
 
 #[test]
 fn runs_that_never_start_the_worker_are_not_recorded() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     for id in ["agents", "design", "readme"] {
         set_timing(
             &mut config,
@@ -5543,7 +5752,7 @@ fn runs_that_never_start_the_worker_are_not_recorded() {
 
 #[test]
 fn repeated_failed_runs_are_merged_into_one_row_with_attempts() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
+    let f = Fixture::with_config(Some(all_push_config()));
     f.hook("UserPromptSubmit");
     f.push_change("worker fails");
     unsafe { env::set_var("HOOK_STUB_EXIT", "9") };
@@ -5786,7 +5995,7 @@ impl Fixture {
 }
 
 fn readme_limit_config(permission: Permission, max_chars: u64) -> Config {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.worker.permission = permission;
     config.defaults.documents = vec![Document::Readme];
     config.kinds.insert(
@@ -6430,7 +6639,7 @@ fn a_timed_out_fixup_with_a_rejected_split_file_is_reverted_and_not_committed() 
 
 #[test]
 fn a_large_agents_file_is_committed_when_no_limit_is_set() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
+    let f = Fixture::with_config(Some(all_push_config()));
     f.hook("UserPromptSubmit");
     f.push_change("big agents");
     let head = f.head();
@@ -7224,7 +7433,7 @@ const MERGE_BODY: &str = "詳細な説明\n";
 impl Fixture {
     /// 分割を許さない README（既定）と、統合元 `docs/readme/a.md` を push した直後の環境。
     fn merge_fixture(permission: Permission, edit: impl FnOnce(&mut Config)) -> Fixture {
-        let mut config = Config::legacy_all_push();
+        let mut config = all_push_config();
         config.worker.permission = permission;
         config.defaults.documents = vec![Document::Readme];
         edit(&mut config);
@@ -7383,7 +7592,7 @@ fn changed_and_untracked_merge_files_are_left_alone() {
 #[test]
 fn a_large_agents_does_not_freeze_the_merge_and_no_note_is_shown() {
     for permission in BOTH {
-        let mut config = Config::legacy_all_push();
+        let mut config = all_push_config();
         config.worker.permission = permission;
         config.defaults.documents = vec![Document::Agents];
         config.kinds.insert(
@@ -7424,7 +7633,7 @@ fn a_large_agents_does_not_freeze_the_merge_and_no_note_is_shown() {
 #[test]
 fn an_explicit_split_dir_is_merged_when_splitting_is_off() {
     for permission in BOTH {
-        let mut config = Config::legacy_all_push();
+        let mut config = all_push_config();
         config.worker.permission = permission;
         config.defaults.documents = vec![Document::Readme];
         config.kinds.insert(
@@ -7490,7 +7699,7 @@ fn other_kinds_documents_in_a_merge_dir_are_never_merged_or_deleted() {
 
 #[test]
 fn an_agents_file_in_the_agents_merge_dir_is_not_a_merge_file() {
-    let mut config = Config::legacy_all_push();
+    let mut config = all_push_config();
     config.worker.permission = Permission::Bypass;
     config.defaults.documents = vec![Document::Agents];
     config.kinds.insert(
@@ -7706,7 +7915,7 @@ fn hook_budget_postpones_worker() {
 
 #[test]
 fn hook_budget_postpones_a_rerun_of_a_failed_worker_without_changing_the_record() {
-    let f = Fixture::with_config(Some(Config::legacy_all_push()));
+    let f = Fixture::with_config(Some(all_push_config()));
     f.commit_push_file("AGENTS.md", "a");
     let mut state = f.checkpoint("worker_failed");
     f.save(&mut state);
@@ -8235,31 +8444,26 @@ fn a_row_with_three_attempts_is_left_to_its_own_repository() {
 }
 
 #[test]
-fn unregistered_and_paused_rows_vanish_without_a_worker() {
+fn unwatched_and_excluded_rows_vanish_without_a_worker() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
     let b = f.second_repo();
-    // 未登録のリポジトリ（明示登録の設定に含まれない）。
+    // 監視するフォルダーの外のリポジトリ（監視は repo だけ）。
     push_in(&b, "b one");
     f.enqueue(&b, None, 600.0);
-    f.set_config(&f.registered_config(|_| {}));
+    f.set_config(&f.watch_config(|_| {}));
     assert_eq!(f.hook("PostToolUse"), None);
     assert!(queue_rows().is_empty());
     assert!(!f.base.join("prompt.json").exists());
-    // 一時停止中のリポジトリ。
+    // 除外されたリポジトリ。
     push_in(&b, "b two");
     f.enqueue(&b, None, 600.0);
-    let mut config = f.registered_config(|_| {});
-    config.repository.push(Repository {
-        root: b.to_string_lossy().into_owned(),
-        remote: None,
-        branches: vec![],
-        documents: None,
-        exclude: vec![],
-        paused: true,
-        migrated_from: None,
-    });
-    f.set_config(&config);
+    let base = f.base.to_string_lossy().into_owned();
+    let excluded = b.to_string_lossy().into_owned();
+    f.set_config(&f.watch_config(|w| {
+        w.folders = vec![base];
+        w.exclude = vec![excluded];
+    }));
     assert_eq!(f.hook("PostToolUse"), None);
     assert!(queue_rows().is_empty());
     assert!(!f.base.join("prompt.json").exists());

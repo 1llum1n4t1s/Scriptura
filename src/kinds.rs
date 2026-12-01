@@ -192,11 +192,9 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-/// 機密パターン（既定 + defaults.exclude + 全リポジトリの exclude の加算）の照合器。
+/// 機密パターン（既定 + defaults.exclude の加算）の照合器。
 fn config_sensitive(config: &Config) -> GlobSet {
-    let mut extra: Vec<&[String]> = vec![&config.defaults.exclude];
-    extra.extend(config.repository.iter().map(|r| r.exclude.as_slice()));
-    sensitive_matcher(&config::effective_exclude(&extra))
+    sensitive_matcher(&config::effective_exclude(&[&config.defaults.exclude]))
 }
 
 /// `id` の種類の分割先 `dir` が、他の種類の対象パス・明示された分割先と重ならないか。
@@ -698,10 +696,8 @@ fn validate_timing(id: &str, t: &Timing) -> Result<(), String> {
 
 /// `[kinds.<id>]` 全体の検証（`Config::validate` から呼ぶ）。
 pub fn validate_kinds(config: &Config) -> Result<(), String> {
-    // 機密パターンは既定 + defaults.exclude + 全リポジトリの exclude の加算（置換不可）。
-    let mut extra: Vec<&[String]> = vec![&config.defaults.exclude];
-    extra.extend(config.repository.iter().map(|r| r.exclude.as_slice()));
-    let sensitive = sensitive_matcher(&config::effective_exclude(&extra));
+    // 機密パターンは既定 + defaults.exclude の加算（置換不可）。
+    let sensitive = config_sensitive(config);
 
     let mut custom_count = 0usize;
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();

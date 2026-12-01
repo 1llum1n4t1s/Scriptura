@@ -46,12 +46,14 @@ pub fn run(verify: bool) -> Value {
     if let Some(p) = &claude {
         items.push(claude_auth(p));
     }
-    if github_push_registered(valid) {
+    // 監視の範囲にある既知のリポジトリ（状態 DB に記録のあるルート。フォルダーは走査しない）。
+    let roots = valid.map(watched_roots).unwrap_or_default();
+    if github_push_watched(&roots) {
         items.push(gh_auth());
     }
     items.extend(config_items(&snapshot));
     items.extend(legacy_proposals_item());
-    items.extend(kinds_items(valid));
+    items.extend(kinds_items(valid, &roots));
     items.push(state_dir());
     items.extend(settings_items());
     if verify {
@@ -133,15 +135,38 @@ fn claude_auth(claude: &Path) -> Value {
     }
 }
 
-/// 有効な登録（一時停止でも移行由来の停止でもない）に GitHub のリポジトリがあるか（gh が必要になる条件）。
-fn github_push_registered(config: Option<&config::Config>) -> bool {
-    config.is_some_and(|c| {
-        c.repository.iter().any(|r| {
-            r.is_active()
-                && r.remote
-                    .as_deref()
-                    .and_then(config::normalize_remote)
-                    .is_some_and(|n| n.starts_with("github.com/"))
+/// 状態 DB に記録のあるリポジトリのうち、監視フォルダーの配下で除外されておらず、今も在るものの root。
+/// 状態 DB の記録を読むだけで、フォルダーは走査しない（ブランチは問わない）。
+fn watched_roots(config: &config::Config) -> Vec<PathBuf> {
+    if config.watch.folders.is_empty() {
+        return Vec::new();
+    }
+    let canonical = config.with_canonical_watch();
+    let branch = config
+        .watch
+        .effective_branches()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    maintenance::known_roots()
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .filter(|root| {
+            !matches!(
+                config::resolve(&canonical, root, &branch).skip_reason,
+                Some(config::SkipReason::NotWatched | config::SkipReason::Excluded)
+            )
+        })
+        .collect()
+}
+
+/// 監視中の既知のリポジトリに GitHub の push 先があるか（gh が必要になる条件）。
+fn github_push_watched(roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        maintenance::push_target(root).is_some_and(|(_, urls)| {
+            urls.iter()
+                .filter_map(|u| config::normalize_remote(u))
+                .any(|n| n.starts_with("github.com/"))
         })
     })
 }
@@ -184,10 +209,11 @@ fn config_items(snapshot: &config::Snapshot) -> Vec<Value> {
                 crate::t!(
                     "doctor.config_ok",
                     path = path.display(),
-                    count = c.repository.len()
+                    count = c.watch.folders.len()
                 ),
             )];
-            // 旧形式（同意と mode を持つ設定）のまま。変換して扱っており、次の hook か設定の変更で保存し直される。
+            // 旧形式（schema 1〜3）のまま。変換して扱っており（リポジトリの登録は引き継がない）、
+            // 次の hook か設定の変更で保存し直される。
             if let Some(legacy) = &snapshot.legacy {
                 items.push(item(
                     "configLegacy",
@@ -199,23 +225,24 @@ fn config_items(snapshot: &config::Snapshot) -> Vec<Value> {
                     ),
                 ));
             }
-            // 旧形式からの移行で止めた登録は、enable で有効化し直すまで動かない（保存済みの設定でも表示し続ける）。
-            let stopped: Vec<&str> = c
-                .repository
-                .iter()
-                .filter(|r| r.migrated_from.is_some())
-                .map(|r| r.root.as_str())
-                .collect();
-            if !stopped.is_empty() {
-                items.push(item(
-                    "migratedStopped",
-                    "warn",
-                    crate::t!(
-                        "doctor.migrated_stopped",
-                        count = stopped.len(),
-                        repos = stopped.join(", ")
-                    ),
-                ));
+            // 監視フォルダーが無ければ何もしない。存在しないフォルダーは対象にならない（走査はしない）。
+            if c.watch.folders.is_empty() {
+                items.push(item("watch", "warn", crate::t!("doctor.watch_empty")));
+            } else {
+                let missing: Vec<&str> = c
+                    .watch
+                    .folders
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !Path::new(p).is_dir())
+                    .collect();
+                if !missing.is_empty() {
+                    items.push(item(
+                        "watch",
+                        "warn",
+                        crate::t!("doctor.watch_missing", folders = missing.join(", ")),
+                    ));
+                }
             }
             items
         }
@@ -250,13 +277,15 @@ fn legacy_proposals_item() -> Option<Value> {
 
 /// 文書の種類（`[kinds.<id>]`）の診断。設定が読めているときだけ出す（読めない設定は `config` 項目が fail にする。
 /// 種類の設定の検証は設定の読み込み時に行われるので、ここでは「読めた設定」の実行時の状態を見る）。
-/// - `kinds`: 種類の数と、`templates/` のテンプレートが読めるか。読めない種類が登録リポジトリで有効なら fail
-///   （保守が見送られ続ける）、どこでも有効でなければ warn。
+/// - `kinds`: 種類の数と、`templates/` のテンプレートが読めるか。読めない種類が対象の文書（`defaults.documents`）
+///   にあり監視フォルダーもあるなら fail（保守が見送られ続ける）、そうでなければ warn。
 /// - `kindsLimits`（info）: 上限が既存文書の現在の大きさより小さい（次の保守は棄却されうる）。
-/// - `kindsChangelog`（info）: CHANGELOG を保守する有効な登録がある（リリース作業との競合の注意）。
+/// - `kindsChangelog`（info）: CHANGELOG を保守する対象がある（リリース作業との競合の注意）。
+///
+/// リポジトリは `known`（状態 DB に記録のある、監視中のルート）だけを見る。フォルダーは走査しない。
 ///
 /// 出力はパス・数・定型の語だけ（設定ファイルや文書の内容は載せない）。読み取りだけで何も書かない。
-fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
+fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value> {
     use config::Document;
     let Some(config) = config else {
         return Vec::new();
@@ -265,11 +294,7 @@ fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let documents_of = |repo: &config::Repository| -> Vec<Document> {
-        repo.documents
-            .clone()
-            .unwrap_or_else(|| config.defaults.documents.clone())
-    };
+    let documents = &config.defaults.documents;
     let custom: Vec<&str> = config
         .kinds
         .keys()
@@ -278,12 +303,8 @@ fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
         .collect();
 
     // テンプレート: 種類ごとに実行時と同じ検査をする。リポジトリ内のファイルでないことの確認には、
-    // 登録リポジトリの各ルートを使う（登録が無ければ存在しない場所を使う）。
-    let mut roots: Vec<PathBuf> = config
-        .repository
-        .iter()
-        .map(|r| PathBuf::from(&r.root))
-        .collect();
+    // 監視中の既知のリポジトリの各ルートを使う（無ければ存在しない場所を使う）。
+    let mut roots: Vec<PathBuf> = known.to_vec();
     if roots.is_empty() {
         roots.push(std::env::temp_dir().join("scriptura-doctor-no-repository"));
     }
@@ -307,11 +328,7 @@ fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
         match failure {
             None => readable += 1,
             Some(message) => {
-                let enabled_somewhere = config
-                    .repository
-                    .iter()
-                    .any(|r| documents_of(r).contains(&doc));
-                blocking |= enabled_somewhere;
+                blocking |= !config.watch.folders.is_empty() && documents.contains(&doc);
                 problems.push(crate::cli::one_line(&message));
             }
         }
@@ -342,18 +359,17 @@ fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
 
     // 上限と現在の大きさ、CHANGELOG の保守とリリース作業の併用。
     let mut over: Vec<String> = Vec::new();
-    let mut push_changelog: Vec<&str> = Vec::new();
-    for repo in &config.repository {
-        let docs = documents_of(repo);
-        if repo.is_active() && docs.contains(&Document::Changelog) {
-            push_changelog.push(&repo.root);
+    let mut push_changelog: Vec<String> = Vec::new();
+    for root in known {
+        if documents.contains(&Document::Changelog) {
+            push_changelog.push(root.display().to_string());
         }
-        for kind in crate::kinds::resolve_kinds(config, &docs) {
+        for kind in crate::kinds::resolve_kinds(config, documents) {
             if kind.max_chars.is_none() && kind.max_bytes.is_none() {
                 continue;
             }
             for rel in crate::kinds::default_paths(&kind) {
-                let path = Path::new(&repo.root).join(&rel);
+                let path = root.join(&rel);
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;
                 };
@@ -372,7 +388,7 @@ fn kinds_items(config: Option<&config::Config>) -> Vec<Value> {
                         "doctor.limit_over_item",
                         path = rel,
                         id = kind.id(),
-                        repo = repo.root
+                        repo = root.display()
                     ));
                 }
             }

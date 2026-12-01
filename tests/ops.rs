@@ -13,10 +13,9 @@ use std::{
 };
 
 use scriptura::config::{
-    self, Config, Document, HISTORY_LIMIT, KindSettings, Loaded, MigratedFrom, Repository,
-    Revision, Store, UpdateError,
+    self, Config, Document, HISTORY_LIMIT, KindSettings, Loaded, Revision, Store, UpdateError,
 };
-use scriptura::ops::{self, EnablePlan};
+use scriptura::ops;
 
 /// `Store` と、その作業フォルダー。手放すと（テストの成否を問わず）フォルダーごと消える
 /// （残すときは `SCRIPTURA_KEEP_TEST_DIRS`）。
@@ -46,22 +45,17 @@ fn store() -> TestStore {
     }
 }
 
-fn repo(root: &str) -> Repository {
-    Repository {
-        root: root.into(),
-        remote: None,
-        branches: Vec::new(),
-        documents: None,
-        exclude: Vec::new(),
-        paused: false,
-        migrated_from: None,
-    }
+/// 作業フォルダーの中の実在のフォルダー（絶対パス。監視フォルダー・除外の値に使う）。
+fn folder(store: &Store, name: &str) -> String {
+    let dir = store.state_dir.parent().unwrap().join("work").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    dir.to_string_lossy().into_owned()
 }
 
-/// 登録 1 件を持つ設定を保存する（既存の save_to を使う。履歴は作らない）。
+/// 監視フォルダー 1 件を持つ設定を保存する（既存の save_to を使う。履歴は作らない）。
 fn seed(store: &Store) -> Config {
     let mut c = Config::default();
-    c.repository.push(repo("/w/one"));
+    c.watch.folders.push(folder(store, "one"));
     config::save_to(&store.config_file, &c).unwrap();
     c
 }
@@ -208,7 +202,7 @@ fn stale_revision_is_a_conflict_and_writes_nothing() {
     let err = config::update_in(&s, Some(&Revision::missing()), |_, _| Ok(())).unwrap_err();
     assert!(matches!(err, UpdateError::Conflict { .. }));
     // ops の操作も同じ（ロック前の事前確認で止まる）。
-    let err = ops::set_paused(&s, "/w/one", true, Some(&stale)).unwrap_err();
+    let err = ops::set_excluded(&s, &folder(&s, "one"), true, Some(&stale)).unwrap_err();
     assert!(matches!(err, UpdateError::Conflict { .. }));
     assert_eq!(fs::read(&s.config_file).unwrap(), after_external);
 }
@@ -223,9 +217,10 @@ fn unchanged_content_is_not_saved_and_not_backed_up() {
     assert!(!u.saved && u.backup.is_none());
     assert_eq!(u.revision, rev);
     assert_eq!(fs::read(&s.config_file).unwrap(), before);
-    // pause を繰り返しても履歴は 1 件しか増えない。
-    assert!(ops::set_paused(&s, "/w/one", true, None).unwrap().changed);
-    assert!(!ops::set_paused(&s, "/w/one", true, None).unwrap().changed);
+    // 同じ除外を繰り返しても履歴は 1 件しか増えない。
+    let one = folder(&s, "one");
+    assert!(ops::set_excluded(&s, &one, true, None).unwrap().changed);
+    assert!(!ops::set_excluded(&s, &one, true, None).unwrap().changed);
     assert_eq!(history_ids(&s).len(), 1);
 }
 
@@ -255,10 +250,7 @@ fn invalid_result_and_rejection_write_nothing() {
     };
     ops::set_kind(&s, "architecture", Some(custom), None).unwrap();
     ops::edit(&s, None, |c| {
-        c.repository[0].documents = Some(vec![
-            Document::Readme,
-            Document::Custom("architecture".into()),
-        ]);
+        c.defaults.documents = vec![Document::Readme, Document::Custom("architecture".into())];
         Ok(())
     })
     .unwrap();
@@ -287,9 +279,11 @@ fn broken_config_is_never_rewritten() {
     let broken = "this = is = broken\n";
     fs::write(&s.config_file, broken).unwrap();
     // ops の書き込み系はロックを取る前に拒否する（状態フォルダーを作らない）。
+    let one = folder(&s, "one");
     for err in [
-        ops::set_paused(&s, "/w/one", true, None).unwrap_err(),
-        ops::disable(&s, "/w/one", None).unwrap_err(),
+        ops::set_excluded(&s, &one, true, None).unwrap_err(),
+        ops::watch_remove(&s, &one, None).unwrap_err(),
+        ops::set_branches(&s, vec!["main".into()], None).unwrap_err(),
     ] {
         assert!(matches!(err, UpdateError::Broken { .. }), "{err:?}");
         let message = err.to_string();
@@ -321,70 +315,45 @@ fn broken_config_is_never_rewritten() {
 }
 
 #[test]
-fn missing_config_or_unregistered_repo_is_refused_without_touching_state() {
+fn invalid_watch_edits_are_refused_and_no_op_edits_create_nothing() {
+    // 範囲が広がる操作の記録は実環境の状態 DB に触れるので、ここでは拒否経路と、範囲が狭まる・変わらない操作だけを
+    // 確かめる（広がる操作と記録は tests/cli.rs が隔離した環境の子プロセスで確かめる）。
     let s = store();
+    let one = folder(&s, "one");
+    // 絶対パスでないもの・存在しないフォルダーは、ロックを取る前に拒否する。
     for err in [
-        ops::set_paused(&s, "/w/one", true, None).unwrap_err(),
-        ops::disable(&s, "/w/one", None).unwrap_err(),
+        ops::watch_add(&s, "relative/dir", None).unwrap_err(),
+        ops::watch_add(&s, &format!("{one}-missing"), None).unwrap_err(),
+        ops::set_excluded(&s, "relative/dir", true, None).unwrap_err(),
     ] {
-        assert_eq!(
-            err,
-            UpdateError::Rejected("設定ファイルがありません（未登録です）".into())
-        );
+        assert!(matches!(err, UpdateError::Rejected(_)), "{err:?}");
     }
-    assert!(!s.state_dir.exists());
-    assert!(!s.config_file.exists());
-    seed(&s);
-    let err = ops::disable(&s, "/w/other", None).unwrap_err();
-    assert_eq!(err.to_string(), "登録されていないリポジトリです: /w/other");
-    assert!(!s.state_dir.exists());
-    // 登録済みなら解除できる（ほかの設定は残る）。
-    let done = ops::disable(&s, "/w/one", None).unwrap();
-    assert_eq!(done.remaining, 0);
+    assert!(!s.state_dir.exists() && !s.config_file.exists());
+    // 設定が無いときの変化のない操作は、設定ファイルも状態フォルダーも作らない。
+    let done = ops::set_excluded(&s, &one, false, None).unwrap();
+    assert!(!done.changed && done.revision.is_missing());
+    assert!(ops::watch_remove(&s, &one, None).is_ok());
+    assert!(!s.state_dir.exists() && !s.config_file.exists());
+    // 除外の追加は範囲が狭まるので、設定が無くても作って保存できる（schema 4・監視フォルダーは空のまま）。
+    let done = ops::set_excluded(&s, &one, true, None).unwrap();
+    assert!(done.changed);
     match config::load_from(&s.config_file) {
-        Loaded::Ok(c) => assert!(c.repository.is_empty() && c.schema == 3),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn migrated_registrations_cannot_be_resumed_but_enable_clears_the_origin() {
-    // 旧形式から移行で止めた登録は、一時停止の解除（再開）では動かせない。enable だけが解除する。
-    let s = store();
-    let mut c = Config::default();
-    let mut stopped = repo("/w/one");
-    stopped.paused = true;
-    stopped.migrated_from = Some(MigratedFrom::Propose);
-    c.repository.push(stopped);
-    let mut plain = repo("/w/two");
-    plain.paused = true;
-    c.repository.push(plain);
-    config::save_to(&s.config_file, &c).unwrap();
-    let before = fs::read(&s.config_file).unwrap();
-    match ops::set_paused(&s, "/w/one", false, None) {
-        Err(UpdateError::Rejected(m)) => {
-            assert!(m.contains("enable"), "{m}")
+        Loaded::Ok(c) => {
+            assert_eq!(c.schema, config::CURRENT_SCHEMA);
+            assert_eq!(c.watch.exclude.len(), 1);
+            assert!(c.watch.folders.is_empty());
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(fs::read(&s.config_file).unwrap(), before, "何も書かない");
-    // 通常の一時停止は再開できる。止めたままにする（pause）のは移行由来でも問題ない。
-    let u = ops::set_paused(&s, "/w/two", false, None).unwrap();
-    assert!(u.changed);
-    let u = ops::set_paused(&s, "/w/one", true, None).unwrap();
-    assert!(!u.changed);
-    // enable の適用は由来と一時停止を解除する（登録の他の項目は保つ）。
-    let mut after = c.clone();
-    let index = ops::apply_enable(&mut after, &plan());
-    assert_eq!(index, 2, "新しい登録として足される");
-    let plan_for_one = EnablePlan {
-        root: "/w/one".into(),
-        ..plan()
-    };
-    let index = ops::apply_enable(&mut after, &plan_for_one);
-    assert_eq!(after.repository[index].root, "/w/one");
-    assert!(!after.repository[index].paused);
-    assert_eq!(after.repository[index].migrated_from, None);
+    // 監視フォルダーを外す（範囲が狭まる）と、ほかの設定は残る。
+    let s = store();
+    seed(&s);
+    let done = ops::watch_remove(&s, &folder(&s, "one"), None).unwrap();
+    assert!(done.changed && done.watch.folders.is_empty());
+    assert!(!ops::watch_remove(&s, &folder(&s, "one"), None).unwrap().changed);
+    // 対象ブランチは、同じ内容への置き換えなら変更なし（範囲も変わらない）。
+    let done = ops::set_branches(&s, Vec::new(), None).unwrap();
+    assert!(!done.changed);
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +410,7 @@ fn history_keeps_the_newest_entries_up_to_the_limit() {
 fn history_ids_are_strictly_validated() {
     let s = store();
     seed(&s);
-    ops::set_paused(&s, "/w/one", true, None).unwrap();
+    ops::set_excluded(&s, &folder(&s, "one"), true, None).unwrap();
     let id = history_ids(&s).remove(0);
     assert!(config::is_history_id(&id));
     // 設定ファイルを履歴フォルダーの隣に置いても、相対パスでは読めない。
@@ -559,7 +528,7 @@ fn update_waits_for_the_config_lock() {
         drop(holder);
     });
     let started = Instant::now();
-    ops::set_paused(&s, "/w/one", true, None).unwrap();
+    ops::set_excluded(&s, &folder(&s, "one"), true, None).unwrap();
     assert!(
         started.elapsed() >= Duration::from_millis(300),
         "ロックが外れるまで待つ: {:?}",
@@ -569,34 +538,8 @@ fn update_waits_for_the_config_lock() {
 }
 
 // ---------------------------------------------------------------------------
-// enable の適用（純粋関数）
+// 保存場所
 // ---------------------------------------------------------------------------
-
-fn plan() -> EnablePlan {
-    EnablePlan {
-        root: "/w/new".into(),
-        branches: vec!["main".into()],
-        remote: Some("github.com/me/new".into()),
-        documents: None,
-    }
-}
-
-#[test]
-fn apply_enable_registers_and_keeps_other_settings() {
-    let mut c = Config::default();
-    c.defaults.exclude = vec!["x/**".into()];
-    let index = ops::apply_enable(&mut c, &plan());
-    let r = &c.repository[index];
-    assert_eq!(r.root, "/w/new");
-    assert_eq!(r.branches, vec!["main".to_string()]);
-    assert_eq!(r.remote.as_deref(), Some("github.com/me/new"));
-    assert!(!r.paused && r.migrated_from.is_none());
-    assert_eq!(c.defaults.exclude, vec!["x/**".to_string()]);
-    // 2 回目は同じ登録を更新する（増えない）。
-    assert_eq!(ops::apply_enable(&mut c, &plan()), index);
-    assert_eq!(c.repository.len(), 1);
-    c.validate().unwrap();
-}
 
 #[test]
 fn store_current_uses_the_state_db_folder() {
@@ -614,92 +557,105 @@ fn store_current_uses_the_state_db_folder() {
 }
 
 // ---------------------------------------------------------------------------
-// 履歴の復元: 有効な登録が増える・有効に変わる版の拒否（起点の記録は tests/ui.rs で実リポジトリを使って確かめる）
+// 履歴の復元: 監視の範囲が狭まる復元は記録なしで戻せる（広がる復元の記録は tests/cli.rs で隔離して確かめる）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn restore_refuses_to_bring_back_or_activate_a_registration() {
-    // (1) 一時停止中の登録が有効に変わる復元。
+fn restore_of_a_narrower_watch_range_needs_no_record() {
     let s = store();
     seed(&s);
+    // 監視フォルダーを足した版（範囲が広い）から、足す前の版へ戻す。
     ops::edit(&s, None, |c| {
-        c.repository[0].paused = true;
+        c.watch.folders.push(folder(&s, "two"));
         Ok(())
     })
     .unwrap();
-    ops::edit(&s, None, |c| {
-        c.repository[0].paused = false;
-        Ok(())
-    })
-    .unwrap();
-    // 最新の退避（直前の内容 = 一時停止中の版）は、有効な状態からの復元なので問題ない。
-    let paused_id = history_ids(&s).remove(0);
-    ops::restore(&s, &paused_id, None).unwrap();
-    // 逆に、有効だった版へ戻す（停止中 → 有効）ことは拒否する。
-    let active_id = history_ids(&s).remove(0);
-    let before = fs::read(&s.config_file).unwrap();
-    match ops::restore(&s, &active_id, None) {
-        Err(UpdateError::Rejected(m)) => {
-            assert!(m.contains("enable") && m.contains("/w/one"), "{m}")
-        }
+    let before_two = history_ids(&s).remove(0);
+    ops::restore(&s, &before_two, None).unwrap();
+    match config::load_from(&s.config_file) {
+        Loaded::Ok(c) => assert_eq!(c.watch.folders, vec![folder(&s, "one")]),
         other => panic!("{other:?}"),
     }
-    assert_eq!(fs::read(&s.config_file).unwrap(), before, "何も書かない");
+    assert!(
+        !s.state_dir.join("state.sqlite3").exists(),
+        "範囲が狭まる復元は状態 DB に記録しない"
+    );
+}
 
-    // (2) 解除済みの有効な登録が戻る復元（起点の記録より前に拒否する）。
-    let s = store();
-    seed(&s);
-    ops::edit(&s, None, |c| {
-        c.repository.push(repo("/w/two"));
-        Ok(())
-    })
-    .unwrap();
-    ops::edit(&s, None, |c| {
-        c.repository.retain(|r| r.root != "/w/two");
-        Ok(())
-    })
-    .unwrap();
-    let with_two = history_ids(&s).remove(0);
-    let before = fs::read(&s.config_file).unwrap();
-    assert!(matches!(
-        ops::restore(&s, &with_two, None),
-        Err(UpdateError::Rejected(m)) if m.contains("/w/two")
-    ));
-    assert_eq!(fs::read(&s.config_file).unwrap(), before);
+// ---------------------------------------------------------------------------
+// 旧形式からの変換の通知・親フォルダーの除外の下での再開
+// ---------------------------------------------------------------------------
 
-    // (3) 移行由来の停止が有効に変わる復元も拒否する。
+#[test]
+fn the_first_write_to_a_legacy_config_reports_the_dropped_registrations_once() {
     let s = store();
-    seed(&s);
+    fs::create_dir_all(s.config_file.parent().unwrap()).unwrap();
+    let legacy = "schema = 3\n[[repository]]\nroot = \"/x\"\n[[repository]]\nroot = \"/y\"\n";
+    fs::write(&s.config_file, legacy).unwrap();
+    let one = folder(&s, "one");
+    // 範囲が狭まる書き込み（状態 DB に触れない）が、旧形式を schema 4 で保存し、捨てた登録を返す。
+    let done = ops::set_excluded(&s, &one, true, None).unwrap();
+    let notice = done.legacy.expect("変換して登録を捨てたことを返す");
+    assert_eq!(notice.stopped, 2);
+    // 変換は 1 回きり。以降の書き込みは通知を返さない。
+    let again = ops::watch_remove(&s, &one, None).unwrap();
+    assert!(again.legacy.is_none());
+    // 捨てる登録が無い旧形式（schema の書き換えだけ）も通知しない。
+    let s = store();
+    fs::create_dir_all(s.config_file.parent().unwrap()).unwrap();
+    fs::write(&s.config_file, "schema = 3\n").unwrap();
+    let done = ops::set_excluded(&s, &folder(&s, "one"), true, None).unwrap();
+    assert!(done.legacy.is_none());
+}
+
+#[test]
+fn resume_is_refused_under_a_parent_exclusion_and_names_the_parent() {
+    let s = store();
+    let group = folder(&s, "group");
+    let child = Path::new(&group).join("repo");
+    fs::create_dir_all(&child).unwrap();
+    let child = child.to_string_lossy().into_owned();
     ops::edit(&s, None, |c| {
-        c.repository[0].paused = true;
-        c.repository[0].migrated_from = Some(MigratedFrom::Off);
+        c.watch.folders.push(group.clone());
+        c.watch.exclude.push(group.clone());
         Ok(())
     })
     .unwrap();
-    ops::edit(&s, None, |c| {
-        c.repository[0].paused = true;
-        c.repository[0].migrated_from = None;
-        Ok(())
-    })
-    .unwrap();
-    let migrated = history_ids(&s).remove(0);
-    // 移行由来の停止 → 一時停止だけ（有効ではない）なので拒否しない。
-    ops::restore(&s, &migrated, None).unwrap();
-    // 純粋関数の判定も同じ（画面の事前確認が使う）。
-    let mut current = Config::default();
-    current.repository.push(repo("/w/one"));
-    let mut restored = current.clone();
-    assert_eq!(ops::restore_refusal(&current, &restored), None);
-    current.repository[0].paused = true;
-    assert!(ops::restore_refusal(&current, &restored).is_some());
-    current.repository[0].paused = false;
-    current.repository[0].migrated_from = Some(MigratedFrom::Propose);
-    assert!(ops::restore_refusal(&current, &restored).is_some());
-    // 既に有効な登録が有効のまま戻るのは拒否しない。
-    assert_eq!(ops::restore_refusal(&restored, &restored), None);
-    // 停止中の登録が増える復元は拒否しない（起点の記録を伴う）。
-    restored.repository[0].paused = true;
-    restored.repository[0].migrated_from = Some(MigratedFrom::Off);
-    current.repository.clear();
-    assert_eq!(ops::restore_refusal(&current, &restored), None);
+    let before = current(&s);
+    let found = ops::excluded_by_parent(&loaded_watch(&s), &child);
+    assert!(
+        found.is_some_and(|p| same_text(&p) == same_text(&group)),
+        "親の除外のパスを返す"
+    );
+    let err = ops::resume(&s, &child, None).unwrap_err();
+    match err {
+        UpdateError::Rejected(m) => assert!(same_text(&m).contains(&same_text(&group)), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(current(&s), before, "断るときは何も書かない");
+    // リポジトリ自身の除外項目があっても、それを外した後に親の除外が残るので、親の除外を返す（詳細画面も再開を出さない）。
+    ops::set_excluded(&s, &child, true, None).unwrap();
+    assert!(ops::excluded_by_parent(&loaded_watch(&s), &child).is_some());
+    // 自身と親の両方で除外されているときは、自身の項目を外しても親の除外が残るので、断って何も書かない。
+    let both = current(&s);
+    match ops::resume(&s, &child, None).unwrap_err() {
+        UpdateError::Rejected(m) => assert!(same_text(&m).contains(&same_text(&group)), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(current(&s), both, "断るときは何も書かない");
+}
+
+/// 区切りと大文字小文字の差を除いた比較用の表記。
+fn same_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == std::path::MAIN_SEPARATOR { '/' } else { c })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn loaded_watch(store: &Store) -> config::Watch {
+    match config::load_from(&store.config_file) {
+        Loaded::Ok(c) => c.watch,
+        other => panic!("{other:?}"),
+    }
 }

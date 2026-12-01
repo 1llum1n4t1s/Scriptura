@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **破壊的変更**: リポジトリの登録をやめ、Scriptura が感知する範囲を監視フォルダーのパスで指定する形にした。設定は schema 4 で、`[watch]` の `folders`（監視するフォルダーの絶対パス。空なら何もしない）・`exclude`（配下を含めて対象外。一時停止の代わり）・`branches`（省略時は main と master）を持つ（`folders`・`exclude` は各最大 64 件。相対パス・重複があれば設定全体を不正として何もしない）。hook が受け取ったリポジトリが `folders` の配下で `exclude` の配下でなく、ブランチが対象のときだけ保守する（走査はしない。サブモジュールは対象外）。範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加・履歴の復元）は、拡大の時刻と拡大前の範囲を状態 DB の `poll_metadata.watch_expansions` へ記録し、hook は push の時点で範囲外だったリポジトリの古い push だけを見送る（範囲内だった未処理の push は保守する。config.toml の手編集による拡大も次の hook が記録する。`run-now` は判定しない）。保守の実行中は範囲を広げる操作を断る。`run-now` はサブモジュールを断る。詳細は `docs/design/watch-folders.md`。
+- **既存の利用者への影響**: 旧設定（schema 1〜3）の登録（`[[repository]]`・`[enrollment]`）は移行しない。更新すると登録は捨てられ（次の hook が 1 回だけ schema 4 で保存し、変更前を `config-history/` へ退避し、捨てた件数を通知する）、監視フォルダーを足すまで何も保守されない。更新後に `scriptura watch add --path <フォルダー>` か管理画面でフォルダーを追加する。`defaults`・`kinds`・`worker` などの設定は保たれる。旧版は schema 4 の設定を不正として扱い、保守も書き込みもせずに hook のたびに設定の不正を通知するので、プラグイン版と Setup 版を併用しているときは両方を更新する。
+- CLI に `watch list`、`watch add|remove --path <p>`、`watch exclude add|remove --path <p>`、`watch branches set <b>...`、`watch branches reset` を足した（いずれも `--json`）。`pause` / `resume [--repo <p>]` は除外の追加・解除になった（`resume` は、親フォルダーの除外の配下に残るときは親の除外を示して断る）。旧形式の設定を CLI の書き込みが先に変換したときは、捨てた登録をその出力で 1 回知らせる。`status --json` は `repositories`・`policy` をやめて `watch`（`folders`・`exclude`・`branches`・`effectiveBranches`）を返し、`docs list` の JSON は、リポジトリが監視範囲かどうかを `watched` で返す。`doctor` は監視フォルダーと状態 DB の既知のリポジトリを診断し、空のフォルダー一覧・存在しないフォルダーを警告する。
+- 管理画面の「リポジトリ」は、監視範囲（フォルダー・除外・ブランチ）の編集と、状態 DB に記録のあるリポジトリの一覧になった（詳細は `/repos/view?root=…`）。範囲が広がる操作は二段階確認する。概要は、監視フォルダーが空なら追加を案内する。旧 `GET /repos/{n}` は 303 で `/repos` へ、旧 POST は「画面を読み込み直して」の 400 で何も保存しない。プラグインのスキル（setup・status・pause・resume・run-now・docs）は `watch` コマンドへ対応させた。
+
+### Removed
+
+- リポジトリの登録（`enable` / `disable`。実行すると `cli.registration_removed` で拒否する）、リポジトリ別の対象文書・ブランチ・remote の一致確認・一時停止、`[enrollment]`（自動登録の方針）、管理画面の登録・有効化・再有効化・解除、設定ファイルが無い旧利用者への設定の自動作成を廃止した。
+
 ### Fixed
 
 - 保守の実行中にリモートだけが進む（bot の自動マージなど）と、出力を未コミットのまま作業ツリーに残して止まり、別の作業がそれをまとめてコミットすることがあった。間の commit が出力のパスに触れなければ、追跡ブランチを動かさずに取得して fast-forward で追いついてから commit・push する。追いつけなければ出力のパスだけを stash に退避して通知する（`git stash pop` で戻せる）。push が拒否されたときは保守の commit だけをリモートの先頭へ載せ直して再試行する。間の commit は次の保守の範囲に入る。git が期限内に終わらないときは `.git/index.lock` の有無を添えて止まる。

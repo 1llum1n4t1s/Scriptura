@@ -91,12 +91,13 @@ fn custom_path_rules() {
 
 #[test]
 fn custom_path_respects_user_excludes_additively() {
-    // defaults.exclude と repository の exclude が加算で効く（既定の機密パターンは外せない）。
+    // defaults.exclude が加算で効く（既定の機密パターンは外せない）。
     ok(&custom("docs/private/notes.md"));
     let text = "schema = 2\n[defaults]\ndocuments = [\"architecture\"]\nexclude = [\"docs/private/**\"]\n[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/private/notes.md\"]\n";
     assert!(invalid(text).contains("paths"));
+    // リポジトリ別の exclude は廃止した。旧形式の登録は捨てるので、その exclude は効かない。
     let text = "schema = 2\n[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/private/notes.md\"]\n[[repository]]\nroot = \"/r\"\nexclude = [\"docs/private/**\"]\n";
-    assert!(invalid(text).contains("paths"));
+    ok(text);
 }
 
 #[test]
@@ -160,10 +161,6 @@ fn custom_kind_requirements() {
 #[test]
 fn undefined_custom_in_documents_is_invalid_and_defined_is_ok() {
     assert!(invalid("[defaults]\ndocuments = [\"architecture\"]\n").contains("architecture"));
-    assert!(
-        invalid("[[repository]]\nroot = \"/r\"\ndocuments = [\"architecture\"]\n")
-            .contains("architecture")
-    );
     ok(&custom("docs/ARCHITECTURE.md"));
 }
 
@@ -476,22 +473,12 @@ template = "builtin"
             .create_if_missing
     );
 
-    // Decision.kinds は documents と同じ順序で解決される（リポジトリ別の documents が優先）。
+    // Decision.kinds は documents と同じ順序で解決される（defaults.documents の順）。
     let mut c = ok(text);
-    c.enrollment.policy = Policy::All;
-    c.repository.push(Repository {
-        root: "/r".into(),
-        remote: None,
-        branches: vec![],
-        documents: Some(vec![
-            Document::Readme,
-            Document::Custom("architecture".into()),
-        ]),
-        exclude: vec![],
-        paused: false,
-        migrated_from: None,
-    });
-    let d = resolve_for_os(&c, std::path::Path::new("/r"), &[], "main", false);
+    c.watch.folders = vec!["/r".into()];
+    c.defaults.documents = vec![Document::Readme, Document::Custom("architecture".into())];
+    let d = resolve_for_os(&c, std::path::Path::new("/r"), "main", false);
+    assert_eq!(d.skip_reason, None);
     assert_eq!(
         d.kinds
             .iter()
@@ -501,13 +488,9 @@ template = "builtin"
     );
     assert_eq!(d.kinds[0].common_instructions, "共通の指示");
     // 旧来の設定（kinds 無し）は従来の 3 種が既定値のまま解決される。
-    let d = resolve_for_os(
-        &Config::legacy_all_push(),
-        std::path::Path::new("/r"),
-        &[],
-        "main",
-        false,
-    );
+    let mut watched = Config::default();
+    watched.watch.folders = vec!["/r".into()];
+    let d = resolve_for_os(&watched, std::path::Path::new("/r"), "main", false);
     assert_eq!(d.documents, Document::ALL.to_vec());
     assert_eq!(d.kinds, kinds::resolve_builtin_kinds(&Document::ALL));
 }

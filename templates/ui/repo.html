@@ -1,35 +1,25 @@
 {% extends "ui/base.html" %}
 {% block content %}
-<a class="back" href="/repos">← {{ crate::locale::tr("ui.repo.back") }}</a>
+<a class="back button small" href="/repos">← {{ crate::locale::tr("ui.repo.back") }}</a>
 <div class="heading repo-head">
   <div class="repo-title">
-    <h1>{{ repo.name }} <span class="badge{% if !repo.status_class.is_empty() %} {{ repo.status_class }}{% endif %}"{% if repo.migrated %} title="{{ crate::locale::tr("ui.repo.migrated") }}"{% endif %}>{{ repo.status_label }}</span></h1>
+    <h1>{{ repo.name }} <span class="badge{% if !repo.status_class.is_empty() %} {{ repo.status_class }}{% endif %}">{{ repo.status_label }}</span></h1>
     <div class="path">{{ repo.root }}</div>
   </div>
   <div class="actions wrap">
-    {% if !repo.migrated %}
+    {% if !repo.excluded %}
     <form method="post" action="/repos/run-now"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button class="primary" type="submit">{{ crate::locale::tr("ui.repo.run_now") }}</button></form>
-    {% endif %}
-    {% if repo.migrated %}
-    {% else if repo.paused %}
-    <form method="post" action="/repos/resume"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button type="submit">{{ crate::locale::tr("ui.repo.resume") }}</button></form>
-    {% else %}
-    <form method="post" action="/repos/pause"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button type="submit">{{ crate::locale::tr("ui.repo.pause") }}</button></form>
+    <form method="post" action="/repos/exclude/add"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ repo.root }}"><input type="hidden" name="from" value="view"><button type="submit">{{ crate::locale::tr("ui.repo.pause") }}</button></form>
+    {% else if excluded_by.is_empty() %}
+    <form method="post" action="/repos/exclude/remove"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ repo.root }}"><input type="hidden" name="from" value="view"><button class="primary" type="submit">{{ crate::locale::tr("ui.repo.resume") }}</button></form>
     {% endif %}
   </div>
 </div>
-{% if repo.migrated %}
-<section class="panel" id="repo-reenable">
-  <h2>{{ crate::locale::tr("ui.repo.reenable_heading") }}</h2>
-  <p class="notice warning">{{ crate::locale::tr("ui.repo.migrated_note") }}</p>
-  {% include "ui/repo_reenable.html" %}
-</section>
-{% endif %}
+{% if repo.excluded %}<p class="notice warning">{% if excluded_by.is_empty() %}{{ crate::locale::tr("ui.repo.excluded_note") }}{% else %}{{ crate::locale::tr("ui.repo.excluded_by_parent") }} <code>{{ excluded_by }}</code>{% endif %}</p>{% endif %}
 <section class="panel">
   <h2>{{ crate::locale::tr("ui.repo.basics") }}</h2>
   <dl class="facts">
-    <dt>{{ crate::locale::tr("ui.repo.branches") }}</dt><dd>{{ repo.branches }}</dd>
-    <dt>{{ crate::locale::tr("ui.repo.remote") }}</dt><dd>{% if repo.remote.is_empty() %}{{ crate::locale::tr("ui.repo.remote_any") }}{% else %}<code>{{ repo.remote }}</code>{% endif %}</dd>
+    <dt>{{ crate::locale::tr("ui.repo.branches") }}</dt><dd>{{ effective_branches }}</dd>
   </dl>
 </section>
 <section class="panel" id="repo-runs">
@@ -40,27 +30,15 @@
     <tbody>{% for r in recent_runs %}<tr><td class="nowrap">{% let t = r.time %}{% include "ui/time_secs.html" %}{% if r.attempts > 1 %} <span class="badge">&times;{{ r.attempts }}</span>{% endif %}</td><td><span class="badge{% if !r.outcome_class.is_empty() %} {{ r.outcome_class }}{% endif %}">{{ r.outcome }}</span>{% if !r.message.is_empty() %}<div class="error-text">{{ r.message }}</div>{% endif %}</td><td>{% for d in r.documents %}<div class="path">{{ d }}</div>{% endfor %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
-  <p><a href="{{ runs_href }}">{{ crate::locale::tr("ui.runs.all_for_repo") }}</a></p>
+  <p><a class="button small" href="{{ runs_href }}">{{ crate::locale::tr("ui.runs.all_for_repo") }}</a></p>
 </section>
 <section class="panel" id="repo-documents">
-  <h2>{{ crate::locale::tr("ui.repo.documents") }}</h2>
-  <form method="post" action="/repos/documents" class="stack">
-    <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}">
-    <div class="doc-targets">
-      <label class="checkbox"><input type="checkbox" name="use_default" value="1"{% if uses_default_documents %} checked{% endif %}>{{ crate::locale::tr("ui.repo.use_default") }}</label>
-      <fieldset class="choices doc-choices"><legend>{{ crate::locale::tr("ui.repo.documents_legend") }}</legend>
-        <div class="check-grid">{% for d in documents %}<label class="checkbox"><input type="checkbox" name="documents" value="{{ d.value }}"{% if d.selected %} checked{% endif %}>{{ d.label }}</label>
-        {% endfor %}</div>
-      </fieldset>
-    </div>
-    <div class="actions"><button type="submit">{{ crate::locale::tr("ui.repo.documents_save") }}</button></div>
-  </form>
-  <h3>{{ crate::locale::tr("ui.repo.kinds_heading") }}</h3>
+  <h2>{{ crate::locale::tr("ui.repo.kinds_heading") }}</h2>
   {% if !kinds_error.is_empty() %}<p class="error-text">{{ kinds_error }}</p>{% endif %}
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.kinds.kind") }}</th><th>{{ crate::locale::tr("ui.repo.enabled") }}</th><th>{{ crate::locale::tr("ui.repo.files") }}</th><th>{{ crate::locale::tr("ui.kind.summary_template") }}</th><th>{{ crate::locale::tr("ui.repo.last_done") }}</th></tr></thead>
     <tbody>
-    {% for k in kinds %}<tr><td><a href="/settings/documents?tab=kinds&amp;open={{ k.id }}">{{ k.name }}</a></td><td>{% if k.enabled %}<span aria-hidden="true">✓</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.enabled") }}</span>{% else %}<span aria-hidden="true">-</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.disabled_label") }}</span>{% endif %}</td><td>{% for f in k.files %}<div class="path">{{ f }}</div>{% endfor %}</td><td>{{ k.template }}</td><td>{{ k.last_done }}</td></tr>
+    {% for k in kinds %}<tr><td><a class="button small" href="/settings/documents?tab=kinds&amp;open={{ k.id }}">{{ k.name }}</a></td><td>{% if k.enabled %}<span aria-hidden="true">✓</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.enabled") }}</span>{% else %}<span aria-hidden="true">-</span><span class="visually-hidden">{{ crate::locale::tr("ui.repo.disabled_label") }}</span>{% endif %}</td><td>{% for f in k.files %}<div class="path">{{ f }}</div>{% endfor %}</td><td>{{ k.template }}</td><td>{{ k.last_done }}</td></tr>
     {% endfor %}
     </tbody>
   </table></div>
@@ -83,12 +61,4 @@
   </table></div>
   {% else %}<p class="note">{{ crate::locale::tr("ui.repo.no_publication") }}</p>{% endif %}
 </details>
-<section class="panel" id="repo-manage">
-  <h2>{{ crate::locale::tr("ui.repo.manage") }}</h2>
-  {% if !repo.migrated %}
-  <h3>{{ crate::locale::tr("ui.repo.reenable_heading") }}</h3>
-  {% include "ui/repo_reenable.html" %}
-  {% endif %}
-  <form method="post" action="/repos/disable" class="actions"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button class="destructive" type="submit">{{ crate::locale::tr("ui.repo.disable") }}</button></form>
-</section>
 {% endblock %}

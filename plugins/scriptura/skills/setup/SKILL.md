@@ -1,29 +1,30 @@
 ---
 name: setup
-description: Enable Scriptura for this repository (with a confirmation). Enable Scriptura document maintenance for the current repository.
+description: Choose the folders Scriptura watches (with a confirmation). Enable Scriptura document maintenance for the repositories under a folder.
 disable-model-invocation: true
-allowed-tools: Bash(scriptura enable *)
+allowed-tools: Bash(scriptura watch *)
 ---
 
 # Scriptura setup
 
-This enables post-push document maintenance for this repository. Because it has side effects, always proceed in this order.
+This chooses the folders Scriptura watches. Repositories are not registered one by one: after a push in any Git repository under a watched folder (and on a target branch, `main` and `master` by default), the documents are maintained. Because it has side effects, always proceed in this order.
 
 1. Explain the following to the user.
-   - Documents are committed and pushed automatically: after every push, the worker updates the documents and Scriptura commits and pushes them to the current branch right away. Nothing is held back for review. The repository needs a remote and an upstream, and enabling is refused without them.
+   - Documents are committed and pushed automatically: after every push to a target branch, the worker updates the documents and Scriptura commits and pushes them to that branch right away. Nothing is held back for review. A repository needs a remote and an upstream; without them nothing is pushed.
+   - Every repository under the folder is covered, including ones created later. Pushes made before the folder was added are not processed.
    - Data sent: the repository contents the worker reads are sent to Anthropic using the user's own Claude authentication.
    - Cost: for each push, a Sonnet worker runs at most once, up to the time limit.
-2. Obtain the user's explicit yes in chat. If it is missing or ambiguous, run nothing and stop.
-3. Only after that, run the following for the current directory.
+2. Decide the folder with the user: the repository root of the current directory, or a parent folder that holds several repositories. It must be an absolute path to an existing folder. Obtain the user's explicit yes in chat for that exact folder. If it is missing or ambiguous, run nothing and stop.
+3. Only after that, run the following.
 
 ```
-scriptura enable --repo <cwd> --json
+scriptura watch add --path <folder> --json
 ```
 
-Do not pass `--mode` or `--accept-consent`; they were removed and the CLI refuses them. If the repository was stopped by the settings migration (`migratedFrom` in `scriptura status --json`), this same command enables it again.
+Do not run `scriptura enable`; it was removed and the CLI refuses it. To stop watching a folder use `scriptura watch remove --path <folder> --json`; to keep one repository out of a watched folder use `/scriptura:pause`. To change the target branches use `scriptura watch branches set <branch>... --json` (`scriptura watch branches reset` returns to `main` and `master`). Run these only when the user asks. `scriptura watch list --json` shows the current range.
 
-By default three kinds of documents are maintained: AGENTS.md / DESIGN.md / README.md. Add CHANGELOG.md or a custom kind (an id defined as a document kind in the configuration file or on the management screen's Settings > Documents tab) only when the user asks, by listing them explicitly, for example `--documents AGENTS.md,DESIGN.md,README.md,CHANGELOG.md` (the CLI rejects ids that are not defined).
+By default three kinds of documents are maintained: AGENTS.md / DESIGN.md / README.md. CHANGELOG.md and custom kinds are opt-in through the configuration file or the management screen, not through this command.
 
-4. Briefly summarize the resulting JSON (`ok`, `branches`, `documents`, `configPath`, and `error` on failure). On failure, report the content of `error` and, if needed, point the user to `/scriptura:doctor`.
+4. Briefly summarize the resulting JSON (`ok`, `changed`, `watch.folders`, `watch.exclude`, `watch.effectiveBranches`, `configPath`, and `error` on failure). On failure, report the content of `error` and, if needed, point the user to `/scriptura:doctor`.
 
 Reply in the language the user is writing in.

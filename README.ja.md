@@ -4,7 +4,7 @@
 
 自分のリポジトリへ push したあとに、`AGENTS.md` / `DESIGN.md` / `README.md`（と、オプトインで `CHANGELOG.md` や利用者が定義したカスタムの文書）をバックグラウンドで保守するツールです。Claude Code の hook（Bash・PowerShell ツールでの `git push` の直後と、取りこぼしを回収するセッション開始時）から起動し、保守の worker には Claude Code CLI（既定は `claude -p --model claude-sonnet-5-5 --effort medium`）を使います。
 
-- **既定は安全側**です。`scriptura enable`（または管理画面）でリポジトリを登録するまで何も動かず、有効化には remote と upstream が必要です。確認の手順はなく、push のたびに worker が対象の文書を更新し、Scriptura が自動で commit と push をします。保守後の検査で、対象の文書以外が変わっていれば commit しません。同意の記録と、以前の `propose` モード（更新案）は廃止しました（「旧設定の移行」を参照）。
+- **既定は安全側**です。監視フォルダー（`scriptura watch add --path <フォルダー>` か管理画面）を指定するまで何も動かず、指定したフォルダーの配下にあるリポジトリへの push だけが対象です。確認の手順はなく、push のたびに worker が対象の文書を更新し、Scriptura が自動で commit と push をします。保守後の検査で、対象の文書以外が変わっていれば commit しません。リポジトリの登録（`enable` / `disable`）、同意の記録、以前の `propose` モード（更新案）は廃止しました（「旧設定の移行」を参照）。
 - 設定は利用者のホーム配下の 1 ファイル（`config.toml`）と、同じフォルダーの `templates/` だけから読みます。リポジトリ内のファイルからの有効化・設定は読みません（他人のリポジトリを clone しただけで自動動作が始まる経路を作らないため）。
 - 設定は `scriptura ui`（ブラウザーの管理画面）でも編集できます（後述）。
 
@@ -59,16 +59,16 @@ worker はデスクトップセッションの中継設定を引き継がない�
 
 ## 初回セットアップ
 
-保守したいリポジトリで次のどちらかを行います。
+保守したいリポジトリを含むフォルダー（リポジトリを置いている親フォルダー、または 1 つのリポジトリ）を、監視フォルダーとして指定します。リポジトリを 1 つずつ登録する必要はありません。次のどちらかを行います。
 
-- プラグインを導入している場合: Claude Code で `/scriptura:setup` を実行します（文書が自動で commit・push されることをチャットで確認してから `scriptura enable` を実行します）。
+- プラグインを導入している場合: Claude Code で `/scriptura:setup` を実行します（文書が自動で commit・push されることをチャットで確認してから `scriptura watch add` を実行します）。
 - コマンドで直接:
 
 ```powershell
-scriptura enable --repo D:\Dev\MyRepo
+scriptura watch add --path D:\Dev
 ```
 
-`enable` には remote・ブランチ（detached HEAD ではないこと）・upstream が必要で、`--branches` を省略すると現在のブランチだけが対象です。以後は push のたびに文書が自動で commit・push されます（「費用とデータ送信」を参照）。`enable` は登録する前に「現在の push の状態」を処理済みとして記録するので、有効化より前の push はあとから処理されません。以前の `--mode` と `--accept-consent` は廃止し、指定するとエラーで拒否します。
+`--path` は存在するフォルダーの絶対パスです。hook が受け取ったリポジトリのルートがこのフォルダーの配下（一致を含む。区切り単位で、Windows は大文字小文字を区別しない）にあり、除外（`watch exclude add --path <フォルダー>`。配下を含む。`pause` も同じ）の配下でなく、現在のブランチが対象のとき（既定は `main` と `master`。`watch branches set <ブランチ>...` で変えられます）だけ保守します。フォルダーの走査はせず、サブモジュールは対象外です。範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加・履歴の復元）をした時刻を状態 DB に記録し、それより前の push はあとから処理されません（`run-now` は影響されません）。以後は対象の push のたびに文書が自動で commit・push されます（「費用とデータ送信」を参照）。以前の `scriptura enable` / `disable`、`--mode`、`--accept-consent` は廃止し、指定するとエラーで拒否します。
 
 ## 設定ファイル
 
@@ -78,12 +78,17 @@ scriptura enable --repo D:\Dev\MyRepo
 | macOS | `~/Library/Application Support/Scriptura/config.toml` |
 | Linux | `$XDG_CONFIG_HOME/scriptura/config.toml`（既定 `~/.config/scriptura/config.toml`） |
 
-`SCRIPTURA_CONFIG`（絶対パスのファイル）または `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）で上書きできます。通常は `enable` / `disable` / `pause` / `resume` と管理画面が書き換えるので、手で編集する必要はありません。壊れた設定・未知のキー・新しすぎる `schema` は「何もしない」に倒れ、`enable` なども書き換えずに失敗します。
+`SCRIPTURA_CONFIG`（絶対パスのファイル）または `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）で上書きできます。通常は `watch` / `pause` / `resume` と管理画面が書き換えるので、手で編集する必要はありません。壊れた設定・未知のキー・新しすぎる `schema` は「何もしない」に倒れ、`watch add` なども書き換えずに失敗します。
 
-保存は常に `schema = 3` です。`schema` が 1・2・省略（以前の Scriptura が書いたもの）の設定は旧形式として読み込み時に変換します（「旧設定の移行」を参照）。3 より新しい schema は「何もしない」に倒します。旧版の Scriptura も schema 3 の設定を読むと何もしないので、プラグイン版と Setup 版を併用している場合は両方を更新してください。
+保存は常に `schema = 4` です。`schema` が 1〜3・省略（以前の Scriptura が書いたもの）の設定は旧形式として読み込み時に変換します（リポジトリの登録は引き継ぎません。「旧設定の移行」を参照）。4 より新しい schema は「何もしない」に倒します。旧版の Scriptura も schema 4 の設定を読むと何もしないので、プラグイン版と Setup 版を併用している場合は両方を更新してください。
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]                            # 監視するフォルダー（絶対パス。空・省略なら何もしない。最大 64 件）
+exclude = ["D:/Dev/Scratch"]                    # 配下を含めて対象外にする（一時停止の代わり。最大 64 件）
+branches = ["main", "master"]                   # 対象ブランチ（省略時は main と master）
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md"]
@@ -95,18 +100,9 @@ effort = "medium"
 timeout_secs = 1200                             # 60..=1500（hook の 1800 秒より短く）
 permission = "restricted"                       # restricted / bypass
 claude_path = ""                                # 空なら PATH から探す（指定は絶対パス）
-
-[enrollment]
-policy = "explicit"                             # explicit / remote-owner / all
-owners = []                                     # remote-owner のとき "github.com/acme" など
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-remote = "github.com/me/myrepo"                 # 期待する push 先（一致しなければ見送る）
-branches = ["main"]                             # 空なら制限なし
-documents = ["README.md"]
-paused = false
 ```
+
+`folders` と `exclude` は絶対パスで、相対パス・空の項目・重複（正規化後）があると設定全体が不正になり、何もしません。`defaults.documents`・`[kinds.*]`・`[worker]` は監視対象のすべてのリポジトリに共通で、リポジトリごとには変えられません。
 
 ## 文書の種類
 
@@ -120,7 +116,7 @@ paused = false
 | `changelog` | ルートの `CHANGELOG.md` | **オプトイン**（`documents` に `CHANGELOG.md` を挙げたときだけ） |
 | カスタム（`[kinds.<id>]`） | `paths` に固定パスで挙げた文書（最大 20 種。id は英小文字で始まる英小文字・数字・ハイフンの 32 文字以内） | `documents` に id を挙げたときだけ |
 
-対象の種類は `defaults.documents`（リポジトリごとの `documents` で上書き）に、文書名（`"CHANGELOG.md"`）か id（`"changelog"`、カスタムは id）で挙げます。従来の 3 種だけの構成は、種類ごとの設定を何も書かなければ従来と同じ動作（worker へ渡すプロンプトも同一）です。
+対象の種類は `defaults.documents` に、文書名（`"CHANGELOG.md"`）か id（`"changelog"`、カスタムは id）で挙げます。従来の 3 種だけの構成は、種類ごとの設定を何も書かなければ従来と同じ動作（worker へ渡すプロンプトも同一）です。
 
 ### 種類ごとの設定（`[kinds.<id>]`）
 
@@ -175,10 +171,13 @@ paused = false
 - 版とタグの照合は、`release_tag` の固定接頭辞（`v*` の `v`、`release-*` の `release-` など）を除いた版名（`## [1.2.0]`）でも一致とみなします。`## Version 1.2.0`・`## 2026-01-01 (v1.2.0)`・`## [v1.2.0]` のような見出しも、タグ `1.2.0` に対応します。BOM で始まる文書の 1 行目の見出しも認識します。違反の理由は見出しの文字列を出さず、「n 番目の版の節」のように番号で示します。リリース済みの節のリンク参照定義は、内容と順序が保たれ、既存のラベルが再定義されていないことも検査します。
 - 限界: タグだけの push（`git push --tags`）は検知できません。次のブランチの push か `--follow-tags` で反映されます。`CHANGELOG.md` を保守する場合、リリース手順が同じファイルを更新すると競合することがあります（`doctor` が注意を出します）。
 
-### 設定例（schema 3）
+### 設定例（schema 4）
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md", "CHANGELOG.md", "architecture"]
@@ -206,15 +205,11 @@ required_headings = ["概要"]
 [kinds.architecture.timing]
 paths = ["src/**", "Cargo.toml"]
 min_interval_hours = 24
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-documents = ["README.md", "CHANGELOG.md"]
 ```
 
 ## 設定の書き込みと変更履歴
 
-設定の書き込みは、CLI・管理画面・旧利用者の自動移行のどれも同じ経路（`src/ops.rs` と `config::update_in`）を通ります。状態フォルダーの `config-lock.sqlite3` で書き手を直列化し、管理画面は表示時の版（ファイルの SHA-256。ファイルが無ければ `missing`）を照合して、他で変更されていれば保存せずに再読み込みを案内します（CLI は版を照合しません）。保存の直前に、変更前の内容を状態フォルダーの `config-history/` へ退避し（50 件保持）、保存はアトミックです。壊れた設定は書き換えません。内容が変わらない操作は保存も退避もしません。履歴は管理画面の「設定の変更履歴」から差分の確認と復元ができ、復元前の内容も履歴に残ります。復元で登録が増える場合（停止中のものを含む）は、その登録の起点（有効化前の push を処理しないための位置）を記録してから保存します。復元で有効な登録（停止中でも移行で止めたものでもない）が増える・有効に変わる場合は拒否し、`enable`（remote と upstream を確認する）へ案内します。移行で止めた登録は、復元でも再開できません。
+設定の書き込みは、CLI・管理画面のどちらも同じ経路（`src/ops.rs` と `config::update_in`）を通ります。状態フォルダーの `config-lock.sqlite3` で書き手を直列化し、管理画面は表示時の版（ファイルの SHA-256。ファイルが無ければ `missing`）を照合して、他で変更されていれば保存せずに再読み込みを案内します（CLI は版を照合しません）。保存の直前に、変更前の内容を状態フォルダーの `config-history/` へ退避し（50 件保持）、保存はアトミックです。壊れた設定は書き換えません。内容が変わらない操作は保存も退避もしません。履歴は管理画面の「設定の変更履歴」から差分の確認と復元ができ、復元前の内容も履歴に残ります。復元で監視の範囲が広がる場合（フォルダーの追加・除外の解除・ブランチの追加）は、範囲が広がる前の push をあとから処理しないよう、保存の前にその時刻を記録します。
 
 ## 管理画面（`scriptura ui`）
 
@@ -231,8 +226,8 @@ scriptura ui --autostart on|off
 - **「アプリの更新」パネル（Setup 版のみ）**: 「設定 › アプリ」（`/settings/app#updates`）の「アプリの更新」パネルに、現在の版、自動更新とログオン時の常駐のチェックボックス、「更新を確認」ボタン、「更新をインストール」ボタン（新しい版があるときに表示）があります。確認は 24 時間の間引きを無視し、取得はしません。インストールは取得と署名者の検証をしたうえで、導入先から他の Scriptura のプロセス（hook・worker・別の管理画面）が動いておらず、run-now の実行中でもなければ、更新器に適用を依頼して管理画面を終えます（そうでなければ何もせず、あとでもう一度試すよう案内します。強制終了はしません）。常駐しているときは更新器が新しい版を起動し、開いているタブは再起動が終わると自動でログインし直します（戻らないときは、トレイ（メニューバー）のアイコンから管理画面を開き直してください）。端末から起動した管理画面は終了するだけです。トレイのメニューの「更新を確認」は `/settings/app?check_updates=1#updates` を開き、自動で確認を始めます。JavaScript が無くても同じボタンで操作でき、結果は別の画面に表示されます。Setup 版以外では、パネルは「Setup 版でのみ使えます」と表示するだけです。
 - **保護**: 起動ごとの使い捨て鍵の URL（`/auth?key=…`）を一度だけ使えるセッション Cookie（`HttpOnly; SameSite=Strict`）へ交換します（Cookie が無ければ 401）。Host は `127.0.0.1:<port>` か `localhost:<port>` だけ、Origin があれば同一オリジンだけ、POST は同一オリジン（`Origin` か `Sec-Fetch-Site`）に加えて CSRF トークンが必須です。CSP・`nosniff`・`no-store` などの応答ヘッダーを付け、秘密値は表示しません。Cookie はブラウザーの仕様上ポートで分離されないため、同じ PC の 127.0.0.1 の別ポートで動くサービスにも送られます（同じ利用者のプロセスは元々設定ファイルを触れるので、問題になるのは権限の違うローカルサービスだけです）。
 - **競合**: 保存は表示時の版を照合し、他で変更されていれば再読み込みを案内します。
-- **確認画面**: リポジトリの有効化（文書が自動で commit・push されます）、権限の `bypass` への変更、自動登録の方針の `all` / `remote-owner` への変更（push するすべてのリポジトリ、または指定した所有者のすべてのリポジトリが保守対象になります）、カスタム種類の対象パスの追加、登録の解除、`run-now`（およびこれらを含む版への履歴の復元）は、最初の送信では書き込まず、変更点の一覧を示して 1 回限りの確認（10 分間有効）を求めます。
-- **画面**: ヘッダーは 4 項目です（表示言語の選択欄はフッター）。概要（警告・実行中・待機中の保守とプロセスのリアルタイム表示・最近の保守・リポジトリの状態）/ リポジトリ（登録・自動登録の方針・有効化・一時停止・再開・解除・対象の文書・`run-now`。詳細画面は操作を見出しに置き、内部情報は折りたたみ、再有効化・解除は最下部です。設定の移行で止めた登録は「再開」ボタンの代わりに案内を表示し、再有効化を上に出します）/ 保守履歴（結果・コミット・理由）/ 設定（`/settings/documents`）。設定はタブで、文書（既定の対象・言語・上限・共通の指示・除外を 1 つのフォームで保存します。「文書の種類」は別のタブ（`?tab=common` / `?tab=kinds`）で、種類の追加・編集・削除と `templates/` のテンプレート編集を行います。各行の詳細設定は実際に効く値を（読み取り専用で）表示し、既定と同じ値は未設定として保存します）/ 保守の実行 / アプリ（更新・ログオン時の常駐・版・設定ファイル。`/settings/app`）/ 設定の変更履歴（変更履歴・差分・復元）/ 診断に分かれます。以前の「全般」（`/settings/general`）・「文書の種類」「更新案」「同意」の画面は廃止しました（古い URL は 404 を返します）。「保守の実行」画面のモデルと effort は入力ではなく一覧から選びます。モデルの一覧は固定の一覧で、環境変数 `ANTHROPIC_API_KEY` が既にあるときは「モデル一覧を更新」ボタンで Anthropic API から最新のモデルをメモリへ取得します（キーは保存も表示もせず、画面を開いただけでは通信せず、一覧にない保存済みの値は「一覧にない値」として残します）。時刻は画面を動かす PC のローカルタイムゾーン（`YYYY-MM-DD HH:MM`）で表示し、保存形式と CLI の JSON は変えません。`run-now` は時間がかかるためバックグラウンドで実行し、画面で状態を確認できます。
+- **確認画面**: 監視範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加。配下のリポジトリの文書が自動で commit・push されます）、権限の `bypass` への変更、カスタム種類の対象パスの追加、`run-now`（およびこれらを含む版への履歴の復元）は、最初の送信では書き込まず、変更点の一覧を示して 1 回限りの確認（10 分間有効）を求めます。
+- **画面**: ヘッダーは 4 項目です（表示言語の選択欄はフッター）。概要（警告・実行中・待機中の保守とプロセスのリアルタイム表示・最近の保守・リポジトリの状態）/ リポジトリ（監視フォルダー・除外・対象ブランチの編集と、状態 DB に記録のあるリポジトリの一覧。詳細画面（`/repos/view?root=…`）は操作（`run-now`・一時停止＝除外に追加／再開＝除外を解除）を見出しに置き、内部情報は折りたたみます。概要は、監視フォルダーが空なら追加を案内します。リポジトリの登録・有効化・解除の画面と、古い画面からの送信は廃止し、何も保存せず読み込み直しを案内します）/ 保守履歴（結果・コミット・理由）/ 設定（`/settings/documents`）。設定はタブで、文書（既定の対象・言語・上限・共通の指示・除外を 1 つのフォームで保存します。「文書の種類」は別のタブ（`?tab=common` / `?tab=kinds`）で、種類の追加・編集・削除と `templates/` のテンプレート編集を行います。各行の詳細設定は実際に効く値を（読み取り専用で）表示し、既定と同じ値は未設定として保存します）/ 保守の実行 / アプリ（更新・ログオン時の常駐・版・設定ファイル。`/settings/app`）/ 設定の変更履歴（変更履歴・差分・復元）/ 診断に分かれます。以前の「全般」（`/settings/general`）・「文書の種類」「更新案」「同意」の画面は廃止しました（古い URL は 404 を返します）。「保守の実行」画面のモデルと effort は入力ではなく一覧から選びます。モデルの一覧は固定の一覧で、環境変数 `ANTHROPIC_API_KEY` が既にあるときは「モデル一覧を更新」ボタンで Anthropic API から最新のモデルをメモリへ取得します（キーは保存も表示もせず、画面を開いただけでは通信せず、一覧にない保存済みの値は「一覧にない値」として残します）。時刻は画面を動かす PC のローカルタイムゾーン（`YYYY-MM-DD HH:MM`）で表示し、保存形式と CLI の JSON は変えません。`run-now` は時間がかかるためバックグラウンドで実行し、画面で状態を確認できます。
 - **保守履歴**: worker を起動した保守と、保守を試みて失敗した回（hook と `run-now`）を 1 回ずつ状態 DB（`maintenance_runs`）に記録し、「保守履歴」に表示します（リポジトリで絞り込み、50 件ずつ）。契機・種類・結果（反映済み / 変更なし / 棄却 / 保留 / 失敗 / 結果不明）・文書の追加・削除行数・範囲と結果のコミット・理由を載せます。文書の本文や差分は保存しません。リポジトリごとに新しい順で最大 200 件、全体で 2,000 件を残し、同じ失敗の繰り返しは 1 行にまとめて「×回数」で示します。worker を起動せず失敗もしなかった回（期限が来た種類が無いときなど）は記録しません。
 
 ## 出力の言語
@@ -245,13 +240,15 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 
 | コマンド | 内容 |
 | --- | --- |
-| `enable --repo <path> [--branches a,b] [--documents AGENTS.md,README.md]` | リポジトリを登録して有効化する（以後、文書は自動で commit・push される）。設定の移行で止めた登録も、これで有効にし直す。remote・ブランチ・upstream が必要で、`--branches` を省略すると現在のブランチが対象。`--documents` には組み込み 4 種（`CHANGELOG.md` を含む。大文字小文字は問わない）と、設定に定義したカスタム種類の id を挙げられる。廃止した `--mode` / `--accept-consent` と、廃止した `review` / `apply` / `discard` コマンドはエラーで拒否する（`<state>/proposals/` に残ったパッチは `git apply` で当てられる）。 |
-| `disable --repo <path>` | 登録を削除する。 |
-| `pause [--repo <path>]` / `resume [--repo <path>]` | 一時停止 / 再開（`--repo` 省略時は cwd のリポジトリ）。 |
-| `status` | 導入状態・設定・登録（それぞれの `paused` と `migratedFrom`）・worker 設定・設定ファイルが旧形式のままか（`legacy`）と、Setup 版の情報（`setup`: 管理下か・packId・版・実行ファイル・自動更新・ログオン時の管理画面の常駐（`trayAutostart`）・前回の確認／失敗時刻・取得済みの版・登録の結果・旧単独導入の残存）を表示する。`installedVersion` は単独 `install` の記録（`install.json`、無ければ以前の版の `current.json`）。 `installForm` は実行中のバイナリの導入の形（`setup` = Setup 版、`standalone` = 単独 `install`、`other` = プラグイン同梱・開発ビルド）で、`installed` は単独 `install` の導入先に実行ファイルがあるかだけを表します。 |
+| `watch list` | 監視フォルダー・除外・対象ブランチ（省略時の main・master を含む実効の値）を表示する。 |
+| `watch add --path <folder>` / `watch remove --path <folder>` | 監視フォルダーを追加 / 削除する（存在するフォルダーの絶対パス。最大 64 件）。追加は範囲が広がるので、それより前の push は処理されない。 |
+| `watch exclude add --path <folder>` / `watch exclude remove --path <folder>` | 配下を含めて対象外にする / 除外を解除する（解除は範囲が広がる）。 |
+| `watch branches set <branch>...` / `watch branches reset` | 対象ブランチを設定する / 既定（main・master）へ戻す（ブランチの追加は範囲が広がる）。 |
+| `pause [--repo <path>]` / `resume [--repo <path>]` | そのリポジトリ（`--repo` 省略時は cwd のリポジトリ）を除外へ追加 / 除外から解除する。廃止した `enable` / `disable`（リポジトリの登録）と `--mode` / `--accept-consent`、`review` / `apply` / `discard` コマンドはエラーで拒否する（`<state>/proposals/` に残ったパッチは `git apply` で当てられる）。 |
+| `status` | 導入状態・設定・監視の範囲（`watch`: `folders`・`exclude`・`branches`・`effectiveBranches`）・worker 設定・設定ファイルが旧形式のままか（`legacy`）と、Setup 版の情報（`setup`: 管理下か・packId・版・実行ファイル・自動更新・ログオン時の管理画面の常駐（`trayAutostart`）・前回の確認／失敗時刻・取得済みの版・登録の結果・旧単独導入の残存）を表示する。`installedVersion` は単独 `install` の記録（`install.json`、無ければ以前の版の `current.json`）。 `installForm` は実行中のバイナリの導入の形（`setup` = Setup 版、`standalone` = 単独 `install`、`other` = プラグイン同梱・開発ビルド）で、`installed` は単独 `install` の導入先に実行ファイルがあるかだけを表します。 |
 | `doctor [--verify]` | 環境と設定を診断する（後述）。 |
-| `run-now [--repo <path>] [--documents <id,...>]` | push を待たず、いま 1 回保守を実行する（登録済みで一時停止中でないリポジトリだけ。タイミングは無視して有効な種類をすべて処理する）。文書は通常の実行と同じく commit・push される。`--documents` で処理する種類を絞れる（未定義・このリポジトリで無効な種類は worker を起動せず拒否）。**注意**: 絞った `run-now` も処理済み位置を進めるので、絞り込みの外の種類はその push について保守されない。成功すると `outcome` は `completed`。 |
-| `recover --repo <path> [--apply] [--json]` | fail-closed で止まった保守の記録（結果不明の commit・push、index を戻せなかった、中断の原因を特定できない、など）から、利用者が自分で状態を確かめたうえで抜けるためのコマンド。`--apply` なしは記録（段階・エラー・関係するコミット・変わった文書・index に残ったパス・中断した worker の終了確認・記録の HEAD と現在の HEAD）を表示するだけで、何も書かない。`--apply` は記録だけを消して complete にし、作業ツリー・index・コミット・ref・remote・設定・カーソルは変えず、commit・add・push も再実行しない。消した後は次の push か `run-now` から保守を再開する（同じ push が新しい保守として扱われる）。HEAD が upstream より先に進んだまま止まった記録は、消した後も push するか元に戻すまで保守が再開しない。設定を読まないので、未登録・停止中のリポジトリの記録にも使える。中断した worker がまだ動いている・別の保守が実行中・更新の適用中・未知の段階の記録（新しい版が書いたもの）は exit 1 で拒否する。`--apply` が拒否される条件（中断した worker が動いている・未知の段階）のとき、`--apply` なしの表示は理由を示して exit 0 で終わる。worker の終了を確認できない環境（`pwsh`・`ps` が使えない）では、`--apply` を付けたことを利用者の確認とみなして消し、表示時に注意を出す。記録が無い・完了済みなら「記録はありません」で exit 0（何も書かない）。`--json` は `ok`・`repo`・`phase`・`error`・`commits`（`kind`・`sha`）・`changedPaths`・`indexPaths`・`workerCheck`・`recordHead`・`currentHead`（取れなければ null）・`applied`・`message` を出す。CLI だけで、管理画面のボタンとプラグインのスキルは無い。 |
+| `run-now [--repo <path>] [--documents <id,...>]` | push を待たず、いま 1 回保守を実行する（監視フォルダーの配下で除外されておらず、現在のブランチが対象のリポジトリだけ。それ以外は理由を示して拒否する。タイミングは無視して有効な種類をすべて処理する）。文書は通常の実行と同じく commit・push される。`--documents` で処理する種類を絞れる（未定義・このリポジトリで無効な種類は worker を起動せず拒否）。**注意**: 絞った `run-now` も処理済み位置を進めるので、絞り込みの外の種類はその push について保守されない。成功すると `outcome` は `completed`。 |
+| `recover --repo <path> [--apply] [--json]` | fail-closed で止まった保守の記録（結果不明の commit・push、index を戻せなかった、中断の原因を特定できない、など）から、利用者が自分で状態を確かめたうえで抜けるためのコマンド。`--apply` なしは記録（段階・エラー・関係するコミット・変わった文書・index に残ったパス・中断した worker の終了確認・記録の HEAD と現在の HEAD）を表示するだけで、何も書かない。`--apply` は記録だけを消して complete にし、作業ツリー・index・コミット・ref・remote・設定・カーソルは変えず、commit・add・push も再実行しない。消した後は次の push か `run-now` から保守を再開する（同じ push が新しい保守として扱われる）。HEAD が upstream より先に進んだまま止まった記録は、消した後も push するか元に戻すまで保守が再開しない。設定を読まないので、監視外・除外中のリポジトリの記録にも使える。中断した worker がまだ動いている・別の保守が実行中・更新の適用中・未知の段階の記録（新しい版が書いたもの）は exit 1 で拒否する。`--apply` が拒否される条件（中断した worker が動いている・未知の段階）のとき、`--apply` なしの表示は理由を示して exit 0 で終わる。worker の終了を確認できない環境（`pwsh`・`ps` が使えない）では、`--apply` を付けたことを利用者の確認とみなして消し、表示時に注意を出す。記録が無い・完了済みなら「記録はありません」で exit 0（何も書かない）。`--json` は `ok`・`repo`・`phase`・`error`・`commits`（`kind`・`sha`）・`changedPaths`・`indexPaths`・`workerCheck`・`recordHead`・`currentHead`（取れなければ null）・`applied`・`message` を出す。CLI だけで、管理画面のボタンとプラグインのスキルは無い。 |
 | `docs list [--repo <path>]` / `docs show <id> [--repo <path>]` | 文書の種類（組み込み・カスタム）の一覧と 1 件の詳細を表示する（有効・無効、対象パスと存在、上限、タイミング、テンプレートの状態、最終完了時刻。`show` は設定した指針・追加指示の本文も出す。読み取り専用で、文書の内容は出さない）。 |
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 管理画面を起動する（前述。`--tray` で常駐）/ Setup 版のログオン時の常駐を切り替える。`--json` は使えない。 |
 | `connect claude-code [--apply] [--executable <絶対パス>]` / `--remove [--apply]` | settings.json の hook を登録（Scriptura の古い hook は hook 単位で置換）/ Scriptura の hook だけ解除する。`--apply` を付けるまでプレビュー。 |
@@ -262,8 +259,8 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 
 ## 安全性
 
-- **オプトイン**: リポジトリを登録（`enable` か管理画面）するまで何も動かず、状態フォルダーも作りません。登録は利用者本人の設定ファイルにだけ保存します。
-- **自動の commit と push**: worker は利用者の実作業ツリーで動き、Scriptura は対象の文書を確認なしに commit・push します。そのため `enable` は remote・ブランチ・upstream を必須とし、下の保守後の検査で問題が見つかれば commit しません。それが許容できるリポジトリにだけ有効化してください。以前の propose モード（更新案）はもうありません。
+- **オプトイン**: 監視フォルダーを指定（`watch add` か管理画面）するまで何も動かず、状態フォルダーも作りません。範囲は利用者本人の設定ファイルにだけ保存します。
+- **自動の commit と push**: worker は利用者の実作業ツリーで動き、Scriptura は対象の文書を確認なしに commit・push します。下の保守後の検査で問題が見つかれば commit しません。それが許容できるリポジトリだけが入るよう、監視フォルダーを選び、不要なものは `exclude` で外してください。以前の propose モード（更新案）はもうありません。
 - **機密パターン**: `.env*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `id_ed25519*` / `**/secrets/**` / `.git/config` を、`restricted` のときの worker の Read / Edit 拒否規則（`--disallowedTools`）として適用します。`exclude` で加算はできますが、置き換えて外すことはできません。`bypass`（旧動作互換。権限確認を全て省略）ではこの規則は適用されません。
 - **事後検査**: worker が対象の文書（と `.gitignore`）以外を変えた場合、その結果は採用しません。worker は利用者の実作業ツリーで動くため、権限モードに関係なく、worker の前後で作業ツリーの追跡ファイルと未追跡ファイルを比べます（`target/` のような無視ファイルは利用者の並行作業と区別できないため対象外）。対象外の変更が見つかると、`restricted` では worker の違反として失敗にし、`bypass` では利用者の同時作業とみなして、そのファイルには触れず（作業ツリーも index もそのまま。commit にも入れません）、文書の出力だけをパスを限定して commit・push します。公開の前に対象の文書が記録と違っていたときは、同時編集の疑いとして出力だけを stash に退避します。限界として、対象の文書だけが同時に書き換えられた場合は worker の出力と区別できず、commit に含まれることがあるため、保守の実行中は対象の文書を編集しないでください。commit と push の結果が不確実なときは再実行せず、状態 DB で整合させます。上限・必須見出し・リリース済みの CHANGELOG エントリの不変は、権限モードに関係なく検査します（上記）。
 - **環境の衛生**: worker に渡す環境変数から、親セッション（デスクトップ等）由来の中継設定を取り除きます。
@@ -276,7 +273,7 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 
 `scriptura doctor [--verify] [--json]` は項目ごとに `{id, status, detail}`（status は `ok` / `warn` / `fail` / `info`）を返します。`fail` があると終了コードは 1 です。
 
-対応プラットフォーム、`git`、`claude`（実行ファイルの解決）、`claude auth status`（worker と同じ環境で実行し、終了コードと `authMethod` だけを見ます）、`gh`（有効な登録の GitHub リポジトリがあるときだけ）、設定（旧形式の設定の `configLegacy`、移行で止めた登録の `migratedStopped`、廃止した更新案のパッチが残っているときの `legacyProposals` を含む）、状態フォルダーへの書き込み可否、hook の二重登録、`allowManagedHooksOnly` / `disableAllHooks` を確認します。Setup 版では、プラグインと Setup 版の登録の重複（`setupPlugin`）、Setup 版の hook の有無（`setupHook`）、旧単独導入の残存（`legacyInstall`）、自動更新の状態（`autoUpdate`）も出します（Setup 版でなければ `setup` の `info` 1 項目だけ）。`kinds` 項目は、文書の種類のテンプレートが読めるか（場所とサイズ）を確認し、上限が既存の文書の現在の大きさより小さいとき（次の保守が棄却されうる）と、`CHANGELOG.md` を保守するリポジトリがあるとき（リリース手順との競合）に `info` を出します。`--verify` はプラグイン同梱の `SHA256SUMS` に載る本体（`bin/scriptura.exe`・`libexec/scriptura-*`）の SHA-256 だけを照合します（ランチャー・hooks・skills は対象外。プラグイン外の実行ファイルも対象外）。
+対応プラットフォーム、`git`、`claude`（実行ファイルの解決）、`claude auth status`（worker と同じ環境で実行し、終了コードと `authMethod` だけを見ます）、`gh`（監視範囲に GitHub リポジトリがあるときだけ）、設定（旧形式の設定の `configLegacy`、廃止した更新案のパッチが残っているときの `legacyProposals` を含む）、監視フォルダー（`watch`。空のとき、存在しないフォルダーがあるときは警告し、状態 DB の既知のリポジトリのルートも診断します）、状態フォルダーへの書き込み可否、hook の二重登録、`allowManagedHooksOnly` / `disableAllHooks` を確認します。Setup 版では、プラグインと Setup 版の登録の重複（`setupPlugin`）、Setup 版の hook の有無（`setupHook`）、旧単独導入の残存（`legacyInstall`）、自動更新の状態（`autoUpdate`）も出します（Setup 版でなければ `setup` の `info` 1 項目だけ）。`kinds` 項目は、文書の種類のテンプレートが読めるか（場所とサイズ）を確認し、上限が既存の文書の現在の大きさより小さいとき（次の保守が棄却されうる）と、`CHANGELOG.md` を保守するリポジトリがあるとき（リリース手順との競合）に `info` を出します。`--verify` はプラグイン同梱の `SHA256SUMS` に載る本体（`bin/scriptura.exe`・`libexec/scriptura-*`）の SHA-256 だけを照合します（ランチャー・hooks・skills は対象外。プラグイン外の実行ファイルも対象外）。
 
 ## 状態と保存場所
 
@@ -287,25 +284,21 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 
 `SCRIPTURA_HOME` を絶対パスで設定すると、状態は `<SCRIPTURA_HOME>/state`、導入先は `<SCRIPTURA_HOME>/app`、設定は `<SCRIPTURA_HOME>/config.toml` になります。`SCRIPTURA_DB` で状態 DB だけを別の場所にもできます。テンプレートは設定ファイルと同じフォルダーの `templates/` に置きます。Claude Code のホームには書き込みません（`connect claude-code --apply` / `--remove` と、Setup 版の自動登録・`uninstall-setup --apply` が `settings.json` を書き換える場合を除く）。Setup 版の導入先（Windows `%LOCALAPPDATA%\ScripturaApp`）は Velopack が管理し、更新で入れ替わるため、状態や設定は置きません。
 
-## 旧利用者の自動移行
+## 旧設定の移行（登録・同意・propose の廃止）
 
-旧版の Scriptura（設定ファイルを持たなかった版）で動かしていて状態 DB が残っている利用者が、設定ファイル無しで hook を実行すると、従来と同じ動作（全リポジトリ・`push` モード・権限バイパス）の設定を一度だけ自動で作り、その旨を通知します。新規の利用者には何も作りません。対象を絞りたいときは `enable` で登録し直し、`policy = "explicit"` にしてください。
-
-## 旧設定の移行（同意と propose の廃止）
-
-- 設定ファイルは常に `schema = 3` で保存します。`schema` が 1・2・省略の設定は旧形式として読み込み時に変換し、次の hook（または設定の変更）が一度だけ schema 3 で保存して、前の内容を `config-history/` へ退避し、止めた登録の件数を一度だけ通知します。
-- 同意があり、実効のモードが `push` だった登録は、そのまま動き続けます。ほかの登録（`propose`・`off`・同意なし）は、由来を記録して（`migrated_from`）一時停止し、`scriptura enable --repo <path>` か管理画面で有効にし直すまで何もしません（`enable` が remote と upstream を確認するため、`resume` と履歴の復元では再開できません）。`status` は `migratedFrom` を表示し、`doctor` もこれらの登録を知らせます。
-- `enrollment.policy` が `all` / `remote-owner` のときは、同意があり `defaults.mode = "push"` だった場合を除き、`explicit` に戻します（owners は残します）。
-- `consent` と `mode` のキーは削除します。これらを持つ schema 3 の設定は不正で、何も動きません。
+- 設定ファイルは常に `schema = 4` で保存します。`schema` が 1〜3・省略の設定は旧形式として読み込み時に変換し、次の hook（または設定の変更）が一度だけ schema 4 で保存して、前の内容を `config-history/` へ退避し、捨てた登録の件数を一度だけ通知します。
+- **リポジトリの登録（`[[repository]]`）と自動登録の方針（`[enrollment]`）は移行しません。** 更新後は監視フォルダーが空なので、`scriptura watch add --path <フォルダー>` か管理画面でフォルダーを追加するまで何も保守されません。`defaults`・`[kinds.*]`・`[worker]` などの設定は保たれます。
+- 旧 `consent` と `mode` のキーも捨てます。`status` は旧形式のままの設定を `legacy` で、`doctor` は `configLegacy` で知らせます。
+- 設定ファイルが無い旧利用者へ、従来の動作（全リポジトリ・`push` モード・権限バイパス）の設定を自動で作る移行は廃止しました。
 - `<state>/proposals/` に残ったパッチは読みも消しもしません。不要なら手で削除してください。未適用のパッチは `git apply` で当てられます。使い捨てクローン（`work-*`）の自動掃除もなくなりました。
-- 旧版の Scriptura は schema 3 の設定を読むと何もしないので、プラグイン版と Setup 版を併用している場合は両方を更新してください。
+- 旧版の Scriptura は schema 4 の設定を読むと何もしないので、プラグイン版と Setup 版を併用している場合は両方を更新してください。
 
 ## 未対応・未検証
 
 - 実機では何も検証していません（Windows で開発・検証しています）。GitHub 提供のランナー上の CI で、Linux（x64 / arm64）は Setup 版の隔離 E2E、macOS はビルド・テスト・署名・公証を確かめる構成にしています。macOS での更新の適用は未検証です。macOS Intel は対象外です。Setup 版の macOS・Linux 向けのコード（LaunchAgent・XDG autostart・プロセス検出・署名と置き場の検査）は Remnifold の実装を移植したもので、Windows 上ではコンパイルも確かめていません（CI でだけ確かめます）。
 - Windows のログオン時の Run 値は `SCRIPTURA_HOME` を引き継ぎません（macOS の LaunchAgent と Linux の autostart は引き継ぎます）。
 - worker 実行中に中断した保守は、worker の終了を確かめてから再開します（Windows は PowerShell 7、無ければ Windows PowerShell 5.1。非 Windows は `ps`）。確かめられないとき（`ps` が無い・失敗など）だけ見送ります。非 Windows の経路は実機では未確認です。
-- branch + PR での公開は後続です。カスタム種類は固定パスのみ（glob・サブディレクトリの走査は後続）で、種類ごとのモデル・effort の上書き、リポジトリごとの種類設定（`[repository.kinds]`）、テンプレートの強制適用、CLI からの設定編集（`set`）も後続です。
+- branch + PR での公開は後続です。カスタム種類は固定パスのみ（glob・サブディレクトリの走査は後続）で、種類ごとのモデル・effort の上書き、監視フォルダーごとの種類設定、テンプレートの強制適用、CLI からの設定編集（`set`）も後続です。
 - 管理画面の常駐（`ui --tray`）は Windows と macOS だけです（Linux は未対応）。アイコンは暫定の図柄です（Windows は実行時に描く図柄、macOS はシステムの記号）。macOS は、起動と Ctrl+C での終了を実機で確かめましたが、メニューバーのアイコンの表示・クリック・メニューは目視で未確認です。ログオン時の常駐と、更新の適用後の常駐の起動（Setup 版）は、実際の導入では未検証です。
 
 ## 検証

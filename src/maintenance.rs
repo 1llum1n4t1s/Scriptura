@@ -79,23 +79,20 @@ impl From<&Decision> for MaintenanceOptions {
 pub enum PollPlan {
     /// 保守を実行する。
     Process(MaintenanceOptions),
-    /// 意図的な見送り（paused・移行由来の停止）。新しい push を検知したら処理済み位置だけ進める（通知なし）。
-    AdvanceOnly,
-    /// 保留。新しい push を検知したらメッセージを返し、処理済み位置は進めない。
-    Hold(String),
-    /// 何もしない（未登録）。状態 DB にも触れない。
+    /// 何もしない（監視外・除外・対象外のブランチ・サブモジュール）。状態 DB にも触れない。
     Silent,
 }
 
 /// poll の挙動指定。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PollOptions {
     /// 起点の記録だけ行う（UserPromptSubmit 用）。
     pub initialize: bool,
     /// 処理済み位置が同じでも、現在の upstream の状態を処理する（run-now 用）。
     pub force: bool,
-    /// 現在の push 状態を「処理済み」として記録するだけで何もしない（enable 用。以前の push を処理しない）。
-    pub baseline: bool,
+    /// hook が見ている現在の監視の範囲（正規化済み）。あれば、最後に見た範囲より広がっていないかを確かめ、
+    /// 広がっていて記録が無ければ（設定ファイルを手で編集した）、拡大の記録を補う。
+    pub watch: Option<config::Watch>,
 }
 /// バイト列を小文字 16 進で表す（sha2 0.11 の出力は `LowerHex` を実装しないため、ここで固定する）。
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -1027,7 +1024,7 @@ pub fn open_state_db() -> Result<Connection> {
         .map_err(err)?;
     }
     // 種類ごとの最終完了時刻（`crate::timing`）。表を足すだけで user_version は上げない
-    // （旧利用者判定 `legacy_state_present` と `state_db_is_newer` の契約を変えないため）。
+    // （`state_db_is_newer` の契約を変えないため）。
     db.execute_batch(crate::timing::KIND_RUNS_DDL)
         .map_err(err)?;
     // 保守履歴（`crate::runlog`）。ベストエフォートなので、作れなくても保守は止めない。
@@ -1094,7 +1091,7 @@ pub fn push_snapshot(root: &Path) -> Option<Value> {
             .ok()?
     };
     Some(
-        json!({"repo_root":path_string(&fs::canonicalize(root).ok()?),"upstream":upstream,"destination":hash(url),"fingerprint":hash(&raw),"pushed":pushed,"pushed_at":pushed_at}),
+        json!({"repo_root":path_string(&fs::canonicalize(root).ok()?),"branch":branch,"upstream":upstream,"destination":hash(url),"fingerprint":hash(&raw),"pushed":pushed,"pushed_at":pushed_at}),
     )
 }
 /// 保守対象の文書（現在存在するもの）。
@@ -1497,23 +1494,174 @@ fn save_cursor(
     .map_err(err)?;
     Ok(())
 }
-/// 現在の push 状態を処理済みとして記録するだけで、保守は行わない（`enable` 用）。
-/// 有効化前の push を後から一斉に処理してしまわないための起点づくり。
-/// 同じ状態 DB を使うフックとの競合を避けるため poll ロックを取り、実行中なら Err を返す。
-pub fn baseline(root: &Path) -> Result<()> {
-    let Some(_lock) = acquire_poll_lock()? else {
-        return Err(crate::t!("maint.busy").into());
-    };
-    poll_repository_with(
-        root,
-        PollOptions {
-            baseline: true,
-            ..PollOptions::default()
-        },
-        None,
-        &PollPlan::Silent,
+/// 範囲の拡大の記録の上限（古いものから捨てる）。
+const MAX_WATCH_EXPANSIONS: usize = 32;
+/// 範囲が広がった 1 回の記録。`before` は広がる前の範囲（正規化済み）で、旧版の記録（時刻だけ）は None。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Expansion {
+    at: f64,
+    before: Option<config::Watch>,
+}
+/// hook が最後に見た範囲（正規化済み）と、その時刻。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SeenWatch {
+    at: f64,
+    watch: config::Watch,
+}
+fn read_meta(db: &Connection, name: &str) -> Option<String> {
+    db.query_row(
+        "SELECT value FROM poll_metadata WHERE name=?1",
+        [name],
+        |r| r.get::<_, String>(0),
     )
-    .map(|_| ())
+    .optional()
+    .ok()
+    .flatten()
+}
+fn write_meta(db: &Connection, name: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO poll_metadata VALUES (?1,?2)",
+        [name, value],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+/// 範囲の拡大の記録を時刻の古い順に返す（`poll_metadata` の `watch_expansions`）。旧版が残した
+/// `watch_expanded_at`（時刻だけ）は、これらより新しいときだけ、拡大前の範囲が不明な記録として加える。
+fn watch_expansions(db: &Connection) -> Vec<Expansion> {
+    let mut list: Vec<Expansion> = read_meta(db, "watch_expansions")
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    if let Some(at) = read_meta(db, "watch_expanded_at").and_then(|v| v.parse::<f64>().ok())
+        && list.iter().all(|e| e.at < at)
+    {
+        list.push(Expansion { at, before: None });
+    }
+    list.sort_by(|a, b| a.at.total_cmp(&b.at));
+    list
+}
+/// 記録を 1 件足す。上限を超えたら古いものから捨てる。`watch_expanded_at`（最新の時刻）も併せて書く
+/// （旧版・他の読み手との互換）。
+fn push_expansion(db: &Connection, before: Option<config::Watch>, at: f64) -> Result<()> {
+    let mut list = watch_expansions(db);
+    list.push(Expansion { at, before });
+    if list.len() > MAX_WATCH_EXPANSIONS {
+        list.drain(..list.len() - MAX_WATCH_EXPANSIONS);
+    }
+    write_meta(
+        db,
+        "watch_expansions",
+        &serde_json::to_string(&list).map_err(err)?,
+    )?;
+    write_meta(db, "watch_expanded_at", &at.to_string())
+}
+fn set_seen_watch(db: &Connection, watch: &config::Watch, at: f64) -> Result<()> {
+    let seen = SeenWatch {
+        at,
+        watch: watch.clone(),
+    };
+    write_meta(
+        db,
+        "watch_seen",
+        &serde_json::to_string(&seen).map_err(err)?,
+    )
+}
+/// 2 つの範囲のどちらにも入っていた範囲（フォルダーと対象ブランチは共通のものだけ、除外は両方の和）。
+/// 手での編集の間に範囲がどう動いたかは分からないので、拡大前の範囲を最も狭い側に見積もる（見送る側に倒す）。
+fn common_watch(a: &config::Watch, b: &config::Watch) -> config::Watch {
+    let key = |p: &String| config::normalize_root(p, cfg!(windows));
+    let both = |x: &[String], y: &[String]| -> Vec<String> {
+        x.iter()
+            .filter(|p| y.iter().any(|q| key(q) == key(p)))
+            .cloned()
+            .collect()
+    };
+    let branches = both(&a.effective_branches(), &b.effective_branches());
+    let mut exclude = a.exclude.clone();
+    exclude.extend(b.exclude.iter().filter(|p| !a.exclude.iter().any(|q| key(q) == key(p))).cloned());
+    config::Watch {
+        // 共通のブランチが無ければ、何も対象にならない（空の `branches` は既定の main・master を意味するため、
+        // フォルダーを空にして表す）。
+        folders: if branches.is_empty() {
+            Vec::new()
+        } else {
+            both(&a.folders, &b.folders)
+        },
+        exclude,
+        branches,
+    }
+}
+/// 設定ファイルの最終更新時刻（UNIX 秒）。取れなければ None。
+fn config_changed_at() -> Option<f64> {
+    fs::metadata(config::config_path())
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64())
+}
+/// 最後に見た範囲と現在の範囲を照らし合わせ、現在の範囲を「最後に見た範囲」にする。広がっていて、
+/// それを覆う記録（最後に見た時刻より後の記録）が無ければ、設定ファイルの手での編集による拡大なので、
+/// (設定ファイルの更新時刻, 最後に見た範囲と現在の範囲の共通部分) を記録する。更新時刻は、最後に見た時刻以上・
+/// 現在時刻以下に収める（取れなければ現在時刻）。編集の後・この hook より前の push まで見送らないため。
+/// 最後に見た範囲が無い（初回）ときは、範囲なし（`Watch::default()`）を最後に見た範囲とみなす。
+fn reconcile_seen_watch(db: &Connection, current: &config::Watch) -> Result<()> {
+    let now = crate::timing::now_secs();
+    let seen = read_meta(db, "watch_seen").and_then(|v| serde_json::from_str::<SeenWatch>(&v).ok());
+    let seen_at = seen.as_ref().map(|s| s.at);
+    let prior = seen.map_or_else(config::Watch::default, |s| s.watch);
+    if prior == *current && seen_at.is_some() {
+        return Ok(());
+    }
+    if prior != *current
+        && crate::ops::watch_expands(&prior, current)
+        && watch_expansions(db)
+            .iter()
+            .all(|e| e.at <= seen_at.unwrap_or(f64::MIN))
+    {
+        let lower = seen_at.unwrap_or(f64::MIN);
+        let at = if lower <= now {
+            config_changed_at().unwrap_or(now).clamp(lower, now)
+        } else {
+            now
+        };
+        push_expansion(db, Some(common_watch(&prior, current)), at)?;
+    }
+    set_seen_watch(db, current, now)
+}
+/// 範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加など）の記録。`before` は広がる前の範囲、
+/// `after` は広がった後の範囲。push の時刻より後の最初の記録の `before` で、その push が範囲内だったかを判定し、
+/// 範囲外だった push だけを範囲に入った後の最初の hook でも処理しない（カーソルだけを現在の位置へ進める。
+/// `poll_repository_inner`）。設定を保存する操作が、poll ロックの下で保存の直前に 1 回呼ぶ。
+/// 状態 DB を作る（版は変えない）。
+pub fn record_watch_expanded(before: &config::Watch, after: &config::Watch) -> Result<()> {
+    let db = open_state_db()?;
+    let before = before.canonicalized();
+    // 先に、手で編集された範囲の拡大があれば補う。
+    reconcile_seen_watch(&db, &before)?;
+    let now = crate::timing::now_secs();
+    push_expansion(&db, Some(before), now)?;
+    set_seen_watch(&db, &after.canonicalized(), now)
+}
+/// 状態 DB に記録のあるリポジトリのルート（`poll_cursors` の `repo_root`。正規化済みの実パス）。
+/// 読み取り専用で、状態 DB が無い・読めないときは空。フォルダーの走査はしない（`doctor` が使う）。
+pub fn known_roots() -> Vec<PathBuf> {
+    let path = state_db_path();
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = db.prepare("SELECT DISTINCT repo_root FROM poll_cursors ORDER BY 1")
+    else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().map(PathBuf::from).collect())
+        .unwrap_or_default()
 }
 /// 処理済み位置に関わらず、現在の upstream の状態を保守する（`run-now` 用）。
 /// 利用者が明示した実行なので「新しい push かどうか」は問わないが、
@@ -1599,6 +1747,7 @@ pub fn poll_repository_reported(
     let drafts: RefCell<Vec<crate::runlog::Run>> = RefCell::new(Vec::new());
     let notes: RefCell<Vec<String>> = RefCell::new(Vec::new());
     POSTPONED.with(|p| p.set(false));
+    let forced = opts.force;
     let result = poll_repository_inner(root, opts, cwd, plan, &drafts, &notes);
     let postponed = POSTPONED.with(|p| p.replace(false));
     let notes = notes.into_inner();
@@ -1607,7 +1756,7 @@ pub fn poll_repository_reported(
         && let Ok(db) = open_state_db()
     {
         let finished = crate::timing::now_secs();
-        let origin = if opts.force { "run_now" } else { "hook" };
+        let origin = if forced { "run_now" } else { "hook" };
         for mut run in drafts {
             run.started_at = started;
             run.finished_at = finished;
@@ -1729,20 +1878,52 @@ fn poll_repository_inner(
         return Ok(None);
     };
     let db = open_state_db()?;
-    if opts.baseline {
-        // reflog に push の記録が無ければ upstream の現在位置を起点にする（以後の差分がその先だけになる）。
-        let marked = if s(&snapshot, "pushed").is_empty() {
-            rt(root, &["rev-parse", &s(&snapshot, "upstream")]).unwrap_or_default()
-        } else {
-            s(&snapshot, "pushed")
-        };
-        save_cursor(&db, &snapshot, &s(&snapshot, "fingerprint"), None, &marked)?;
+    // 設定ファイルの手での編集による範囲の拡大を、最後に見た範囲との差から記録する（run-now は見ない）。
+    if !opts.force
+        && let Some(watch) = &opts.watch
+    {
+        reconcile_seen_watch(&db, watch)?;
+    }
+    let row:Option<(String,Option<String>,String,f64)>=db.query_row("SELECT fingerprint,error,pushed_commit,updated_at FROM poll_cursors WHERE repo_root=?1 AND upstream=?2 AND destination=?3",params![s(&snapshot,"repo_root"),s(&snapshot,"upstream"),s(&snapshot,"destination")],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?;
+    // push の時刻より後の最初の範囲の拡大（`record_watch_expanded`）について、その拡大の前の範囲でこの push が
+    // 範囲内だったかを見る。範囲外（または拡大前の範囲が不明な旧記録）だった push は処理しない。範囲内だった
+    // push と、拡大の記録が無い（現在の範囲内の）push は影響を受けない。カーソルが無い（初見）か、カーソルが
+    // その拡大より前に最後に更新されたままなら、範囲外だった間の push を含みうるので、現在の位置を記録するだけにする。
+    // run-now（force）は利用者の明示実行なので判定しない。
+    let expansion_at = if opts.force {
+        None
+    } else {
+        let pushed_at = snapshot["pushed_at"].as_f64().unwrap_or(0.0);
+        let root = PathBuf::from(s(&snapshot, "repo_root"));
+        let branch = s(&snapshot, "branch");
+        watch_expansions(&db)
+            .into_iter()
+            // push の時刻（reflog は整数秒）は、拡大と同じ秒の中なら拡大の後とみなす。
+            .find(|e| e.at.floor() > pushed_at)
+            .filter(|e| {
+                e.before
+                    .as_ref()
+                    .is_none_or(|w| w.skip_reason(&root, &branch, cfg!(windows)).is_some())
+            })
+            .map(|e| e.at)
+    };
+    if let Some(expanded) = expansion_at
+        && row
+            .as_ref()
+            .is_none_or(|(_, error, _, updated)| error.is_none() && *updated < expanded)
+    {
+        save_cursor(
+            &db,
+            &snapshot,
+            &s(&snapshot, "fingerprint"),
+            None,
+            &s(&snapshot, "pushed"),
+        )?;
         return Ok(None);
     }
-    let row:Option<(String,Option<String>,String)>=db.query_row("SELECT fingerprint,error,pushed_commit FROM poll_cursors WHERE repo_root=?1 AND upstream=?2 AND destination=?3",params![s(&snapshot,"repo_root"),s(&snapshot,"upstream"),s(&snapshot,"destination")],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
     // 記録の無い（初めて見る）リポジトリは、空の前回状態から始める。
-    let row = if let Some(row) = row {
-        row
+    let row = if let Some((fingerprint, error, pushed_commit, _)) = row {
+        (fingerprint, error, pushed_commit)
     } else {
         let started: f64 = db
             .query_row(
@@ -1813,14 +1994,6 @@ fn poll_repository_inner(
     let run = match plan {
         PollPlan::Process(run) => run,
         PollPlan::Silent => return Ok(None),
-        PollPlan::Hold(message) => return Ok(Some(message.clone())),
-        PollPlan::AdvanceOnly => {
-            // 未完了の保守（push 待ち・worker 実行中など）がある間は位置を進めず、再開に備えて残す。
-            if ["", "complete"].contains(&s(&state, "phase").as_str()) {
-                save_cursor(&db, &snapshot, &fingerprint, None, &pushed)?;
-            }
-            return Ok(None);
-        }
     };
     let save_error = |message: String, prior: &str, commit: &str| -> Result<Option<String>> {
         save_cursor(&db, &snapshot, prior, Some(&message), commit)?;
@@ -2066,11 +2239,11 @@ fn poll_repository_inner(
     }
     // 期限が来た種類だけを処理する（判定は上の復旧処理の後なので、復旧は止めない）。
     // - 未完了の保守が無い（phase が空か complete）: 期限の来た種類だけに絞る。どれも期限前なら worker を
-    //   起動せず、AdvanceOnly と同じく処理済み位置だけ進める。
+    //   起動せず、処理済み位置だけ進める。
     // - 未完了の保守がある: 記録済みの編集対象（`before`）から再開する。保守後検査は全種類のまま（絞ると
     //   一部の種類を見落とす）。プロンプトと編集対象の一覧は publication 状態に記録した種類（`kinds`）で作り、
     //   成功したらその種類の最終完了を記録する（記録の無い旧状態は全種類で再開し、最終完了は記録しない）。
-    //   どれも期限前なら、AdvanceOnly と同じく位置を進めず worker も起動しない（次に期限が来た push、
+    //   どれも期限前なら、位置を進めず worker も起動しない（次に期限が来た push、
     //   または run-now で再開する）。
     let repo_key = s(&snapshot, "repo_root");
     let idle = ["", "complete"].contains(&s(&state, "phase").as_str());
@@ -2440,14 +2613,13 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
     if state_db_is_newer() {
         return Ok(None);
     }
-    // 判定は状態 DB・状態フォルダーに触れる前に行う。設定も旧状態も無い新規利用者は、
-    // ここで何も作らずに終わる（利用者が登録する前に状態を残さない）。
+    // 判定は状態 DB・状態フォルダーに触れる前に行う。設定が無い・監視外のリポジトリは、
+    // ここで何も作らずに終わる（利用者が監視を設定する前に状態を残さない）。
     let mut notice = None;
-    let mut lock = None;
     let snapshot = config::read();
     let config = match snapshot.loaded {
         config::Loaded::Ok(config) => {
-            // 旧形式の設定は、設定ロックだけを取って（poll ロックの前に）schema 3 で保存し直す。
+            // 旧形式の設定は、設定ロックだけを取って（poll ロックの前に）schema 4 で保存し直す。
             // 保存できたときだけ 1 回通知する。版が衝突したら何も書かず、変換した設定のまま処理を続ける
             // （次の hook がもう一度試す）。
             if let Some(legacy) = &snapshot.legacy {
@@ -2462,61 +2634,12 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
                 reason = crate::cli::one_line(&reason)
             )));
         }
-        config::Loaded::Missing => {
-            // 設定の無い旧利用者（従来は全リポジトリで動いていた）だけ、同じ動作の設定を一度だけ作る。
-            // 旧状態が無ければ新規利用者なので何もしない。
-            if !legacy_state_present() {
-                return Ok(None);
-            }
-            let Some(held) = acquire_poll_lock_waiting(lock_wait)? else {
-                return Ok(None);
-            };
-            lock = Some(held);
-            // ロック取得中に別のフックが先に移行していないか再確認する。
-            match config::load() {
-                config::Loaded::Ok(config) => config,
-                config::Loaded::Invalid(reason) => {
-                    return Ok(Some(crate::t!(
-                        "maint.config_invalid",
-                        reason = crate::cli::one_line(&reason)
-                    )));
-                }
-                config::Loaded::Missing => {
-                    // 設定の更新は `config::update_in`（設定ロック・版照合・アトミック保存）を通す。
-                    // 期待する版を「ファイルなし」にすることで、管理画面や CLI が先に設定を作った場合は
-                    // 衝突として扱い、その設定を上書きしない。ロック順は「poll → 設定」で enable と同じ。
-                    let created = config::update_in(
-                        &config::Store::current(),
-                        Some(&config::Revision::missing()),
-                        |cfg, _existed| {
-                            *cfg = Config::legacy_all_push();
-                            Ok(())
-                        },
-                    );
-                    let config = match created {
-                        Ok(updated) => updated.config,
-                        Err(config::UpdateError::Conflict { .. }) => {
-                            // 別の経路が先に設定を作った。今回は何もせず、次回の hook でその設定に従う。
-                            return Ok(None);
-                        }
-                        Err(e) => {
-                            return Ok(Some(crate::t!(
-                                "maint.migration_failed",
-                                reason = crate::cli::one_line(&e.to_string())
-                            )));
-                        }
-                    };
-                    notice = Some(crate::t!(
-                        "maint.migrated",
-                        path = config::config_path().display()
-                    ));
-                    config
-                }
-            }
-        }
+        // 設定が無ければ何もしない（利用者が `[watch]` を設定する前に状態を残さない。旧利用者向けの設定の自動作成は廃止）。
+        config::Loaded::Missing => return Ok(None),
     };
     let deadline = started + Duration::from_secs(HOOK_TIMEOUT_SECS);
-    let Some(plan) = plan_for_root(&config, &root, deadline) else {
+    // 範囲（`Watch`）はロックを取った後に設定を読み直して使うので、ここでは捨てる。
+    let Some((plan, _)) = plan_for_root(&config, &root, deadline) else {
         return Ok(notice);
     };
     if matches!(plan, PollPlan::Silent) {
@@ -2525,27 +2648,49 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
     let key = repo_key(&root);
     // まず待たずに取る。取れなければ、待つ前に保守待ちの列へ登録する（待ちきれずに終わっても、次にロックを
     // 取った hook が処理する）。UserPromptSubmit（同期。保守しない）は登録しない。旧 Stop は登録だけして待たない。
-    let lock = match lock {
+    let lock = match acquire_poll_lock_waiting(Duration::ZERO)? {
         Some(held) => held,
-        None => match acquire_poll_lock_waiting(Duration::ZERO)? {
-            Some(held) => held,
-            None => {
-                let registered = event != "UserPromptSubmit"
-                    && key
-                        .as_deref()
-                        .is_some_and(|key| register_in_queue(key, &root, cwd, started, !lock_wait.is_zero()));
-                if lock_wait.is_zero() {
-                    return Ok(notice);
-                }
-                match acquire_poll_lock_waiting(lock_wait)? {
-                    Some(held) => held,
-                    None => {
-                        let waiting = registered.then(|| crate::t!("maint.queued_waiting").into());
-                        return Ok(join_messages(notice, waiting));
-                    }
+        None => {
+            let registered = event != "UserPromptSubmit"
+                && key
+                    .as_deref()
+                    .is_some_and(|key| register_in_queue(key, &root, cwd, started, !lock_wait.is_zero()));
+            if lock_wait.is_zero() {
+                return Ok(notice);
+            }
+            match acquire_poll_lock_waiting(lock_wait)? {
+                Some(held) => held,
+                None => {
+                    let waiting = registered.then(|| crate::t!("maint.queued_waiting").into());
+                    return Ok(join_messages(notice, waiting));
                 }
             }
+        }
+    };
+    // ロックを取る前に読んだ設定は古いかもしれない（他の操作が間に範囲を広げて記録したなど）ので、ロックの中で
+    // 読み直し、方針・範囲・最後に見た範囲の照合・判定にはこの読み直した範囲を使う。読めなければ何もしない。
+    let (plan, watch) = match config::read().loaded {
+        config::Loaded::Ok(config) => match plan_for_root(&config, &root, deadline) {
+            Some((plan, watch)) if !matches!(plan, PollPlan::Silent) => (plan, watch),
+            _ => {
+                // このリポジトリは対象外になったが、ロックを持っている間に列にある他のリポジトリは処理する。
+                let queued = if event != "UserPromptSubmit" {
+                    open_state_db()
+                        .ok()
+                        .map(|db| drain_queue(&db, deadline, key.as_deref(), HashSet::new()))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                drop(lock);
+                let mut message = notice;
+                for queued_message in queued {
+                    message = join_messages(message, Some(queued_message));
+                }
+                return Ok(message);
+            }
         },
+        _ => return Ok(notice),
     };
     // UserPromptSubmit は位置の初期化だけで保守しないので、列の行にも触れない。
     let processing = event != "UserPromptSubmit";
@@ -2562,6 +2707,7 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
         &root,
         PollOptions {
             initialize: !processing,
+            watch: Some(watch),
             ..PollOptions::default()
         },
         Some(cwd),
@@ -2614,14 +2760,30 @@ fn join_messages(first: Option<String>, second: Option<String>) -> Option<String
     }
 }
 /// 設定の判定から保守の方針を決める。upstream が無いなど判定できなければ None。`deadline` は worker を使う方針の締め切り。
-fn plan_for_root(config: &Config, root: &Path, deadline: std::time::Instant) -> Option<PollPlan> {
-    let (branch, urls) = push_target(root)?;
-    let decision = config::resolve(config, root, &urls, &branch);
+/// 方針と一緒に、判定に使った正規化済みの監視の範囲を返す（`PollOptions::watch` へ渡す）。
+fn plan_for_root(
+    config: &Config,
+    root: &Path,
+    deadline: std::time::Instant,
+) -> Option<(PollPlan, config::Watch)> {
+    // 監視の範囲（フォルダーの正規化）はここで行い、判定（`config::resolve`）は純粋なまま保つ。
+    // 判定の前（git を呼ぶ前）に、範囲外のリポジトリを静かに終える。
+    let config = config.with_canonical_watch();
+    let watch = config.watch.clone();
+    if matches!(
+        config::resolve(&config, root, "").skip_reason,
+        Some(config::SkipReason::NotWatched | config::SkipReason::Excluded)
+    ) || is_submodule(root)
+    {
+        return Some((PollPlan::Silent, watch));
+    }
+    let (branch, _urls) = push_target(root)?;
+    let decision = config::resolve(&config, root, &branch);
     let mut plan = plan_for_decision(&decision);
     if let PollPlan::Process(run) = &mut plan {
         run.deadline = Some(deadline);
     }
-    Some(plan)
+    Some((plan, watch))
 }
 /// 締め切り（`Instant`）を UNIX 秒にする。
 fn unix_deadline(deadline: std::time::Instant) -> f64 {
@@ -2708,7 +2870,7 @@ fn process_queue_entry(
     let root = PathBuf::from(&entry.root);
     // 設定が壊れている・リポジトリが見えないのは一時的な異常かもしれないので、行は残して理由だけ記す
     // （24 時間の掃除と試行回数の上限でいずれ片付く）。
-    let plan = match config::read().loaded {
+    let planned = match config::read().loaded {
         config::Loaded::Ok(config) if root.is_dir() => plan_for_root(&config, &root, deadline),
         config::Loaded::Ok(_) | config::Loaded::Invalid(_) => {
             crate::queue::note(db, &entry.repo_root, &crate::t!("maint.queue_row_kept"));
@@ -2716,8 +2878,8 @@ fn process_queue_entry(
         }
         _ => None,
     };
-    let plan = match plan {
-        Some(plan) if !matches!(plan, PollPlan::Silent) => plan,
+    let (plan, watch) = match planned {
+        Some((plan, watch)) if !matches!(plan, PollPlan::Silent) => (plan, watch),
         _ => {
             crate::queue::remove_exact(db, &entry.repo_root, entry.generation);
             return QueueStep::Done(None);
@@ -2738,7 +2900,11 @@ fn process_queue_entry(
         }
     }
     crate::queue::begin_attempt(db, &entry.repo_root);
-    let result = poll_repository_reported(&root, PollOptions::default(), Some(&entry.cwd), &plan);
+    let options = PollOptions {
+        watch: Some(watch),
+        ..PollOptions::default()
+    };
+    let result = poll_repository_reported(&root, options, Some(&entry.cwd), &plan);
     match result {
         Ok(report) => {
             let postponed = report.postponed;
@@ -2803,17 +2969,16 @@ fn unresolved_kinds_hold(run: &MaintenanceOptions) -> Option<String> {
 /// 判定結果から push 検知後の処理方針を決める唯一の場所。
 pub fn plan_for_decision(decision: &Decision) -> PollPlan {
     match decision.skip_reason {
-        // 未登録は完全に静か（状態 DB にも触れない）。
-        Some(SkipReason::NotEnrolled) => PollPlan::Silent,
-        // 意図的な見送り（一時停止・移行由来の停止）は位置を進める（再開後に過去の push を一斉処理しない）。
-        Some(SkipReason::Paused | SkipReason::Migrated) => PollPlan::AdvanceOnly,
-        // 設定が整えば処理できるよう位置を進めず、理由を知らせる。
-        Some(SkipReason::RemoteMismatch) => {
-            PollPlan::Hold(crate::t!("maint.hold_remote_mismatch").into())
+        // 監視外・除外・対象外のブランチは完全に静か（状態 DB にも触れず、通知もしない）。
+        Some(SkipReason::NotWatched | SkipReason::Excluded | SkipReason::BranchNotAllowed) => {
+            PollPlan::Silent
         }
-        Some(SkipReason::BranchNotAllowed) => PollPlan::Hold(crate::t!("maint.hold_branch").into()),
         None => PollPlan::Process(MaintenanceOptions::from(decision)),
     }
+}
+/// サブモジュールか（親リポジトリの作業ツリーが見つかる）。サブモジュールは監視の対象にしない。
+pub fn is_submodule(root: &Path) -> bool {
+    rt(root, &["rev-parse", "--show-superproject-working-tree"]).is_some_and(|p| !p.is_empty())
 }
 /// poll ロック（フック同士の排他）。実行中なら None。状態フォルダーを作るので、
 /// 判定を通った後にだけ呼ぶこと。
@@ -2921,30 +3086,6 @@ fn open_state_db_readonly() -> Option<Connection> {
         return None;
     }
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-}
-/// 旧 Scriptura（設定導入前）の利用実績があるか。
-///
-/// 条件は「状態 DB があり、`PRAGMA user_version` が 0（版を持たない旧 DB）で、poll_cursors に行がある」。
-/// poll_cursors の行だけでは、新版の `enable`（`baseline` が起点の行を作る）を使った新規利用者と
-/// 区別できない。新版は DB を開くたびに user_version を 1 へ上げる（`open_state_db`）ので、
-/// user_version が 0 のまま残っているのは新版が一度も開いていない旧 DB だけである。
-/// DB は読み取り専用で開くため、この判定で user_version は変わらない。
-fn legacy_state_present() -> bool {
-    open_state_db_readonly()
-        .and_then(|db| {
-            let version = db
-                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-                .ok()?;
-            if version != 0 {
-                return Some(false);
-            }
-            db.query_row("SELECT count(*) FROM poll_cursors", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .ok()
-            .map(|n| n > 0)
-        })
-        .unwrap_or(false)
 }
 /// 状態 DB の schema が現行より新しいか。
 fn state_db_is_newer() -> bool {

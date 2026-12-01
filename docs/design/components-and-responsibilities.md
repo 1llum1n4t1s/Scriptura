@@ -2,7 +2,7 @@
 
 | 部品 | 責務 |
 |---|---|
-| `config` / `kinds` / `timing` | 利用者設定の読み書き・検証・判定（`resolve` は I/O を持たない純粋関数）、文書の種類の解決と許可パス、種類ごとのタイミング |
+| `config` / `kinds` / `timing` | 利用者設定の読み書き・検証・監視範囲の判定（`resolve` は I/O を持たない純粋関数。[watch-folders.md](watch-folders.md)）、文書の種類の解決と許可パス、種類ごとのタイミング |
 | `maintenance` | 保守の本体。push 検知、状態 DB、publications、worker の起動、commit と push |
 | `runlog` | 保守履歴。worker を起動した保守と、保守を試みて失敗した回を状態 DB の `maintenance_runs` へ 1 行ずつ記録し、管理画面の「保守履歴」が読む（feature `ui` に依存しない） |
 | `activity` | 実行中の保守の記録（状態 DB の隣の `activity/` に 1 件 1 ファイル。終われば消す）と、生存を確かめた読み取り。管理画面の「実行中」が読む（feature `ui` に依存しない） |

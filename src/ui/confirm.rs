@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{AppState, NONCE_TTL, guard};
 use crate::{
-    config::{Config, Permission, Policy, normalize_root},
+    config::{Config, Permission, normalize_root},
     kinds,
 };
 
@@ -23,48 +23,46 @@ pub(crate) struct Pending {
 
 /// 設定の変更 `before → after` に含まれる危険な変更の説明（利用者向けの文）。空なら確認は不要。
 ///
-/// 対象: 有効な登録が増える変更（追加・再開）、権限 bypass 化、自動登録の方針を all / remote-owner にする変更と
-/// remote-owner の owner 追加、カスタム種類の対象パスの追加、登録の解除。
+/// 対象: 監視の範囲の拡大（フォルダーの追加・除外の解除・対象ブランチの追加。`ops::watch_expands` と同じ基準）、
+/// 権限 bypass 化、カスタム種類の対象パスの追加。範囲が狭まる変更（フォルダーの削除・除外の追加）は確認しない。
 pub fn dangers(before: &Config, after: &Config) -> Vec<String> {
     let windows = cfg!(windows);
-    let find = |c: &Config, root: &str| {
-        let wanted = normalize_root(root, windows);
-        c.repository
-            .iter()
-            .find(|r| normalize_root(&r.root, windows) == wanted)
-            .cloned()
+    let has = |list: &[String], path: &str| {
+        let key = normalize_root(path, windows);
+        list.iter().any(|p| normalize_root(p, windows) == key)
     };
     let mut out = Vec::new();
-    for repo in &after.repository {
-        // 有効な登録が増える（登録の追加・停止からの再開）と、push のたびに worker が動いて利用料金が
-        // 発生し、commit と push が自動で行われるので確認を挟む。有効化の画面は事前の写しに変更を
-        // 当てないので、ここには来ない（有効化は固定の確認 `enable_push` を持つ）。
-        let was_active = find(before, &repo.root).is_some_and(|r| r.is_active());
-        if repo.is_active() && !was_active {
-            out.push(crate::t!("ui.danger.register", repo = repo.root));
-        }
+    // 範囲が広がると、その配下のリポジトリで push のたびに worker が動き、利用料金が発生して、commit と push が
+    // 自動で行われる。広がる前の push は処理しない（広げる操作が記録する）。
+    for path in after
+        .watch
+        .folders
+        .iter()
+        .filter(|p| !has(&before.watch.folders, p))
+    {
+        out.push(crate::t!("ui.danger.watch_folder", path = path));
+    }
+    for path in before
+        .watch
+        .exclude
+        .iter()
+        .filter(|p| !has(&after.watch.exclude, p))
+    {
+        out.push(crate::t!("ui.danger.watch_include", path = path));
+    }
+    let known = before.watch.effective_branches();
+    for branch in after
+        .watch
+        .effective_branches()
+        .iter()
+        .filter(|b| !known.contains(b))
+    {
+        out.push(crate::t!("ui.danger.watch_branch", branch = branch));
     }
     if after.worker.permission == Permission::Bypass
         && before.worker.permission != Permission::Bypass
     {
         out.push(crate::t!("ui.danger.bypass").into());
-    }
-    if after.enrollment.policy != before.enrollment.policy {
-        match after.enrollment.policy {
-            Policy::All => out.push(crate::t!("ui.danger.policy_all").into()),
-            Policy::RemoteOwner => out.push(crate::t!("ui.danger.policy_owner").into()),
-            Policy::Explicit => {}
-        }
-    } else if after.enrollment.policy == Policy::RemoteOwner {
-        let added: Vec<&String> = after
-            .enrollment
-            .owners
-            .iter()
-            .filter(|o| !before.enrollment.owners.contains(o))
-            .collect();
-        for owner in added {
-            out.push(crate::t!("ui.danger.owner_added", owner = owner));
-        }
     }
     for (id, settings) in &after.kinds {
         if kinds::is_builtin_id(id) {
@@ -77,11 +75,6 @@ pub fn dangers(before: &Config, after: &Config) -> Vec<String> {
             .unwrap_or(&[]);
         for path in settings.paths.iter().filter(|p| !old.contains(p)) {
             out.push(crate::t!("ui.danger.custom_path", id = id, path = path));
-        }
-    }
-    for repo in &before.repository {
-        if find(after, &repo.root).is_none() {
-            out.push(crate::t!("ui.danger.unregister", repo = repo.root));
         }
     }
     out

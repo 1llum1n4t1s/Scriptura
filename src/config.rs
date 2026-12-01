@@ -9,10 +9,11 @@
 //   push の経路になるため。有効化の権限は常に利用者本人の設定にだけ置く。
 // - 安全側への倒し方: 壊れている・未知キー・新しい schema・範囲外の値のどれでも
 //   「何もしない」に倒す。読み込みは panic せず `Loaded` で Missing / Invalid / Ok を区別する。
-// - 旧形式（schema 1・2・省略。同意 `[consent]` と mode を持つ）は読み込み時に schema 3 へ変換する。
-//   同意があり実効モードが push の登録だけをそのまま残し、ほかは一時停止（`migrated_from`）にする。
-// - 判定（`resolve`）は I/O を持たない純粋関数。git の push URL とブランチは呼び出し側が
-//   取得して渡す。
+// - 対象は `[watch]`（監視するフォルダー・除外・対象ブランチ）で指定する。リポジトリ別の登録は持たない。
+// - 旧形式（schema 1〜3）は読み込み時に schema 4 へ変換する。リポジトリの登録・自動登録の方針は
+//   引き継がず（`watch.folders` は空）、defaults・kinds・worker など登録と無関係な部分は保つ。
+// - 判定（`resolve`）は I/O を持たない純粋関数。ブランチと、正規化（canonicalize）済みの
+//   `watch` は呼び出し側が用意して渡す（`Config::with_canonical_watch`）。
 use std::{
     collections::BTreeMap,
     fs,
@@ -26,12 +27,14 @@ use crate::kinds::{self, ResolvedKind};
 use crate::paths;
 
 /// 現行の schema 版。保存は常にこの版で書く。これより新しい schema は解釈せず Invalid にする。
-/// 1・2・省略は旧形式（同意と mode を持つ）で、読み込み時にこの版へ変換する。
-pub const CURRENT_SCHEMA: u32 = 3;
+/// 1〜3・省略は旧形式（リポジトリの登録を持つ）で、読み込み時にこの版へ変換する（登録は引き継がない）。
+pub const CURRENT_SCHEMA: u32 = 4;
 /// 読み込める最小の schema 版（旧形式。キー省略時もこの版として読む）。
 pub const MIN_SCHEMA: u32 = 1;
-/// 旧形式の同意文書の版。移行（旧形式の読み込み）だけが使い、有効な同意かの判定に使う。
-const LEGACY_CONSENT_VERSION: u32 = 1;
+/// `watch.folders` と `watch.exclude` それぞれの最大件数。
+pub const MAX_WATCH_PATHS: usize = 64;
+/// `watch.branches` を省略（空）したときの対象ブランチ。
+pub const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 /// worker timeout の許容範囲（秒）。上限は hook の timeout（`maintenance::HOOK_TIMEOUT_SECS`、1800 秒）から
 /// 公開の余裕（`maintenance::PUBLISH_RESERVE_SECS`、300 秒）を引いた値以下にする。hook がロックを待った時間は
 /// worker の期限から差し引く（`maintenance::worker_budget`）。
@@ -51,48 +54,6 @@ pub const DEFAULT_SENSITIVE_PATTERNS: &[&str] = &[
     // remote の URL にトークンが埋め込まれている場合に漏れるのを防ぐ。
     ".git/config",
 ];
-
-/// 旧形式の動作モード。移行（旧形式の読み込み）だけが解釈する。優先は repository > defaults。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LegacyMode {
-    Off,
-    Propose,
-    Push,
-}
-
-impl LegacyMode {
-    fn from_value(value: &toml::Value) -> Option<Self> {
-        match value.as_str()? {
-            "off" => Some(Self::Off),
-            "propose" => Some(Self::Propose),
-            "push" => Some(Self::Push),
-            _ => None,
-        }
-    }
-}
-
-/// 旧形式からの移行で一時停止にした登録の、停止の由来。登録に `migrated_from` として残る。
-/// 残っているあいだは処理しない。`enable` で有効化し直すと消える。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MigratedFrom {
-    /// 旧 propose モードだった。
-    Propose,
-    /// 旧 off モードだった。
-    Off,
-    /// 有効な同意が無かった。
-    Unconsented,
-}
-
-impl MigratedFrom {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Propose => "propose",
-            Self::Off => "off",
-            Self::Unconsented => "unconsented",
-        }
-    }
-}
 
 /// 保守対象の文書の種類。組み込み 4 種（AGENTS / DESIGN / README / CHANGELOG）と、
 /// 利用者が `[kinds.<id>]` で定義するカスタム種類。
@@ -327,33 +288,6 @@ pub enum Permission {
     Bypass,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Policy {
-    Explicit,
-    RemoteOwner,
-    All,
-}
-
-/// 旧形式の `[consent]`。移行だけが厳密に読む（壊れていれば設定全体が Invalid）。
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct LegacyConsent {
-    version: u32,
-    accepted_at: String,
-    source: LegacyConsentSource,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
-enum LegacyConsentSource {
-    Cli,
-    LegacyMigration,
-    Ui,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Defaults {
@@ -428,50 +362,69 @@ impl Default for Worker {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 監視の範囲（`[watch]`）。hook が受け取ったリポジトリのルートが `folders` のいずれかの配下（一致を含む）で、
+/// `exclude` の配下でなく、現在のブランチが `branches` に含まれるときだけ保守する。走査はしない。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Enrollment {
-    pub policy: Policy,
-    /// 例 "github.com/acme"（host/owner、小文字比較）。
-    pub owners: Vec<String>,
+pub struct Watch {
+    /// 監視するフォルダー（絶対パス）。空なら何もしない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// 対象外にするフォルダー（絶対パス。配下を含む）。一時停止の代わり。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// 対象ブランチ。空なら `DEFAULT_BRANCHES`（main・master）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<String>,
 }
 
-impl Default for Enrollment {
-    fn default() -> Self {
-        Self {
-            policy: Policy::Explicit,
-            owners: Vec::new(),
+impl Watch {
+    /// 実効の対象ブランチ（空なら既定の main・master）。
+    pub fn effective_branches(&self) -> Vec<String> {
+        if self.branches.is_empty() {
+            DEFAULT_BRANCHES.iter().map(|b| b.to_string()).collect()
+        } else {
+            self.branches.clone()
         }
     }
-}
 
-/// 個別に登録したリポジトリ。未指定の項目は defaults を使う。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Repository {
-    pub root: String,
-    /// 期待する push 先（任意の URL 形式。比較は正規化後）。未指定なら照合しない。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
-    /// 許可ブランチ。空配列は「ブランチ制限なし」。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub branches: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub documents: Option<Vec<Document>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude: Vec<String>,
-    #[serde(default)]
-    pub paused: bool,
-    /// 旧形式からの移行で止めた登録の由来。あるあいだは `paused` に関係なく処理せず、再開もできない
-    /// （`enable` で有効化し直すと消える）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migrated_from: Option<MigratedFrom>,
-}
+    /// `folders` と `exclude` を実在のパスへ正規化したもの（I/O あり。呼び出し側が `resolve` の前に行う）。
+    /// 正規化できない監視フォルダー（存在しない・読めない）は落とす（一致なし）。除外は、正規化できなくても
+    /// 入力の値のまま残す（落とすと除外が黙って外れ、保守する側に倒れるため）。
+    pub fn canonicalized(&self) -> Self {
+        let canonical = |p: &String| fs::canonicalize(p).map(|p| crate::maintenance::path_string(&p));
+        Self {
+            folders: self.folders.iter().filter_map(|p| canonical(p).ok()).collect(),
+            exclude: self
+                .exclude
+                .iter()
+                .map(|p| canonical(p).unwrap_or_else(|_| p.clone()))
+                .collect(),
+            branches: self.branches.clone(),
+        }
+    }
 
-impl Repository {
-    /// 処理の対象になる登録か（一時停止でも移行由来の停止でもない）。
-    pub fn is_active(&self) -> bool {
-        !self.paused && self.migrated_from.is_none()
+    /// この範囲でリポジトリのルートとブランチを保守しない理由（保守するなら None）。I/O を持たない。
+    /// `root` と各項目は、呼び出し側が正規化済みにしておく。
+    pub fn skip_reason(&self, root: &Path, branch: &str, windows: bool) -> Option<SkipReason> {
+        let root_key = normalize_root(&root.to_string_lossy(), windows);
+        let within = |list: &[String]| {
+            list.iter()
+                .any(|base| is_within(&root_key, &normalize_root(base, windows)))
+        };
+        if !within(&self.folders) {
+            Some(SkipReason::NotWatched)
+        } else if within(&self.exclude) {
+            Some(SkipReason::Excluded)
+        } else if !self.effective_branches().iter().any(|b| b == branch) {
+            Some(SkipReason::BranchNotAllowed)
+        } else {
+            None
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -484,13 +437,12 @@ pub struct Config {
     pub defaults: Defaults,
     #[serde(default)]
     pub worker: Worker,
-    #[serde(default)]
-    pub enrollment: Enrollment,
+    /// 監視の範囲。
+    #[serde(default, skip_serializing_if = "Watch::is_default")]
+    pub watch: Watch,
     /// 文書の種類ごとの設定（`[kinds.<id>]`）。キーは組み込み id かカスタム id。使うと schema 2。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kinds: BTreeMap<String, KindSettings>,
-    #[serde(default, rename = "repository", skip_serializing_if = "Vec::is_empty")]
-    pub repository: Vec<Repository>,
 }
 
 /// schema キーを省略したときの版。旧形式（schema 1）として読む。読み込みは変換の後に schema 3 を
@@ -505,9 +457,8 @@ impl Default for Config {
             schema: CURRENT_SCHEMA,
             defaults: Defaults::default(),
             worker: Worker::default(),
-            enrollment: Enrollment::default(),
+            watch: Watch::default(),
             kinds: BTreeMap::new(),
-            repository: Vec::new(),
         }
     }
 }
@@ -530,28 +481,11 @@ impl Config {
         config
     }
 
-    /// 旧動作互換（全リポジトリ・push・権限バイパス）。移行処理から使う。
-    pub fn legacy_all_push() -> Self {
+    /// `watch` の `folders` / `exclude` を実在のパスへ正規化した設定（I/O あり）。`resolve` へ渡す前に呼ぶ。
+    pub fn with_canonical_watch(&self) -> Self {
         Self {
-            defaults: Defaults {
-                documents: Document::ALL.to_vec(),
-                exclude: Vec::new(),
-                instructions: String::new(),
-                language: None,
-                max_chars: None,
-                max_bytes: None,
-            },
-            worker: Worker {
-                // 既存の利用者の移行なので、新規の既定が変わっても従来の effort を保つ。
-                effort: "high".into(),
-                permission: Permission::Bypass,
-                ..Worker::default()
-            },
-            enrollment: Enrollment {
-                policy: Policy::All,
-                owners: Vec::new(),
-            },
-            ..Self::default()
+            watch: self.watch.canonicalized(),
+            ..self.clone()
         }
     }
 
@@ -601,56 +535,57 @@ impl Config {
         if !w.claude_path.is_empty() && !Path::new(&w.claude_path).is_absolute() {
             return Err(crate::t!("config.claude_path_absolute").into());
         }
-        for owner in &self.enrollment.owners {
-            if normalize_owner(owner).is_none() {
-                return Err(crate::t!("config.owner_invalid", owner = owner));
-            }
-        }
-        for (i, repo) in self.repository.iter().enumerate() {
-            let at = format!("repository[{i}]");
-            if repo.root.trim().is_empty() {
-                return Err(crate::t!("config.empty", field = format!("{at}.root")));
-            }
-            if let Some(remote) = &repo.remote
-                && normalize_remote(remote).is_none()
-            {
-                return Err(crate::t!(
-                    "config.remote_invalid",
-                    field = format!("{at}.remote"),
-                    remote = remote
-                ));
-            }
-            if repo.documents.as_ref().is_some_and(|d| d.is_empty()) {
-                return Err(crate::t!("config.empty", field = format!("{at}.documents")));
-            }
-            if repo.branches.iter().any(|b| b.trim().is_empty()) {
-                return Err(crate::t!(
-                    "config.branch_empty_name",
-                    field = format!("{at}.branches")
-                ));
-            }
-            check_globs(&format!("{at}.exclude"), &repo.exclude)?;
+        validate_watch_paths("watch.folders", &self.watch.folders)?;
+        validate_watch_paths("watch.exclude", &self.watch.exclude)?;
+        if self.watch.branches.iter().any(|b| b.trim().is_empty()) {
+            return Err(crate::t!("config.branch_empty_name", field = "watch.branches"));
         }
         // 対象に挙げたカスタム種類は `[kinds.<id>]` の定義が必須（定義が無いと何を書く文書か不明）。
-        let documents =
-            std::iter::once(("defaults.documents".to_string(), &self.defaults.documents)).chain(
-                self.repository.iter().enumerate().filter_map(|(i, r)| {
-                    r.documents
-                        .as_ref()
-                        .map(|d| (format!("repository[{i}].documents"), d))
-                }),
-            );
-        for (field, docs) in documents {
-            for doc in docs {
-                if let Document::Custom(id) = doc
-                    && !self.kinds.contains_key(id)
-                {
-                    return Err(crate::t!("config.custom_undefined", field = field, id = id));
-                }
+        for doc in &self.defaults.documents {
+            if let Document::Custom(id) = doc
+                && !self.kinds.contains_key(id)
+            {
+                return Err(crate::t!(
+                    "config.custom_undefined",
+                    field = "defaults.documents",
+                    id = id
+                ));
             }
         }
         Ok(())
     }
+}
+
+/// `watch.folders` / `watch.exclude` の検証。絶対パス・空でない・正規化後に重複しない・最大 `MAX_WATCH_PATHS` 件。
+fn validate_watch_paths(field: &str, list: &[String]) -> Result<(), String> {
+    if list.len() > MAX_WATCH_PATHS {
+        return Err(crate::t!(
+            "config.watch_too_many",
+            field = field,
+            max = MAX_WATCH_PATHS
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, path) in list.iter().enumerate() {
+        if path.trim().is_empty() {
+            return Err(crate::t!("config.empty", field = format!("{field}[{i}]")));
+        }
+        if !Path::new(path).is_absolute() {
+            return Err(crate::t!(
+                "config.watch_not_absolute",
+                field = field,
+                value = path
+            ));
+        }
+        if !seen.insert(normalize_root(path, cfg!(windows))) {
+            return Err(crate::t!(
+                "config.watch_duplicate",
+                field = field,
+                value = path
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_globs(field: &str, globs: &[String]) -> Result<(), String> {
@@ -679,20 +614,20 @@ pub enum Loaded {
     Ok(Config),
 }
 
-/// 旧形式（schema 1・2・省略）を schema 3 へ変換した内容の要約。ファイルを保存し直すまでは
+/// 旧形式（schema 1〜3・省略）を schema 4 へ変換した内容の要約。ファイルを保存し直すまでは
 /// 画面・status・doctor が「旧形式のまま」だと伝えるために使い、hook は保存できたときだけ通知する。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyNotice {
     /// 変換前の schema 版（キーが無かった設定は 1）。
     pub from_schema: u32,
-    /// 変換で一時停止（`migrated_from`）にした登録の数。
+    /// 引き継がずに捨てたリポジトリ登録の数。
     pub stopped: usize,
-    /// 自動登録の方針（policy）を all / remote-owner から explicit へ戻したか。
+    /// 自動登録の方針（all / remote-owner）を捨てたか。
     pub policy_reset: bool,
 }
 
 impl LegacyNotice {
-    /// 利用者へ知らせる変化（止めた登録・方針の変更）があるか。無ければ schema の書き換えだけ。
+    /// 利用者へ知らせる変化（捨てた登録・方針）があるか。無ければ schema の書き換えだけ。
     pub fn changed_behavior(&self) -> bool {
         self.stopped > 0 || self.policy_reset
     }
@@ -740,81 +675,31 @@ pub fn parse_with_notice(text: &str) -> (Loaded, Option<LegacyNotice>) {
     }
 }
 
-/// 旧形式の表を schema 3 の表へ書き換える（純粋関数）。
+/// 旧形式（schema 1〜3）の表を schema 4 の表へ書き換える（純粋関数）。
 ///
-/// - `[consent]` は旧構造体で厳密に読む（壊れていれば Invalid）。版が 1 以上なら有効な同意。
-/// - 実効モードは repository.mode → defaults.mode → 省略時 propose。off / propose / push 以外は Invalid。
-/// - 「同意あり かつ 実効 push」の登録だけをそのまま残し、ほかは `paused = true` と `migrated_from` にする。
-/// - policy が all / remote-owner で「同意あり かつ defaults が push」でなければ explicit に戻す。
-/// - `consent` と `mode` のキーは取り除く。
+/// - `[[repository]]`（登録）と `[enrollment]`（自動登録の方針）は引き継がず取り除く（`watch.folders` は空になる）。
+///   件数と、自動登録の方針（all / remote-owner）があったかを `LegacyNotice` に残す。
+/// - schema 1・2 の `[consent]` と `mode` も取り除く。
+/// - defaults・worker・kinds など登録と無関係な部分は保つ。
 fn migrate_legacy(table: &mut toml::Table, from_schema: u32) -> Result<LegacyNotice, String> {
-    let consented = match table.remove("consent") {
-        None => false,
-        Some(value) => {
-            let consent: LegacyConsent = value
-                .try_into()
-                .map_err(|e| crate::t!("config.content_invalid", error = e))?;
-            consent.version >= LEGACY_CONSENT_VERSION
-        }
-    };
-    let take_mode = |parent: &mut toml::Table, field: &str| -> Result<Option<LegacyMode>, String> {
-        match parent.remove("mode") {
-            None => Ok(None),
-            Some(value) => LegacyMode::from_value(&value)
-                .map(Some)
-                .ok_or_else(|| crate::t!("config.invalid_value", field = field)),
-        }
-    };
-    let mut default_mode = None;
-    if let Some(toml::Value::Table(defaults)) = table.get_mut("defaults") {
-        default_mode = take_mode(defaults, "defaults.mode")?;
-    }
-    let default_mode = default_mode.unwrap_or(LegacyMode::Propose);
-    let defaults_push = consented && default_mode == LegacyMode::Push;
-
-    let mut stopped = 0;
-    if let Some(toml::Value::Array(repositories)) = table.get_mut("repository") {
-        for (i, entry) in repositories.iter_mut().enumerate() {
-            let toml::Value::Table(repo) = entry else {
-                continue;
-            };
-            if repo.contains_key("migrated_from") {
-                return Err(crate::t!(
-                    "config.invalid_value",
-                    field = format!("repository[{i}].migrated_from")
-                ));
-            }
-            let mode = take_mode(repo, &format!("repository[{i}].mode"))?.unwrap_or(default_mode);
-            if consented && mode == LegacyMode::Push {
-                continue;
-            }
-            let from = if !consented {
-                MigratedFrom::Unconsented
-            } else if mode == LegacyMode::Off {
-                MigratedFrom::Off
-            } else {
-                MigratedFrom::Propose
-            };
-            repo.insert("paused".into(), toml::Value::Boolean(true));
-            repo.insert(
-                "migrated_from".into(),
-                toml::Value::String(from.as_str().into()),
-            );
-            stopped += 1;
+    // 旧形式（schema 1・2）の同意と mode は、登録とともに捨てる（schema 3 では未知のキーとして拒否する）。
+    if from_schema < 3 {
+        table.remove("consent");
+        if let Some(toml::Value::Table(defaults)) = table.get_mut("defaults") {
+            defaults.remove("mode");
         }
     }
-
-    let mut policy_reset = false;
-    if let Some(toml::Value::Table(enrollment)) = table.get_mut("enrollment")
-        && !defaults_push
-        && matches!(
+    let stopped = match table.remove("repository") {
+        Some(toml::Value::Array(repositories)) => repositories.len(),
+        _ => 0,
+    };
+    let policy_reset = match table.remove("enrollment") {
+        Some(toml::Value::Table(enrollment)) => matches!(
             enrollment.get("policy").and_then(toml::Value::as_str),
             Some("all" | "remote-owner")
-        )
-    {
-        enrollment.insert("policy".into(), toml::Value::String("explicit".into()));
-        policy_reset = true;
-    }
+        ),
+        _ => false,
+    };
     table.insert(
         "schema".into(),
         toml::Value::Integer(i64::from(CURRENT_SCHEMA)),
@@ -1157,6 +1042,8 @@ pub struct Updated<T> {
     pub revision: Revision,
     /// 変更前の内容を退避した履歴ファイル（新規作成・保存なしのときは None）。
     pub backup: Option<PathBuf>,
+    /// 保存した内容が旧形式（schema 1〜3）から変換したものだったときの要約（そうでなければ None）。
+    pub legacy: Option<LegacyNotice>,
 }
 
 /// 設定ロックを取る。戻り値の接続を drop するとロックが外れる（トランザクションは書き込まずに破棄）。
@@ -1231,6 +1118,7 @@ pub fn update_in<T>(
             revision: previous.clone(),
             previous,
             backup: None,
+            legacy: None,
         });
     }
     // ④ 直前の版の退避。退避に失敗したら保存しない（復元できない変更を作らない）。
@@ -1255,6 +1143,7 @@ pub fn update_in<T>(
         previous,
         revision: Revision::of(Some(&written)),
         backup,
+        legacy,
     })
 }
 
@@ -1468,14 +1357,6 @@ pub fn owner_of(normalized_remote: &str) -> Option<String> {
     (!host.is_empty() && !owner.is_empty()).then(|| format!("{host}/{owner}"))
 }
 
-/// owners の記述（host/owner）を比較用に整える。2 セグメントでなければ None。
-fn normalize_owner(raw: &str) -> Option<String> {
-    let s = raw.trim().trim_matches('/').to_lowercase();
-    let mut seg = s.split('/');
-    let (host, owner) = (seg.next()?, seg.next()?);
-    (seg.next().is_none() && !host.is_empty() && !owner.is_empty()).then_some(s)
-}
-
 /// root の比較用正規化。Windows は大文字小文字とスラッシュ差・`\\?\` 接頭辞を吸収し、
 /// それ以外の OS は厳密（末尾スラッシュだけ除く）。
 pub fn normalize_root(root: &str, windows: bool) -> String {
@@ -1493,34 +1374,22 @@ pub fn normalize_root(root: &str, windows: bool) -> String {
     s
 }
 
-/// skip の理由。カーソル（処理済み位置）を進めるかどうかを理由ごとに持つ。
+/// 見送りの理由。どれも保守を行わず、状態 DB にも触れない（`maintenance::plan_for_decision` は Silent にする）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
-    /// 登録も policy 一致も無い。
-    NotEnrolled,
-    /// 一時停止中。
-    Paused,
-    /// 旧形式からの移行で止めた登録（`migrated_from`）。`enable` で有効化し直すまで処理しない。
-    Migrated,
-    /// 登録された remote と push 先が一致しない。
-    RemoteMismatch,
-    /// 許可されたブランチではない。
+    /// リポジトリのルートが `watch.folders` のどの配下でもない（`folders` が空の場合を含む）。
+    NotWatched,
+    /// `watch.exclude` の配下（自身を含む）。
+    Excluded,
+    /// 許可されたブランチではない（`watch.branches`。空なら main・master）。
     BranchNotAllowed,
-}
-
-impl SkipReason {
-    /// true なら「意図的に見送った」ので処理済み位置を進めてよい（再開後に過去分を一斉処理しない）。
-    /// false の理由は、設定が整った時点でその変更を処理できるよう位置を進めない。
-    pub fn advances_cursor(self) -> bool {
-        matches!(self, SkipReason::Paused | SkipReason::Migrated)
-    }
 }
 
 /// 判定結果。skip_reason が Some のとき、呼び出し側は何も実行しない。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub documents: Vec<Document>,
-    /// 既定の機密パターン + defaults.exclude + repository.exclude（重複除去済み）。
+    /// 既定の機密パターン + defaults.exclude（重複除去済み）。
     pub exclude: Vec<String>,
     pub worker: Worker,
     /// `documents` の各種類を「組み込み既定 → `[kinds.<id>]`」の順で解決した実効値（`documents` と同順）。
@@ -1544,97 +1413,36 @@ pub fn effective_exclude(extra: &[&[String]]) -> Vec<String> {
     out
 }
 
-/// 現在の OS に合わせた判定。
-pub fn resolve(config: &Config, root: &Path, push_urls: &[String], branch: &str) -> Decision {
-    resolve_for_os(config, root, push_urls, branch, cfg!(windows))
+/// `root` が `base` と一致するか、その配下か（パスの区切り単位。`D:\Dev2` は `D:\Dev` の配下ではない）。
+/// どちらも `normalize_root` 済みの値を渡す。
+pub fn is_within(root: &str, base: &str) -> bool {
+    if root == base {
+        return true;
+    }
+    let prefix = if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    };
+    root.starts_with(&prefix)
 }
 
-/// OS 差（root の大文字小文字）を引数にした判定本体。テストで Windows/他 OS を切り替えられる。
-pub fn resolve_for_os(
-    config: &Config,
-    root: &Path,
-    push_urls: &[String],
-    branch: &str,
-    windows: bool,
-) -> Decision {
-    let wanted_root = normalize_root(&root.to_string_lossy(), windows);
-    let registered = config
-        .repository
-        .iter()
-        .find(|r| normalize_root(&r.root, windows) == wanted_root);
-    let normalized: Vec<String> = push_urls
-        .iter()
-        .filter_map(|u| normalize_remote(u))
-        .collect();
+/// 現在の OS に合わせた判定。`config.watch` は呼び出し側が正規化済みにしておく（`Config::with_canonical_watch`）。
+pub fn resolve(config: &Config, root: &Path, branch: &str) -> Decision {
+    resolve_for_os(config, root, branch, cfg!(windows))
+}
 
-    let skip = |reason: SkipReason| Decision {
-        documents: config.defaults.documents.clone(),
-        exclude: effective_exclude(&[
-            &config.defaults.exclude,
-            registered.map(|r| r.exclude.as_slice()).unwrap_or(&[]),
-        ]),
-        worker: config.worker.clone(),
-        kinds: kinds::resolve_kinds(config, &config.defaults.documents),
-        skip_reason: Some(reason),
-    };
-
-    // 1. 対象かどうか。登録があれば常にそちらが優先。
-    if let Some(repo) = registered {
-        if let Some(expected) = repo.remote.as_deref().and_then(normalize_remote)
-            && !normalized.contains(&expected)
-        {
-            return skip(SkipReason::RemoteMismatch);
-        }
-    } else {
-        let enrolled = match config.enrollment.policy {
-            Policy::Explicit => false,
-            // 全 push URL が許可 owner に属するときだけ。1 つでも解釈不能・別 owner なら対象外。
-            Policy::RemoteOwner => {
-                let owners: Vec<String> = config
-                    .enrollment
-                    .owners
-                    .iter()
-                    .filter_map(|o| normalize_owner(o))
-                    .collect();
-                !push_urls.is_empty()
-                    && normalized.len() == push_urls.len()
-                    && normalized
-                        .iter()
-                        .all(|r| owner_of(r).is_some_and(|o| owners.contains(&o)))
-            }
-            Policy::All => true,
-        };
-        if !enrolled {
-            return skip(SkipReason::NotEnrolled);
-        }
-    }
-
-    // 2. 移行で止めた登録は paused に関係なく処理しない。
-    if registered.is_some_and(|r| r.migrated_from.is_some()) {
-        return skip(SkipReason::Migrated);
-    }
-    if registered.is_some_and(|r| r.paused) {
-        return skip(SkipReason::Paused);
-    }
-    if let Some(repo) = registered
-        && !repo.branches.is_empty()
-        && !repo.branches.iter().any(|b| b == branch)
-    {
-        return skip(SkipReason::BranchNotAllowed);
-    }
-
-    let documents = registered
-        .and_then(|r| r.documents.clone())
-        .unwrap_or_else(|| config.defaults.documents.clone());
+/// OS 差（パスの大文字小文字）を引数にした判定本体。テストで Windows/他 OS を切り替えられる。
+/// 純粋関数で、フォルダーの実在の確認や正規化はしない。
+pub fn resolve_for_os(config: &Config, root: &Path, branch: &str, windows: bool) -> Decision {
+    let skip_reason = config.watch.skip_reason(root, branch, windows);
+    let documents = config.defaults.documents.clone();
     Decision {
         kinds: kinds::resolve_kinds(config, &documents),
         documents,
-        exclude: effective_exclude(&[
-            &config.defaults.exclude,
-            registered.map(|r| r.exclude.as_slice()).unwrap_or(&[]),
-        ]),
+        exclude: effective_exclude(&[&config.defaults.exclude]),
         worker: config.worker.clone(),
-        skip_reason: None,
+        skip_reason,
     }
 }
 

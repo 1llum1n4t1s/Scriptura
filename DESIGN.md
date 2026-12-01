@@ -4,7 +4,7 @@
 
 ## 目的
 
-利用者が登録した自分のリポジトリへの push 後に、`AGENTS.md` / `DESIGN.md` / `README.md`（オプトインで `CHANGELOG.md` と利用者定義のカスタム種類）を AI（Claude Code の worker）で保守する単独アプリです。他人に配る製品として、既定は安全側（オプトイン）に倒します。
+利用者が監視フォルダーに指定した範囲の自分のリポジトリへの push 後に、`AGENTS.md` / `DESIGN.md` / `README.md`（オプトインで `CHANGELOG.md` と利用者定義のカスタム種類）を AI（Claude Code の worker）で保守する単独アプリです。他人に配る製品として、既定は安全側（オプトイン）に倒します。
 
 ## 主要コンポーネントと責務
 
@@ -24,13 +24,17 @@ worker の期限切れ・中断時の復元と再試行、実行中に HEAD が�
 - 更新適用中の印: [docs/design/update-applying-marker.md](docs/design/update-applying-marker.md)
 - 許可文書以外の同時変更（bypass）: [docs/design/concurrent-bypass-changes.md](docs/design/concurrent-bypass-changes.md)
 
+## 監視フォルダー
+
+リポジトリの登録はなく、設定の `[watch]`（監視するフォルダー・除外・対象ブランチ）の範囲だけが保守の対象です。判定規則、範囲が広がる前の push の扱い、旧設定の移行方針、廃止した機能は [docs/design/watch-folders.md](docs/design/watch-folders.md) を参照してください。
+
 ## 重要な不変条件
 
 設定の読み込み元、設定の書き込み経路、検査の主体、秘密値、状態 DB の版、Velopack 管理外での無作用を定めています。詳細は [docs/design/key-invariants.md](docs/design/key-invariants.md) を参照してください。
 
 ## 設計判断
 
-同意と propose の廃止、旧設定の変換、hook 経路で tokio を使わないこと、Setup 版の適用タイミング、上限違反の扱い、保守履歴、管理画面の常駐などを、理由とトレードオフとともに記録しています。詳細は [docs/design/design-decisions.md](docs/design/design-decisions.md) を参照してください。
+同意と propose の廃止、登録の廃止と監視フォルダーへの変更、旧設定の変換、hook 経路で tokio を使わないこと、Setup 版の適用タイミング、上限違反の扱い、保守履歴、管理画面の常駐などを、理由とトレードオフとともに記録しています。詳細は [docs/design/design-decisions.md](docs/design/design-decisions.md) を参照してください。
 
 上限違反の扱いの詳細は [docs/design/limit-violation-handling.md](docs/design/limit-violation-handling.md) を参照してください。
 

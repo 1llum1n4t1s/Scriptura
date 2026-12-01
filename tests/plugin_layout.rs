@@ -242,7 +242,7 @@ fn claude_plugin_validate_passes_when_claude_exists() {
 
 // ---------------------------------------------------------------------------
 // スキルの事前承認（allowed-tools）は、そのスキルが使うサブコマンドだけに限る。
-// `Bash(scriptura *)` のように全サブコマンドを事前承認すると、確認が要る操作（enable / run-now など）や
+// `Bash(scriptura *)` のように全サブコマンドを事前承認すると、確認が要る操作（watch / run-now など）や
 // 設定を変える操作が、スキル経由で確認なしに実行できてしまうため。
 // ---------------------------------------------------------------------------
 #[test]
@@ -250,7 +250,7 @@ fn skills_preapprove_only_their_own_subcommands() {
     // スキル名 → 事前承認してよいサブコマンドの集合。
     let expected: [(&str, &[&str]); 8] = [
         ("ui", &["ui"]),
-        ("setup", &["enable"]),
+        ("setup", &["watch"]),
         ("run-now", &["run-now"]),
         ("pause", &["pause"]),
         ("resume", &["resume"]),
@@ -292,6 +292,21 @@ fn skills_preapprove_only_their_own_subcommands() {
         for sub in subs {
             assert!(seen.contains(sub), "{name}: {sub} が事前承認されていない");
         }
+    }
+}
+
+// リポジトリの登録は廃止した。スキルは廃止した enable・登録の語で案内せず、監視フォルダーの CLI へ案内する。
+#[test]
+fn skills_guide_to_watch_folders_instead_of_registration() {
+    let read = |name: &str| {
+        std::fs::read_to_string(plugin_dir().join("skills").join(name).join("SKILL.md")).unwrap()
+    };
+    assert!(read("setup").contains("scriptura watch add --path"));
+    for name in ["setup", "status", "pause", "resume", "run-now", "docs"] {
+        let text = read(name);
+        assert!(!text.contains("enable --repo"), "{name}: 廃止した enable へ案内している");
+        assert!(!text.contains("migratedFrom"), "{name}: 廃止した登録の移行状態を参照している");
+        assert!(!text.contains("`repositories`"), "{name}: 廃止した repositories を参照している");
     }
 }
 

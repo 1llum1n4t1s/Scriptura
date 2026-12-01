@@ -2,7 +2,7 @@
 
 # Scriptura
 
-Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (opt-in: `CHANGELOG.md`, custom kinds) after you push to registered repositories. Claude Code hooks start it; the worker is the Claude Code CLI with your own authentication (contents are sent to Anthropic and usage is charged on each run).
+Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (opt-in: `CHANGELOG.md`, custom kinds) after you push to repositories under the folders you watch. Claude Code hooks start it; the worker is the Claude Code CLI with your own authentication (contents are sent to Anthropic and usage is charged on each run).
 
 ## Install
 
@@ -13,16 +13,16 @@ Scriptura maintains `AGENTS.md` / `DESIGN.md` / `README.md` (opt-in: `CHANGELOG.
 ## Use
 
 ```powershell
-scriptura enable --repo D:\Dev\MyRepo   # needs a remote, branch and upstream
+scriptura watch add --path D:\Dev   # watch every repository under this folder
 ```
 
-Nothing runs until a repository is enabled; earlier pushes are skipped. Then each push updates the documents, and Scriptura commits and pushes them only if checks pass: the worker changed nothing else, required headings, released CHANGELOG sections unchanged, and the `max_chars` / `max_bytes` you set (none means no limit; a new config writes 3000 for AGENTS and DESIGN).
+Nothing runs until a watch folder is set. A repository is in scope when its root is under a watch folder, not under an exclusion (`watch exclude add --path <folder>`), and on a target branch (`main` and `master` by default; `watch branches set <branch>...`). Folders are not scanned, and pushes made before a scope-expanding change are skipped. Then each push updates the documents, and Scriptura commits and pushes them only if checks pass: the worker changed nothing else, required headings, released CHANGELOG sections unchanged, and the `max_chars` / `max_bytes` you set (none means no limit; a new config writes 3000 for AGENTS and DESIGN).
 
-Other commands (`--json` except `ui`): `disable`, `pause` / `resume`, `status`, `doctor [--verify]`, `run-now [--documents <id,...>]`, `docs list|show`, `recover --repo <path> [--apply]` (clears a fail-closed record after you check the state), `ui [--tray]`.
+Other commands (`--json` except `ui`): `watch list|add|remove|exclude|branches`, `pause` / `resume` (add or remove an exclusion; `enable` / `disable` were removed), `status`, `doctor [--verify]`, `run-now [--documents <id,...>]`, `docs list|show`, `recover --repo <path> [--apply]` (clears a fail-closed record after you check the state), `ui [--tray]`.
 
 ## Settings
 
-`config.toml` in `%LOCALAPPDATA%\Scriptura`, `~/Library/Application Support/Scriptura` or `~/.config/scriptura` (override: `SCRIPTURA_CONFIG` / `SCRIPTURA_HOME`), never from a repository. Broken or too-new settings mean "do nothing". Saves are `schema = 3`, with history in the state folder; old schemas are converted, pausing non-push registrations.
+`config.toml` in `%LOCALAPPDATA%\Scriptura`, `~/Library/Application Support/Scriptura` or `~/.config/scriptura` (override: `SCRIPTURA_CONFIG` / `SCRIPTURA_HOME`), never from a repository. Broken or too-new settings mean "do nothing". Saves are `schema = 4` (`[watch]` `folders` / `exclude` / `branches`), with history in the state folder; schemas 1-3 are converted on load and their repository registrations are dropped, not migrated, so run `scriptura watch add --path <folder>` after updating.
 
 `[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `split_hint_percent` (0 or 50/60/70/80/90; default 80), `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns. A configuration that writes `split_hint_percent` cannot be read by 1.0.22 or earlier.
 

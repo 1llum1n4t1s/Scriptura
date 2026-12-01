@@ -100,10 +100,6 @@ pub fn flash_text(code: Option<&str>) -> Option<&'static str> {
     Some(match code? {
         "saved" => crate::t!("ui.flash.saved"),
         "unchanged" => crate::t!("ui.flash.unchanged"),
-        "enabled" => crate::t!("ui.flash.enabled"),
-        "paused" => crate::t!("ui.flash.paused"),
-        "resumed" => crate::t!("ui.flash.resumed"),
-        "disabled" => crate::t!("ui.flash.disabled"),
         "restored" => crate::t!("ui.flash.restored"),
         "deleted" => crate::t!("ui.flash.deleted"),
         "created" => crate::t!("ui.flash.created"),
@@ -213,22 +209,30 @@ pub struct DonePage {
     pub layout: Layout,
 }
 
-/// 登録 1 件の要約。
+/// 状態 DB にあり、監視範囲内にあるリポジトリ 1 件の要約。
 #[derive(Clone, Debug)]
 pub struct RepoRow {
-    pub index: usize,
+    /// 状態 DB のキー（正規化済みの実パス）。
     pub root: String,
-    pub paused: bool,
-    /// 旧版の設定から引き継いで一時停止した登録か（再開はできず、有効化し直す）。
-    pub migrated: bool,
-    pub documents: String,
-    pub branches: String,
-    pub remote: String,
     /// フォルダー名（root の末尾）。
     pub name: String,
-    /// 状態のバッジ（稼働中・停止中・要再有効化）の文言と見た目の class。
+    /// 詳細（`/repos/view?root=…`）へのリンク。
+    pub href: String,
+    /// 除外されているか（一時停止の代わり）。
+    pub excluded: bool,
+    /// 状態のバッジ（稼働中・除外中）の文言と見た目の class。
     pub status_label: String,
     pub status_class: &'static str,
+    /// 最近の保守（無ければ None）。
+    pub last: Option<RunView>,
+}
+
+/// 監視フォルダー 1 件。
+#[derive(Clone, Debug)]
+pub struct WatchFolder {
+    pub path: String,
+    /// フォルダーが実在しないか（走査はしないので、見つからなくても設定には残る）。
+    pub missing: bool,
 }
 
 /// 概要: 警告 → 最近の保守（新しい順 5 件）+ リポジトリ一覧。
@@ -237,8 +241,10 @@ pub struct RepoRow {
 pub struct OverviewPage {
     pub layout: Layout,
     pub repos: Vec<RepoRow>,
+    /// 監視フォルダーが 1 つも無い（何もしない状態。追加を案内する）。
+    pub watch_empty: bool,
     pub warnings: Vec<String>,
-    /// 有効な登録があるときの注意（自動で commit・push する。無ければ空）。
+    /// 監視フォルダーがあるときの注意（自動で commit・push する。無ければ空）。
     pub active_note: String,
     /// 最近の保守（保守履歴の新しい順 5 件）。
     pub recent_runs: Vec<RunView>,
@@ -252,8 +258,8 @@ pub struct ActivityItem {
     pub repo_name: String,
     /// title に出す絶対パス。
     pub repo_root: String,
-    /// 登録済みならそのリポジトリの番号。
-    pub repo_index: Option<usize>,
+    /// 既知で監視範囲内なら、そのリポジトリの詳細へのリンク。
+    pub repo_href: Option<String>,
     pub origin: String,
     pub phase: String,
     pub started_at: u64,
@@ -280,7 +286,7 @@ pub struct ProcItem {
 pub struct QueueItem {
     pub repo_name: String,
     pub repo_root: String,
-    pub repo_index: Option<usize>,
+    pub repo_href: Option<String>,
     /// 登録時刻（RFC 3339。`time_secs.html` が整形する）。
     pub enqueued: String,
     /// 待っている hook が生きているか。
@@ -365,11 +371,14 @@ pub struct UpdateResultPage {
 pub struct ReposPage {
     pub layout: Layout,
     pub revision: String,
+    /// 監視フォルダー・除外（絶対パス）。
+    pub folders: Vec<WatchFolder>,
+    pub exclude: Vec<String>,
+    /// 対象ブランチの入力欄の値（設定ファイル上の値。空は既定）と、実効の対象ブランチ。
+    pub branches: String,
+    pub effective_branches: String,
+    /// 状態 DB にあり、監視範囲内のリポジトリ。
     pub repos: Vec<RepoRow>,
-    pub documents: Vec<Choice>,
-    /// 自動登録の方針の選択肢と、owner（1 行に 1 つ）。
-    pub policies: Vec<Choice>,
-    pub owners: String,
 }
 
 /// 種類 1 件のリポジトリでの状態（docs list と同じ情報）。
@@ -405,8 +414,10 @@ pub struct RepoPage {
     pub layout: Layout,
     pub revision: String,
     pub repo: RepoRow,
-    pub uses_default_documents: bool,
-    pub documents: Vec<Choice>,
+    /// 実効の対象ブランチ（監視範囲の設定）。
+    pub effective_branches: String,
+    /// 親フォルダーの除外で対象外のとき、その除外のパス（再開では外せない。無ければ空）。
+    pub excluded_by: String,
     pub kinds: Vec<KindStatus>,
     pub kinds_error: String,
     pub cursors: Vec<CursorRow>,
@@ -428,7 +439,8 @@ pub struct RunView {
     pub repo_label: String,
     /// リポジトリのフォルダー名（`repo_label` はフルパス）。
     pub repo_name: String,
-    pub repo_index: Option<usize>,
+    /// 既知で監視範囲内なら、そのリポジトリの詳細へのリンク。
+    pub repo_href: Option<String>,
     pub origin: String,
     pub kinds: String,
     pub outcome: String,
@@ -456,7 +468,8 @@ pub struct JobPage {
     pub layout: Layout,
     pub id: u64,
     pub root: String,
-    pub index: usize,
+    /// 戻り先（リポジトリの詳細）。
+    pub back: String,
     pub started: String,
     pub running: bool,
     pub ok: bool,

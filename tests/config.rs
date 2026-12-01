@@ -35,13 +35,50 @@ fn tmp(name: &str) -> PathBuf {
     dir
 }
 
-fn urls(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| s.to_string()).collect()
+/// 現行形式（schema 4）の設定。
+fn v4(extra: &str) -> Config {
+    ok(&format!("schema = 4\n{extra}"))
 }
 
-/// 現行形式（schema 3）の設定。
-fn v3(extra: &str) -> Config {
-    ok(&format!("schema = 3\n{extra}"))
+/// この OS で絶対パスになる文字列（`a/b` → `C:\a\b` / `/a/b`）。
+fn abs(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:\\{}", path.replace('/', "\\"))
+    } else {
+        format!("/{path}")
+    }
+}
+
+/// TOML の文字列配列（リテラル文字列。バックスラッシュをそのまま書ける）。
+fn toml_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|i| format!("'{i}'")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn watch_text(folders: &[String], exclude: &[String], branches: &[&str]) -> String {
+    let branches: Vec<String> = branches.iter().map(|b| b.to_string()).collect();
+    format!(
+        "[watch]\nfolders = {}\nexclude = {}\nbranches = {}\n",
+        toml_list(folders),
+        toml_list(exclude),
+        toml_list(&branches)
+    )
+}
+
+/// 判定のテスト用に、検証を通さず `watch` だけを組み立てる（resolve は純粋関数なので OS 非依存で書ける）。
+fn watching(folders: &[&str], exclude: &[&str], branches: &[&str]) -> Config {
+    let strings = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut c = Config::default();
+    c.watch = Watch {
+        folders: strings(folders),
+        exclude: strings(exclude),
+        branches: strings(branches),
+    };
+    c
+}
+
+fn skip_of(c: &Config, root: &str, branch: &str, windows: bool) -> Option<SkipReason> {
+    resolve_for_os(c, Path::new(root), branch, windows).skip_reason
 }
 
 /// 旧形式（schema 2・同意あり）の設定を変換して読む。
@@ -59,20 +96,18 @@ fn defaults_are_safe() {
     let c = ok("");
     assert_eq!(c, Config::default());
     assert_eq!(c.schema, CURRENT_SCHEMA);
+    assert_eq!(CURRENT_SCHEMA, 4);
     assert_eq!(c.defaults.documents, Document::ALL.to_vec());
     assert_eq!(c.worker.model, "claude-sonnet-5-5");
     assert_eq!(c.worker.effort, "medium");
     assert_eq!(c.worker.timeout_secs, 1200);
     assert_eq!(c.worker.permission, Permission::Restricted);
-    assert_eq!(c.enrollment.policy, Policy::Explicit);
-    // 登録も policy も無ければ対象外。
-    let d = resolve(
-        &c,
-        Path::new("/x"),
-        &urls(&["https://github.com/a/b"]),
-        "main",
+    // 監視するフォルダーが無ければ、どこも対象外。
+    assert!(c.watch.folders.is_empty());
+    assert_eq!(
+        resolve(&c, Path::new("/x"), "main").skip_reason,
+        Some(SkipReason::NotWatched)
     );
-    assert_eq!(d.skip_reason, Some(SkipReason::NotEnrolled));
 }
 
 #[test]
@@ -81,10 +116,6 @@ fn rejects_unknown_keys_and_bad_values() {
     assert!(matches!(parse("[defaults]\nzzz = 1"), Loaded::Invalid(_)));
     assert!(matches!(
         parse("[worker]\npermission = \"yolo\""),
-        Loaded::Invalid(_)
-    ));
-    assert!(matches!(
-        parse("[[repository]]\nroot = \"/a\"\nunknown = true"),
         Loaded::Invalid(_)
     ));
     assert!(matches!(parse("this is = not toml ["), Loaded::Invalid(_)));
@@ -107,10 +138,6 @@ fn rejects_unknown_keys_and_bad_values() {
         Loaded::Invalid(_)
     ));
     assert!(matches!(
-        parse("[enrollment]\nowners = [\"acme\"]"),
-        Loaded::Invalid(_)
-    ));
-    assert!(matches!(
         parse("[worker]\nclaude_path = \"relative/claude\""),
         Loaded::Invalid(_)
     ));
@@ -119,58 +146,67 @@ fn rejects_unknown_keys_and_bad_values() {
         parse("[worker]\nmax_budget_usd = 0.0"),
         Loaded::Invalid(_)
     ));
+    // `[watch]` の未知キーも拒否する。
+    assert!(matches!(
+        parse("schema = 4\n[watch]\nbogus = true\n"),
+        Loaded::Invalid(_)
+    ));
 }
 
 #[test]
 fn newer_schema_is_invalid_even_with_unknown_keys() {
-    // schema 3 は現行。未知キーは（schema が同じでも）Invalid だが、理由は schema ではなくキー。
+    // schema 4 は現行。未知キーは（schema が同じでも）Invalid だが、理由は schema ではなくキー。
     assert!(matches!(
-        parse("schema = 3\nfuture_key = true\n"),
+        parse("schema = 4\nfuture_key = true\n"),
         Loaded::Invalid(_)
     ));
-    // schema 4 以上は「新しい schema」として未知キーの有無に関わらず断る。
-    let r = invalid("schema = 4\nfuture_key = true\n");
+    // schema 5 以上は「新しい schema」として未知キーの有無に関わらず断る（旧版が schema 4 を読む場合も同じ）。
+    let r = invalid("schema = 5\nfuture_key = true\n");
     assert!(r.contains("schema"));
-    assert!(invalid("schema = 4\n").contains("schema"));
+    assert!(invalid("schema = 5\n").contains("schema"));
     assert!(invalid("schema = 99\n").contains("schema"));
     assert!(matches!(parse("schema = \"1\""), Loaded::Invalid(_)));
     assert!(matches!(parse("schema = 0"), Loaded::Invalid(_)));
     assert!(matches!(parse("schema = -1"), Loaded::Invalid(_)));
-    // 1・2・3 は読める（1・2 は旧形式）。
-    for n in 1..=3 {
+    // 1〜4 は読める（1〜3 は旧形式）。
+    for n in 1..=4 {
         assert!(matches!(ok(&format!("schema = {n}")), Config { .. }));
     }
 }
 
 #[test]
-fn schema_three_round_trips_and_old_schemas_are_saved_as_three() {
+fn schema_four_round_trips_and_old_schemas_are_saved_as_four() {
     let dir = tmp("schema-roundtrip");
     let file = dir.join("config.toml");
-    // 旧形式（1・2・省略）で読んだ設定も、保存すると常に schema 3。
-    for text in ["schema = 1\n", "schema = 2\n", ""] {
+    // 旧形式（1〜3・省略）で読んだ設定も、保存すると常に schema 4。
+    for text in ["schema = 1\n", "schema = 2\n", "schema = 3\n", ""] {
         let c = ok(text);
-        assert_eq!(c.schema, 3, "{text:?}");
+        assert_eq!(c.schema, 4, "{text:?}");
         save_to(&file, &c).unwrap();
         assert!(
             std::fs::read_to_string(&file)
                 .unwrap()
-                .contains("schema = 3")
+                .contains("schema = 4")
         );
     }
-    // 新機能（kinds・CHANGELOG・追加指示）を使っても schema 3 で書かれ、往復で同じ内容に戻る。
+    // 新機能（kinds・CHANGELOG・追加指示・監視の範囲）を使っても schema 4 で書かれ、往復で同じ内容に戻る。
+    let watch = watch_text(&[abs("w/x")], &[abs("w/x/vendor")], &["main", "release"]);
     for extra in [
-        "[kinds.agents]\nmax_bytes = 20000\n",
-        "[defaults]\ninstructions = \"日本語で書く\"\n",
-        "[defaults]\ndocuments = [\"README.md\", \"CHANGELOG.md\"]\n",
-        "[kinds.architecture]\nguidance = \"構成\"\npaths = [\"docs/ARCHITECTURE.md\"]\n[defaults]\ndocuments = [\"architecture\"]\n",
-        "[[repository]]\nroot = \"/w/x\"\npaused = true\nmigrated_from = \"propose\"\n",
+        "[kinds.agents]\nmax_bytes = 20000\n".to_string(),
+        "[defaults]\ninstructions = \"日本語で書く\"\n".to_string(),
+        "[defaults]\ndocuments = [\"README.md\", \"CHANGELOG.md\"]\n".to_string(),
+        "[kinds.architecture]\nguidance = \"構成\"\npaths = [\"docs/ARCHITECTURE.md\"]\n[defaults]\ndocuments = [\"architecture\"]\n".to_string(),
+        watch,
     ] {
-        let c = v3(extra);
+        let c = v4(&extra);
         save_to(&file, &c).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("schema = 3"), "{text}");
+        assert!(text.contains("schema = 4"), "{text}");
         assert_eq!(load_from(&file), Loaded::Ok(c), "{extra}");
     }
+    // 何も設定していない `[watch]` は書かない。
+    save_to(&file, &Config::default()).unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("watch"));
     // メモリ上の schema が古くても、保存は現行の版で書く。
     let mut c = ok("");
     c.schema = 1;
@@ -178,200 +214,379 @@ fn schema_three_round_trips_and_old_schemas_are_saved_as_three() {
     assert!(
         std::fs::read_to_string(&file)
             .unwrap()
-            .contains("schema = 3")
+            .contains("schema = 4")
     );
 }
 
 #[test]
-fn schema_three_rejects_consent_and_mode_keys() {
-    assert!(matches!(
-        parse(&format!("schema = 3\n{}", consent())),
-        Loaded::Invalid(_)
-    ));
-    assert!(matches!(
-        parse("schema = 3\n[defaults]\nmode = \"push\"\n"),
-        Loaded::Invalid(_)
-    ));
-    assert!(matches!(
-        parse("schema = 3\n[[repository]]\nroot = \"/r\"\nmode = \"push\"\n"),
-        Loaded::Invalid(_)
-    ));
-    // schema 3 は変換の対象ではない。
-    assert_eq!(parse_with_notice("schema = 3\n").1, None);
+fn schema_four_rejects_registrations_consent_and_mode_keys() {
+    for text in [
+        "schema = 4\n[[repository]]\nroot = \"/r\"\n".to_string(),
+        "schema = 4\n[enrollment]\npolicy = \"all\"\n".to_string(),
+        format!("schema = 4\n{}", consent()),
+        "schema = 4\n[defaults]\nmode = \"push\"\n".to_string(),
+        // schema 3 でも同意と mode は未知のキー。
+        format!("schema = 3\n{}", consent()),
+        "schema = 3\n[defaults]\nmode = \"push\"\n".to_string(),
+    ] {
+        assert!(matches!(parse(&text), Loaded::Invalid(_)), "{text}");
+    }
+    // schema 4 は変換の対象ではない。
+    assert_eq!(parse_with_notice("schema = 4\n").1, None);
 }
 
 // ---------------------------------------------------------------------------
-// 旧形式の変換
+// `[watch]` の検証
 // ---------------------------------------------------------------------------
 
-fn repo<'a>(c: &'a Config, root: &str) -> &'a Repository {
-    c.repository.iter().find(|r| r.root == root).unwrap()
+#[test]
+fn watch_accepts_absolute_distinct_paths_and_defaults_the_branches() {
+    let c = v4(&watch_text(&[abs("dev"), abs("work")], &[abs("dev/vendor")], &[]));
+    assert_eq!(c.watch.folders, vec![abs("dev"), abs("work")]);
+    // 省略（空）は main・master。
+    assert!(c.watch.branches.is_empty());
+    assert_eq!(c.watch.effective_branches(), vec!["main", "master"]);
+    let c = v4(&watch_text(&[abs("dev")], &[], &["release"]));
+    assert_eq!(c.watch.effective_branches(), vec!["release"]);
+    // folders が空・省略でも有効（何もしない）。
+    assert!(v4("[watch]\n").watch.folders.is_empty());
 }
 
 #[test]
-fn legacy_push_with_consent_is_kept_as_is() {
+fn watch_rejects_bad_paths_branches_and_counts() {
+    let bad = |folders: &[String], exclude: &[String], branches: &[&str]| {
+        parse(&format!(
+            "schema = 4\n{}",
+            watch_text(folders, exclude, branches)
+        ))
+    };
+    let one = [abs("dev")];
+    // 相対パス・空・空白だけ。
+    for p in ["relative/dir", "", "   ", "./dev"] {
+        let p = [p.to_string()];
+        assert!(matches!(bad(&p, &[], &[]), Loaded::Invalid(_)), "folders {p:?}");
+        assert!(matches!(bad(&one, &p, &[]), Loaded::Invalid(_)), "exclude {p:?}");
+    }
+    // 正規化後の重複（末尾の区切り・Windows は大文字小文字と区切りの違い）。
+    let dup = [abs("dev"), format!("{}{}", abs("dev"), std::path::MAIN_SEPARATOR)];
+    assert!(matches!(bad(&dup, &[], &[]), Loaded::Invalid(_)));
+    assert!(matches!(bad(&one, &dup, &[]), Loaded::Invalid(_)));
+    if cfg!(windows) {
+        let dup = ["C:\\Dev".to_string(), "c:/dev".to_string()];
+        assert!(matches!(bad(&dup, &[], &[]), Loaded::Invalid(_)));
+    } else {
+        // 大文字小文字を区別する OS では別のフォルダー。
+        let two = ["/Dev".to_string(), "/dev".to_string()];
+        assert!(matches!(bad(&two, &[], &[]), Loaded::Ok(_)));
+    }
+    // 空のブランチ名。
+    assert!(matches!(bad(&one, &[], &[""]), Loaded::Invalid(_)));
+    assert!(matches!(bad(&one, &[], &["main", "  "]), Loaded::Invalid(_)));
+    // 最大 64 件（folders・exclude それぞれ）。
+    let many = |n: usize| -> Vec<String> { (0..n).map(|i| abs(&format!("w/d{i}"))).collect() };
+    assert!(matches!(bad(&many(64), &[], &[]), Loaded::Ok(_)));
+    assert!(matches!(bad(&many(65), &[], &[]), Loaded::Invalid(_)));
+    assert!(matches!(bad(&one, &many(64), &[]), Loaded::Ok(_)));
+    assert!(matches!(bad(&one, &many(65), &[]), Loaded::Invalid(_)));
+    // 違反は設定全体の Invalid（理由に項目名が入る）。
+    let reason = invalid(&format!(
+        "schema = 4\n{}",
+        watch_text(&["relative".to_string()], &[], &[])
+    ));
+    assert!(reason.contains("watch.folders"), "{reason}");
+}
+
+// ---------------------------------------------------------------------------
+// 判定（resolve）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn folders_match_themselves_and_their_descendants_by_path_segments() {
+    let c = watching(&["D:/Dev"], &[], &[]);
+    for windows in [true, false] {
+        // 一致と配下。
+        assert_eq!(skip_of(&c, "D:/Dev", "main", windows), None);
+        assert_eq!(skip_of(&c, "D:/Dev/app", "main", windows), None);
+        assert_eq!(skip_of(&c, "D:/Dev/a/b/c", "main", windows), None);
+        // 区切り単位: 名前が前方一致するだけの隣のフォルダーは拾わない。
+        assert_eq!(
+            skip_of(&c, "D:/Dev2", "main", windows),
+            Some(SkipReason::NotWatched)
+        );
+        assert_eq!(
+            skip_of(&c, "D:/Dev2/app", "main", windows),
+            Some(SkipReason::NotWatched)
+        );
+        // 親は監視の対象ではない。
+        assert_eq!(
+            skip_of(&c, "D:/", "main", windows),
+            Some(SkipReason::NotWatched)
+        );
+        assert_eq!(
+            skip_of(&c, "E:/Dev/app", "main", windows),
+            Some(SkipReason::NotWatched)
+        );
+    }
+    // どれか 1 つの配下なら対象。
+    let c = watching(&["D:/Dev", "E:/Work"], &[], &[]);
+    assert_eq!(skip_of(&c, "E:/Work/x", "main", false), None);
+    // folders が空なら何もしない。
+    let c = watching(&[], &[], &[]);
+    assert_eq!(
+        skip_of(&c, "D:/Dev", "main", false),
+        Some(SkipReason::NotWatched)
+    );
+    // ルート自身を指定したときも区切り単位で扱う。
+    let c = watching(&["/"], &[], &[]);
+    assert_eq!(skip_of(&c, "/any/repo", "main", false), None);
+}
+
+#[test]
+fn windows_compares_case_slashes_trailing_separators_and_verbatim_prefix() {
+    let c = watching(&["D:\\Dev\\"], &[], &[]);
+    for root in [
+        "d:\\dev",
+        "D:\\DEV\\App",
+        "D:/Dev/app",
+        "\\\\?\\D:\\Dev\\App",
+        "D:\\Dev\\App\\",
+    ] {
+        assert_eq!(skip_of(&c, root, "main", true), None, "{root}");
+    }
+    assert_eq!(
+        skip_of(&c, "D:\\Dev2", "main", true),
+        Some(SkipReason::NotWatched)
+    );
+    // 他 OS は大文字小文字・バックスラッシュを区別する（末尾の区切りだけ許容）。
+    let c = watching(&["/w/Dev/"], &[], &[]);
+    assert_eq!(skip_of(&c, "/w/Dev/app", "main", false), None);
+    assert_eq!(
+        skip_of(&c, "/w/dev/app", "main", false),
+        Some(SkipReason::NotWatched)
+    );
+}
+
+#[test]
+fn exclude_wins_over_folders_including_itself() {
+    let c = watching(&["D:/Dev"], &["D:/Dev/vendor", "D:/Dev/old"], &[]);
+    for windows in [true, false] {
+        assert_eq!(skip_of(&c, "D:/Dev/app", "main", windows), None);
+        // 除外フォルダー自身とその配下。
+        assert_eq!(
+            skip_of(&c, "D:/Dev/vendor", "main", windows),
+            Some(SkipReason::Excluded)
+        );
+        assert_eq!(
+            skip_of(&c, "D:/Dev/vendor/lib/x", "main", windows),
+            Some(SkipReason::Excluded)
+        );
+        // 名前が前方一致するだけのフォルダーは除外しない。
+        assert_eq!(skip_of(&c, "D:/Dev/vendor2", "main", windows), None);
+        assert_eq!(skip_of(&c, "D:/Dev/older", "main", windows), None);
+    }
+    // 監視するフォルダー自身を除外すれば、全体が対象外（一時停止の代わり）。
+    let c = watching(&["D:/Dev"], &["D:/Dev"], &[]);
+    assert_eq!(
+        skip_of(&c, "D:/Dev/app", "main", true),
+        Some(SkipReason::Excluded)
+    );
+    // Windows は除外の比較も大文字小文字を区別しない。
+    let c = watching(&["D:/Dev"], &["d:\\dev\\VENDOR"], &[]);
+    assert_eq!(
+        skip_of(&c, "D:/Dev/Vendor/x", "main", true),
+        Some(SkipReason::Excluded)
+    );
+}
+
+#[test]
+fn branches_default_to_main_and_master_and_can_be_replaced() {
+    let c = watching(&["D:/Dev"], &[], &[]);
+    assert_eq!(skip_of(&c, "D:/Dev/a", "main", false), None);
+    assert_eq!(skip_of(&c, "D:/Dev/a", "master", false), None);
+    assert_eq!(
+        skip_of(&c, "D:/Dev/a", "develop", false),
+        Some(SkipReason::BranchNotAllowed)
+    );
+    let c = watching(&["D:/Dev"], &[], &["release", "main"]);
+    assert_eq!(skip_of(&c, "D:/Dev/a", "release", false), None);
+    assert_eq!(skip_of(&c, "D:/Dev/a", "main", false), None);
+    assert_eq!(
+        skip_of(&c, "D:/Dev/a", "master", false),
+        Some(SkipReason::BranchNotAllowed)
+    );
+    // 監視外は、ブランチより先に NotWatched。
+    assert_eq!(
+        skip_of(&c, "D:/Other", "feature", false),
+        Some(SkipReason::NotWatched)
+    );
+}
+
+#[test]
+fn decision_carries_defaults_without_per_repository_overrides() {
+    let mut c = watching(&["D:/Dev"], &[], &[]);
+    c.defaults.exclude = vec!["*.secret".into()];
+    c.defaults.documents = vec![Document::Readme];
+    let d = resolve_for_os(&c, Path::new("D:/Dev/a"), "main", false);
+    assert_eq!(d.skip_reason, None);
+    assert_eq!(d.documents, vec![Document::Readme]);
+    let mut want: Vec<String> = DEFAULT_SENSITIVE_PATTERNS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    want.push("*.secret".into());
+    assert_eq!(d.exclude, want);
+    assert_eq!(d.worker, c.worker);
+}
+
+#[test]
+fn canonical_watch_resolves_existing_paths_and_drops_unresolvable_ones() {
+    let base = std::fs::canonicalize(tmp("canonical")).unwrap();
+    let dev = base.join("dev");
+    let repo = dev.join("app");
+    let vendor = dev.join("vendor");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(vendor.join("lib")).unwrap();
+    let missing = base.join("missing");
+    // `..` を含む記述も、実在のフォルダーへ正規化される。
+    let dotted = dev.join("app").join("..");
+    let mut c = Config::default();
+    c.watch.folders = vec![
+        dotted.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ];
+    c.watch.exclude = vec![
+        vendor.to_string_lossy().into_owned(),
+        missing.join("x").to_string_lossy().into_owned(),
+    ];
+    let canonical = c.with_canonical_watch();
+    // 正規化できない監視フォルダーは落ちる（一致なし）。除外は入力のまま残る（落とすと除外が黙って外れる）。
+    assert_eq!(canonical.watch.folders.len(), 1);
+    assert_eq!(canonical.watch.exclude.len(), 2);
+    assert!(
+        canonical
+            .watch
+            .exclude
+            .contains(&missing.join("x").to_string_lossy().into_owned())
+    );
+    let at = |root: &Path| resolve(&canonical, root, "main").skip_reason;
+    assert_eq!(at(&repo), None);
+    assert_eq!(at(&dev), None);
+    assert_eq!(at(&vendor.join("lib")), Some(SkipReason::Excluded));
+    assert_eq!(at(&missing), Some(SkipReason::NotWatched));
+    assert_eq!(at(&base), Some(SkipReason::NotWatched));
+    // 実在しない除外も、入力のまま効く（監視フォルダーが実在のときに除外が外れない）。
+    let mut gone = Config::default();
+    gone.watch.folders = vec![dev.to_string_lossy().into_owned()];
+    gone.watch.exclude = vec![dev.join("gone").to_string_lossy().into_owned()];
+    assert_eq!(
+        resolve(&gone.with_canonical_watch(), &dev.join("gone"), "main").skip_reason,
+        Some(SkipReason::Excluded)
+    );
+    // 元の設定は変えない。
+    assert_eq!(c.watch.folders.len(), 2);
+    // 存在しない監視フォルダーだけなら、何も一致しない。
+    let mut only_missing = Config::default();
+    only_missing.watch.folders = vec![missing.to_string_lossy().into_owned()];
+    assert_eq!(
+        resolve(&only_missing.with_canonical_watch(), &repo, "main").skip_reason,
+        Some(SkipReason::NotWatched)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 旧形式の変換（登録は引き継がない）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn legacy_registrations_are_dropped_and_folders_start_empty() {
+    // 同意あり・push・自動登録 all でも、登録と方針は引き継がない。
     let (c, notice) = legacy(
-        "[defaults]\nmode = \"push\"\n[[repository]]\nroot = \"/a\"\n\
+        "[defaults]\nmode = \"push\"\nexclude = [\"*.secret\"]\ninstructions = \"日本語で書く\"\n\
+         [worker]\neffort = \"high\"\npermission = \"bypass\"\n\
+         [enrollment]\npolicy = \"all\"\nowners = [\"github.com/acme\"]\n\
+         [kinds.agents]\nmax_chars = 5000\n\
+         [[repository]]\nroot = \"/a\"\n\
          [[repository]]\nroot = \"/b\"\nmode = \"push\"\npaused = true\n",
     );
     assert_eq!(
         notice,
         LegacyNotice {
             from_schema: 2,
-            stopped: 0,
-            policy_reset: false
+            stopped: 2,
+            policy_reset: true
         }
     );
-    assert!(!notice.changed_behavior());
-    assert_eq!(c.schema, 3);
-    let a = repo(&c, "/a");
-    assert!(!a.paused && a.migrated_from.is_none());
-    // 一時停止は元の値のまま（移行由来の停止にはしない）。
-    let b = repo(&c, "/b");
-    assert!(b.paused && b.migrated_from.is_none());
-    assert_eq!(
-        resolve_for_os(&c, Path::new("/a"), &[], "main", false).skip_reason,
-        None
-    );
-    assert_eq!(
-        resolve_for_os(&c, Path::new("/b"), &[], "main", false).skip_reason,
-        Some(SkipReason::Paused)
-    );
-}
-
-#[test]
-fn legacy_propose_off_and_unconsented_are_stopped_with_their_origin() {
-    // 既定 propose（mode 省略を含む）・登録ごとの off・登録ごとの push（既定が propose でも push は残る）。
-    let (c, notice) = legacy(
-        "[[repository]]\nroot = \"/default\"\n\
-         [[repository]]\nroot = \"/off\"\nmode = \"off\"\n\
-         [[repository]]\nroot = \"/push\"\nmode = \"push\"\n\
-         [[repository]]\nroot = \"/propose\"\nmode = \"propose\"\n",
-    );
-    assert_eq!(notice.stopped, 3);
     assert!(notice.changed_behavior());
-    let stopped = |root: &str| {
-        let r = repo(&c, root);
-        (r.paused, r.migrated_from)
-    };
-    assert_eq!(stopped("/default"), (true, Some(MigratedFrom::Propose)));
-    assert_eq!(stopped("/off"), (true, Some(MigratedFrom::Off)));
-    assert_eq!(stopped("/push"), (false, None));
-    assert_eq!(stopped("/propose"), (true, Some(MigratedFrom::Propose)));
-    // 移行由来の停止は paused に関係なく Migrated。位置は進める。
-    let skip = resolve_for_os(&c, Path::new("/off"), &[], "main", false)
-        .skip_reason
-        .unwrap();
-    assert_eq!(skip, SkipReason::Migrated);
-    assert!(skip.advances_cursor());
-}
-
-#[test]
-fn legacy_without_consent_or_with_old_consent_version_stops_everything() {
-    // キーの無い手書きの旧ファイル（同意なし）は、push モードでも全登録を止める。
-    for text in [
-        "[defaults]\nmode = \"push\"\n[[repository]]\nroot = \"/a\"\n[[repository]]\nroot = \"/b\"\nmode = \"push\"\n",
-        "[[repository]]\nroot = \"/a\"\n[[repository]]\nroot = \"/b\"\n",
-        // 同意の版が 0 は無効な同意。
-        "[consent]\nversion = 0\naccepted_at = \"x\"\nsource = \"ui\"\n[defaults]\nmode = \"push\"\n[[repository]]\nroot = \"/a\"\n[[repository]]\nroot = \"/b\"\n",
-    ] {
-        let (loaded, notice) = parse_with_notice(text);
-        let Loaded::Ok(c) = loaded else {
-            panic!("Ok を期待: {text}");
-        };
-        let notice = notice.unwrap();
-        assert_eq!(notice.from_schema, 1, "{text}");
-        assert_eq!(notice.stopped, 2, "{text}");
-        for r in &c.repository {
-            assert!(r.paused, "{text}");
-            assert_eq!(r.migrated_from, Some(MigratedFrom::Unconsented), "{text}");
-        }
-    }
-}
-
-#[test]
-fn legacy_policy_is_reset_unless_consented_push_default() {
-    let policy = |text: &str| {
-        let (loaded, notice) = parse_with_notice(text);
-        let Loaded::Ok(c) = loaded else {
-            panic!("Ok を期待: {text}");
-        };
-        (c.enrollment, notice.unwrap().policy_reset)
-    };
-    let enrollment = |policy: &str| {
-        format!("[enrollment]\npolicy = \"{policy}\"\nowners = [\"github.com/acme\"]\n")
-    };
-    // all / remote-owner + propose（既定）→ explicit（owners は保つ）。
-    for p in ["all", "remote-owner"] {
-        let (e, reset) = policy(&format!("schema = 2\n{}\n{}", consent(), enrollment(p)));
-        assert_eq!(e.policy, Policy::Explicit, "{p}");
-        assert_eq!(e.owners, vec!["github.com/acme".to_string()]);
-        assert!(reset);
-        // 同意なしの push 既定も explicit。
-        let (e, reset) = policy(&format!("[defaults]\nmode = \"push\"\n{}", enrollment(p)));
-        assert_eq!(e.policy, Policy::Explicit, "{p}");
-        assert!(reset);
-    }
-    // 同意あり・defaults push はそのまま（既存機能として残す）。
-    for p in ["all", "remote-owner"] {
-        let (e, reset) = policy(&format!(
-            "schema = 2\n{}\n[defaults]\nmode = \"push\"\n{}",
-            consent(),
-            enrollment(p)
-        ));
-        assert_eq!(
-            e.policy,
-            if p == "all" {
-                Policy::All
-            } else {
-                Policy::RemoteOwner
-            }
-        );
-        assert!(!reset);
-    }
-    // 旧利用者の自動移行の設定（同意・push・policy all）は、移行後の形でもそのまま動く。
-    let legacy_all = Config::legacy_all_push();
-    assert_eq!(legacy_all.enrollment.policy, Policy::All);
-    assert_eq!(legacy_all.schema, 3);
+    assert_eq!(c.schema, 4);
+    assert!(c.watch.folders.is_empty() && c.watch.exclude.is_empty());
+    // 登録と無関係な設定は保つ。
+    assert_eq!(c.defaults.exclude, vec!["*.secret".to_string()]);
+    assert_eq!(c.defaults.instructions, "日本語で書く");
+    assert_eq!(c.worker.effort, "high");
+    assert_eq!(c.worker.permission, Permission::Bypass);
+    assert_eq!(c.kinds["agents"].max_chars, Some(5000));
+    // どのリポジトリも対象外。
     assert_eq!(
-        resolve(&legacy_all, Path::new("/r"), &[], "x").skip_reason,
-        None
+        resolve_for_os(&c, Path::new("/a"), "main", false).skip_reason,
+        Some(SkipReason::NotWatched)
     );
 }
 
 #[test]
-fn legacy_with_broken_consent_or_mode_is_invalid() {
-    for text in [
-        // 同意の未知キー・不正な出所・欠けた項目。
-        "[consent]\nversion = 1\naccepted_at = \"x\"\nsource = \"cli\"\nextra = 1\n",
-        "[consent]\nversion = 1\naccepted_at = \"x\"\nsource = \"bogus\"\n",
-        "[consent]\nversion = 1\n",
-        "consent = 1\n",
-        // 不正なモード。
-        "[defaults]\nmode = \"pushh\"\n",
-        "[defaults]\nmode = 1\n",
-        "[[repository]]\nroot = \"/r\"\nmode = \"auto\"\n",
-        // 変換後の設定で出てくるはずのない値は旧形式では書けない。
-        "[[repository]]\nroot = \"/r\"\nmigrated_from = \"off\"\n",
+fn every_old_schema_is_converted_and_only_dropped_content_changes_behavior() {
+    let from = |text: &str| {
+        let (loaded, notice) = parse_with_notice(text);
+        let Loaded::Ok(c) = loaded else {
+            panic!("Ok を期待: {text}");
+        };
+        (c, notice.expect("旧形式として変換される"))
+    };
+    // 登録なし・方針なしは schema の書き換えだけ（利用者へ知らせない）。
+    for (text, schema) in [
+        ("", 1),
+        ("schema = 1\n", 1),
+        ("schema = 2\n", 2),
+        ("schema = 3\n", 3),
     ] {
-        let (loaded, notice) = parse_with_notice(&format!("schema = 2\n{text}"));
-        assert!(matches!(loaded, Loaded::Invalid(_)), "{text}: {loaded:?}");
-        assert_eq!(notice, None, "{text}");
+        let (c, notice) = from(text);
+        assert_eq!(notice.from_schema, schema, "{text:?}");
+        assert!(!notice.changed_behavior(), "{text:?}");
+        assert_eq!(c, Config::default(), "{text:?}");
     }
+    // schema 3 の登録（一時停止・移行由来の停止を含む）と方針は、件数だけ数えて捨てる。
+    let (c, notice) = from(
+        "schema = 3\n[enrollment]\npolicy = \"remote-owner\"\nowners = [\"github.com/acme\"]\n\
+         [[repository]]\nroot = \"/a\"\nremote = \"github.com/me/a\"\nbranches = [\"main\"]\ndocuments = [\"README.md\"]\n\
+         [[repository]]\nroot = \"/b\"\npaused = true\nmigrated_from = \"propose\"\n\
+         [[repository]]\nroot = \"/c\"\nexclude = [\"private/**\"]\n",
+    );
+    assert_eq!(
+        notice,
+        LegacyNotice {
+            from_schema: 3,
+            stopped: 3,
+            policy_reset: true
+        }
+    );
+    assert!(c.watch.folders.is_empty());
+    // explicit の方針は「破棄した方針」に数えない。
+    let (_, notice) = from("schema = 3\n[enrollment]\npolicy = \"explicit\"\n");
+    assert!(!notice.changed_behavior());
+    // 同意なしの旧ファイルも、モードがどうであれ同じ（登録は捨てる）。
+    let (_, notice) = from("[defaults]\nmode = \"push\"\n[[repository]]\nroot = \"/a\"\n");
+    assert_eq!((notice.from_schema, notice.stopped), (1, 1));
 }
 
 #[test]
-fn update_in_always_saves_a_legacy_file_as_schema_three_with_a_backup() {
+fn update_in_always_saves_a_legacy_file_as_schema_four_with_a_backup() {
     let dir = tmp("legacy-save");
     let store = Store::new(dir.join("config.toml"), dir.join("state"));
-    let text = format!(
-        "schema = 1\n{}\n[defaults]\nmode = \"push\"\n[[repository]]\nroot = \"/w/a\"\n",
-        consent()
-    );
-    std::fs::write(&store.config_file, &text).unwrap();
+    let text = "schema = 3\n[defaults]\nexclude = [\"*.secret\"]\n[[repository]]\nroot = \"/w/a\"\n";
+    std::fs::write(&store.config_file, text).unwrap();
     let snapshot = read_at(&store.config_file);
     assert!(matches!(snapshot.loaded, Loaded::Ok(_)));
-    assert_eq!(snapshot.legacy.as_ref().map(|l| l.from_schema), Some(1));
+    assert_eq!(snapshot.legacy.as_ref().map(|l| l.from_schema), Some(3));
+    assert_eq!(snapshot.legacy.as_ref().map(|l| l.stopped), Some(1));
     // 内容が変わらない更新でも、旧形式なら保存する（変換結果を確定させる）。
     let updated = update_in(&store, Some(&snapshot.revision), |_, _| Ok(())).unwrap();
     assert!(updated.saved);
@@ -379,9 +594,9 @@ fn update_in_always_saves_a_legacy_file_as_schema_three_with_a_backup() {
     let backup = updated.backup.expect("変更前の内容を退避する");
     assert_eq!(std::fs::read_to_string(backup).unwrap(), text);
     let saved = std::fs::read_to_string(&store.config_file).unwrap();
-    assert!(saved.contains("schema = 3"), "{saved}");
+    assert!(saved.contains("schema = 4"), "{saved}");
     assert!(
-        !saved.contains("consent") && !saved.lines().any(|l| l.starts_with("mode ")),
+        saved.contains("*.secret") && !saved.contains("repository"),
         "{saved}"
     );
     let after = read_at(&store.config_file);
@@ -394,7 +609,7 @@ fn update_in_always_saves_a_legacy_file_as_schema_three_with_a_backup() {
     // 版が違えば衝突として何も書かない。
     let other = tmp("legacy-conflict");
     let store2 = Store::new(other.join("config.toml"), other.join("state"));
-    std::fs::write(&store2.config_file, &text).unwrap();
+    std::fs::write(&store2.config_file, text).unwrap();
     let before = std::fs::read(&store2.config_file).unwrap();
     assert!(matches!(
         update_in(&store2, Some(&Revision::missing()), |_, _| Ok(())),
@@ -422,9 +637,8 @@ fn history_entries_in_the_old_format_are_converted_when_read() {
     let Loaded::Ok(c) = loaded else {
         panic!("Ok を期待");
     };
-    let r = &c.repository[0];
-    assert!(r.paused);
-    assert_eq!(r.migrated_from, Some(MigratedFrom::Propose));
+    // 履歴を読んでも登録は復元されない。
+    assert!(c.watch.folders.is_empty());
 }
 
 #[test]
@@ -473,147 +687,6 @@ fn normalize_remote_forms() {
         owner_of("github.com/acme/repo").as_deref(),
         Some("github.com/acme")
     );
-}
-
-#[test]
-fn owners_match_all_push_urls() {
-    let c = v3("[enrollment]\npolicy = \"remote-owner\"\nowners = [\"GitHub.com/Acme\"]\n");
-    let root = Path::new("/w/r");
-    let go = |u: &[&str]| resolve(&c, root, &urls(u), "main");
-    assert_eq!(go(&["git@github.com:acme/r.git"]).skip_reason, None);
-    assert_eq!(
-        go(&[
-            "https://github.com/acme/r",
-            "ssh://git@github.com/ACME/mirror"
-        ])
-        .skip_reason,
-        None
-    );
-    // 1 つでも別 owner / 別 host / 解釈不能なら対象外。
-    assert_eq!(
-        go(&["https://github.com/acme/r", "https://github.com/evil/r"]).skip_reason,
-        Some(SkipReason::NotEnrolled)
-    );
-    assert_eq!(
-        go(&["https://gitlab.com/acme/r"]).skip_reason,
-        Some(SkipReason::NotEnrolled)
-    );
-    assert_eq!(
-        go(&["https://github.com/acme/r", "garbage"]).skip_reason,
-        Some(SkipReason::NotEnrolled)
-    );
-    assert_eq!(go(&[]).skip_reason, Some(SkipReason::NotEnrolled));
-}
-
-#[test]
-fn policy_explicit_and_all() {
-    let explicit = v3("");
-    let u = urls(&["https://github.com/a/b"]);
-    assert_eq!(
-        resolve(&explicit, Path::new("/r"), &u, "main").skip_reason,
-        Some(SkipReason::NotEnrolled)
-    );
-    let all = v3("[enrollment]\npolicy = \"all\"\n");
-    let d = resolve(&all, Path::new("/r"), &[], "anything");
-    assert_eq!(d.skip_reason, None);
-    let legacy = Config::legacy_all_push();
-    assert_eq!(legacy.enrollment.policy, Policy::All);
-    assert_eq!(legacy.worker.permission, Permission::Bypass);
-    assert_eq!(legacy.defaults.documents.len(), 3);
-    assert_eq!(
-        resolve(&legacy, Path::new("/r"), &[], "x").skip_reason,
-        None
-    );
-    // 往復しても同一。
-    let dir = tmp("legacy");
-    let file = dir.join("config.toml");
-    save_to(&file, &legacy).unwrap();
-    assert_eq!(load_from(&file), Loaded::Ok(legacy));
-}
-
-#[test]
-fn registered_repository_settings_and_priority() {
-    let c = v3("[defaults]\nexclude = [\"*.secret\"]\n\
-         [[repository]]\nroot = \"/w/foo\"\nremote = \"github.com/me/foo\"\n\
-         branches = [\"main\"]\ndocuments = [\"README.md\"]\nexclude = [\"private/**\", \"*.secret\"]\n\
-         [[repository]]\nroot = \"/w/bar\"\n");
-    let u = urls(&["git@github.com:Me/Foo.git"]);
-    let d = resolve_for_os(&c, Path::new("/w/foo"), &u, "main", false);
-    assert_eq!(d.skip_reason, None);
-    assert_eq!(d.documents, vec![Document::Readme]); // repository が defaults に優先
-    // 既定の機密パターン + defaults + repo、重複は 1 つ。
-    let mut want: Vec<String> = DEFAULT_SENSITIVE_PATTERNS
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    want.push("*.secret".into());
-    want.push("private/**".into());
-    assert_eq!(d.exclude, want);
-    // 未指定項目は defaults を使う。
-    let d = resolve_for_os(&c, Path::new("/w/bar"), &[], "dev", false);
-    assert_eq!(d.skip_reason, None);
-    assert_eq!(d.documents, Document::ALL.to_vec());
-}
-
-#[test]
-fn skip_reasons_and_cursor_attributes() {
-    let c = v3(
-        "[[repository]]\nroot = \"/w/a\"\nremote = \"github.com/me/a\"\nbranches = [\"main\"]\n\
-         [[repository]]\nroot = \"/w/paused\"\npaused = true\n\
-         [[repository]]\nroot = \"/w/migrated\"\nmigrated_from = \"off\"\n\
-         [[repository]]\nroot = \"/w/both\"\npaused = true\nmigrated_from = \"unconsented\"\n",
-    );
-    let u = urls(&["https://github.com/me/a"]);
-    let run = |root: &str, u: &[String], b: &str| resolve_for_os(&c, Path::new(root), u, b, false);
-    assert_eq!(run("/w/a", &u, "main").skip_reason, None);
-    let mismatch = run("/w/a", &urls(&["https://github.com/other/a"]), "main");
-    assert_eq!(mismatch.skip_reason, Some(SkipReason::RemoteMismatch));
-    let branch = run("/w/a", &u, "feature").skip_reason.unwrap();
-    assert_eq!(branch, SkipReason::BranchNotAllowed);
-    let paused = run("/w/paused", &[], "main").skip_reason.unwrap();
-    // migrated_from があれば paused に関係なく Migrated。
-    let migrated = run("/w/migrated", &[], "main").skip_reason.unwrap();
-    let both = run("/w/both", &[], "main").skip_reason.unwrap();
-    let not_enrolled = run("/w/unknown", &[], "main").skip_reason.unwrap();
-    assert_eq!(
-        (paused, migrated, both, not_enrolled),
-        (
-            SkipReason::Paused,
-            SkipReason::Migrated,
-            SkipReason::Migrated,
-            SkipReason::NotEnrolled
-        )
-    );
-    // カーソルを進めるのは paused と migrated だけ。
-    assert!(paused.advances_cursor());
-    assert!(migrated.advances_cursor());
-    assert!(!SkipReason::RemoteMismatch.advances_cursor());
-    assert!(!SkipReason::BranchNotAllowed.advances_cursor());
-    assert!(!not_enrolled.advances_cursor());
-    // 登録の「有効」判定。
-    assert!(repo(&c, "/w/a").is_active());
-    assert!(!repo(&c, "/w/paused").is_active());
-    assert!(!repo(&c, "/w/migrated").is_active());
-}
-
-#[test]
-fn root_matching_normcase() {
-    let c = v3("[[repository]]\nroot = \"D:/Dev/Foo\"\n");
-    let hit = |root: &str, windows: bool| {
-        resolve_for_os(&c, Path::new(root), &[], "main", windows)
-            .skip_reason
-            .is_none()
-    };
-    // Windows は大文字小文字・スラッシュ・末尾区切り・\\?\ 接頭辞の差を吸収。
-    assert!(hit("d:\\dev\\foo", true));
-    assert!(hit("D:\\Dev\\Foo\\", true));
-    assert!(hit("\\\\?\\D:\\DEV\\FOO", true));
-    assert!(!hit("D:\\Dev\\Foo2", true));
-    // 他 OS は厳密（末尾スラッシュのみ許容）。
-    assert!(hit("D:/Dev/Foo", false));
-    assert!(hit("D:/Dev/Foo/", false));
-    assert!(!hit("d:/dev/foo", false));
-    assert!(!hit("D:\\Dev\\Foo", false));
 }
 
 #[test]
@@ -678,9 +751,7 @@ fn load_states_and_atomic_save() {
     let file = dir.join("sub").join("config.toml");
     assert_eq!(load_from(&file), Loaded::Missing);
 
-    let mut c = v3(
-        "[[repository]]\nroot = \"/w/x\"\nremote = \"git@github.com:me/x.git\"\nbranches = [\"main\"]\n",
-    );
+    let mut c = v4(&watch_text(&[abs("w/x")], &[], &["main"]));
     c.defaults.exclude = vec!["a/**".into()];
     save_to(&file, &c).unwrap();
     assert_eq!(load_from(&file), Loaded::Ok(c.clone()));
@@ -695,6 +766,10 @@ fn load_states_and_atomic_save() {
     let before = std::fs::read(&file).unwrap();
     let mut bad = c.clone();
     bad.worker.timeout_secs = 5;
+    assert!(save_to(&file, &bad).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let mut bad = c.clone();
+    bad.watch.folders = vec!["relative".into()];
     assert!(save_to(&file, &bad).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), before);
 
@@ -722,17 +797,12 @@ fn exclude_patterns_that_could_break_permission_rules_are_invalid() {
         "  ",
         "x) Edit(**",
     ] {
-        for table in ["defaults", "repository"] {
-            let text = match table {
-                "defaults" => format!("[defaults]\nexclude = [\"{bad}\"]\n"),
-                _ => format!("[[repository]]\nroot = \"D:/x\"\nexclude = [\"{bad}\"]\n"),
-            };
-            let r = parse(&format!("schema = 3\n{text}"));
-            assert!(matches!(r, Loaded::Invalid(_)), "{table} {bad:?}: {r:?}");
-        }
+        let text = format!("schema = 4\n[defaults]\nexclude = [\"{bad}\"]\n");
+        let r = parse(&text);
+        assert!(matches!(r, Loaded::Invalid(_)), "{bad:?}: {r:?}");
     }
     // 通常のグロブは受理される。
     let text =
-        "schema = 3\n[defaults]\nexclude = [\"private/**\", \"*.secret\", \"a[0-9]?.txt\"]\n";
+        "schema = 4\n[defaults]\nexclude = [\"private/**\", \"*.secret\", \"a[0-9]?.txt\"]\n";
     assert!(matches!(parse(text), Loaded::Ok(_)));
 }

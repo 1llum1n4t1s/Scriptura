@@ -1,12 +1,13 @@
 # Repository guidance
 
-Scriptura は、利用者が登録したリポジトリへの push 後に `AGENTS.md` / `DESIGN.md` / `README.md`（オプトインで `CHANGELOG.md` とカスタム種類）を保守する単独アプリです。既定は安全側に倒します。
+Scriptura は、利用者が指定した監視フォルダーの配下のリポジトリへの push 後に `AGENTS.md` / `DESIGN.md` / `README.md`（オプトインで `CHANGELOG.md` とカスタム種類）を保守する単独アプリです。既定は安全側に倒します。
 
 ## 全作業に共通の規則
 
 - 実装は Rust です。OS 連携の `windows-sys` 以外の依存を増やさず、Node.js・Python に戻しません。
 - 設定は利用者側の `config.toml` と、同じフォルダーの `templates/` だけから読みます。リポジトリ内のファイルで有効化・設定しません。
-- 未登録・壊れた設定・範囲外の値などは「何もしない」とし、設定の書き込みは `ops` / `config::update_in` だけを通します。schema は 3、状態 DB の版は 1 のままです（詳細は [設定と保守の契約](docs/agents/settings-and-maintenance-contracts.md)）。
+- 監視範囲（`[watch]` の `folders`・`exclude`・`branches`）の外・壊れた設定・範囲外の値などは「何もしない」とし、設定の書き込みは `ops` / `config::update_in` だけを通します。リポジトリの登録（enable / disable）はありません。schema は 4、状態 DB の版は 1 のままです（詳細は [設定と保守の契約](docs/agents/settings-and-maintenance-contracts.md)）。
+- 範囲が広がる操作は、poll ロックの下で拡大の記録（`poll_metadata.watch_expansions`・`watch_seen`）を残してから保存し、hook は拡大前に範囲外だった push だけを見送る（`Watch::skip_reason`）。保守の実行中は範囲を広げる操作を `maint.busy` で断る。`resume` は親フォルダーの除外の配下を断り、`run-now` はサブモジュールを断る（[監視フォルダー](docs/design/watch-folders.md)）。
 - 種類の検査（上限・必須見出し・AGENTS の構造・CHANGELOG の不変）は、権限モードに関係なく Rust が行います。
 - 秘密値を保存・ログ・コミット・CLI 出力に書きません。worker へはホスト由来の中継設定を除いた環境変数だけを渡します（`maintenance::scrub_host_env`）。テストは `SCRIPTURA_*` などで隔離し、実環境の設定と状態に触れません。
 - 人が読む文言は辞書（`src/locales/*.json`）のキーで参照します。文言を足したら 9 言語の辞書と `tests/localization.rs` を更新します。worker のプロンプトとプラグインの SKILL.md は英語に固定します。
@@ -20,6 +21,7 @@ Scriptura は、利用者が登録したリポジトリへの push 後に `AGENT
 
 - モジュールの構成と責務（`src/`・`plugins/`・`xtask/`）: `docs/agents/modules-and-responsibilities.md`
 - 設定の書き込み・schema・保守の検査・CHANGELOG・保守履歴: `docs/agents/settings-and-maintenance-contracts.md`
+- 監視フォルダー（`[watch]`）の判定・範囲拡大の記録・旧形式の移行・廃止した機能: `docs/design/watch-folders.md`
 - 分割先（`split_dir`）と `allow_split`: `docs/agents/split-dir-contract.md`
 - `allow_split` が OFF のときの統合: `docs/agents/split-merge-contract.md`
 - 分割先の案内の検査（`check_split_links`）: `docs/agents/split-link-check.md`

@@ -9,7 +9,7 @@
 #![cfg(feature = "test-support")]
 mod common;
 use common::Scratch;
-use scriptura::config::{self, Config, Loaded, MigratedFrom};
+use scriptura::config::{self, Config, Loaded};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -212,15 +212,23 @@ impl Fx {
         self.exec(args, &[], None, None)
     }
 
-    /// 既定のリポジトリで enable を実行する（JSON 出力）。
-    fn enable(&self, extra: &[&str]) -> Out {
-        self.enable_repo(&self.repo, extra)
+    /// 既定のリポジトリを監視フォルダーに足す（JSON 出力）。
+    fn watch_repo(&self) -> Out {
+        self.watch_add(&self.repo)
     }
 
-    fn enable_repo(&self, repo: &Path, extra: &[&str]) -> Out {
-        let mut args = vec!["enable", "--repo", repo.to_str().unwrap(), "--json"];
-        args.extend_from_slice(extra);
-        self.run(&args)
+    fn watch_add(&self, folder: &Path) -> Out {
+        self.run(&["watch", "add", "--path", folder.to_str().unwrap(), "--json"])
+    }
+
+    /// 設定の対象の文書（`defaults.documents`）を置き換える。設定が無ければ作る。
+    fn set_documents(&self, documents: Vec<config::Document>) {
+        let mut config = match config::load_from(&self.config_path()) {
+            Loaded::Ok(c) => c,
+            _ => Config::default(),
+        };
+        config.defaults.documents = documents;
+        config::save_to(&self.config_path(), &config).unwrap();
     }
 
     fn config(&self) -> Config {
@@ -286,36 +294,38 @@ fn item<'a>(report: &'a Value, id: &str) -> &'a Value {
 }
 
 // ---------------------------------------------------------------------------
-// enable
+// 廃止したコマンド（enable / disable / review / apply / discard）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn removed_enable_options_and_commands_are_refused_with_a_dedicated_error() {
+fn removed_registration_commands_are_refused_with_a_dedicated_error() {
     let fx = Fx::new();
     let repo = fx.repo.to_str().unwrap();
-    // 廃止した --mode と --accept-consent は、値の有無に関わらず専用のエラーで拒否し、何も書かない。
-    for extra in [
-        vec!["--mode", "push"],
-        vec!["--mode=propose"],
-        vec!["--accept-consent", "1"],
-        vec!["--accept-consent=1"],
-    ] {
-        let mut args = vec!["enable", "--repo", repo, "--json"];
-        args.extend(extra.iter());
-        let out = fx.run(&args);
-        assert_eq!(out.code, 1, "{extra:?}");
-        let message = out.json()["error"].as_str().unwrap().to_string();
-        assert!(
-            message.contains("廃止")
-                && message.contains(extra[0].trim_start_matches("--").split('=').next().unwrap()),
-            "{message}"
-        );
-        assert!(!message.contains("不明なオプション"), "{message}");
+    // enable / disable は引数の有無・廃止済みのオプションの有無に関わらず専用のエラーで拒否し、何も書かない。
+    for command in ["enable", "disable"] {
+        for extra in [
+            vec![],
+            vec!["--repo", repo],
+            vec!["--mode", "push"],
+            vec!["--accept-consent=1"],
+            vec!["--bogus", "x"],
+        ] {
+            let mut args = vec![command, "--json"];
+            args.extend(extra.iter());
+            let out = fx.run(&args);
+            assert_eq!(out.code, 1, "{command} {extra:?}");
+            let message = out.json()["error"].as_str().unwrap().to_string();
+            assert!(
+                message.contains("廃止")
+                    && message.contains(command)
+                    && message.contains("scriptura watch add"),
+                "{message}"
+            );
+            assert!(!message.contains("不明なオプション"), "{message}");
+        }
     }
-    assert!(!fx.config_path().exists());
-    assert!(!fx.state_db().exists());
     // --json なしは標準エラーへ出す。
-    let out = fx.run(&["enable", "--repo", repo, "--mode", "push"]);
+    let out = fx.run(&["enable", "--repo", repo]);
     assert_eq!(out.code, 1);
     assert!(out.stdout.is_empty() && out.stderr.contains("廃止"));
     // review / apply / discard は専用のエラー（引数があっても同じ）。残ったパッチは git apply へ案内する。
@@ -335,8 +345,9 @@ fn removed_enable_options_and_commands_are_refused_with_a_dedicated_error() {
         }
     }
     assert!(!fx.config_path().exists());
+    assert!(!fx.state_db().exists());
     // 通常の未知のオプションは従来どおりのエラー。
-    let out = fx.run(&["enable", "--repo", repo, "--bogus", "x", "--json"]);
+    let out = fx.run(&["watch", "add", "--bogus", "x", "--json"]);
     assert!(
         out.json()["error"]
             .as_str()
@@ -345,148 +356,257 @@ fn removed_enable_options_and_commands_are_refused_with_a_dedicated_error() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// watch
+// ---------------------------------------------------------------------------
+
+/// 状態 DB に記録された「監視の範囲が広がった時刻」。記録が無ければ None（状態 DB は作らない）。
+fn expanded_at(fx: &Fx) -> Option<f64> {
+    if !fx.state_db().exists() {
+        return None;
+    }
+    let db = rusqlite::Connection::open(fx.state_db()).ok()?;
+    db.query_row(
+        "SELECT CAST(value AS REAL) FROM poll_metadata WHERE name='watch_expanded_at'",
+        [],
+        |r| r.get::<_, f64>(0),
+    )
+    .ok()
+}
+
 #[test]
-fn enable_registers_push_on_the_current_branch_and_creates_a_safe_config() {
+fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
     let fx = Fx::new();
-    let out = fx.enable(&[]);
+    assert!(expanded_at(&fx).is_none());
+    let out = fx.watch_repo();
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let v = out.json();
     assert_eq!(v["ok"], true);
-    // mode・同意は出力に無い。
-    assert!(
-        v.get("mode").is_none() && v.get("consentVersion").is_none(),
-        "{v}"
-    );
-    assert_eq!(v["paused"], false);
-    assert_eq!(v["migratedFrom"], Value::Null);
-    // 既定のブランチは現在のブランチだけ。
-    assert_eq!(v["branches"], json!(["main"]));
-    assert_eq!(
-        v["documents"],
-        json!(["AGENTS.md", "DESIGN.md", "README.md"])
-    );
-    assert_eq!(v["baseline"], true);
-    assert!(same_path(v["root"].as_str().unwrap(), &fx.repo));
+    assert_eq!(v["action"], "add");
+    assert_eq!(v["changed"], true);
+    assert!(same_path(v["path"].as_str().unwrap(), &fx.repo));
     assert!(same_path(
         v["configPath"].as_str().unwrap(),
         fx.config_path()
     ));
+    // 既定のブランチは main・master（設定の値は空のまま）。
+    assert_eq!(v["watch"]["folders"].as_array().unwrap().len(), 1);
+    assert!(same_path(
+        v["watch"]["folders"][0].as_str().unwrap(),
+        &fx.repo
+    ));
+    assert_eq!(v["watch"]["exclude"], json!([]));
+    assert_eq!(v["watch"]["branches"], json!([]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "master"]));
     let config = fx.config();
-    assert_eq!(config.enrollment.policy, config::Policy::Explicit);
-    assert_eq!(config.schema, 3);
+    assert_eq!(config.schema, 4);
     assert!(
         fs::read_to_string(fx.config_path())
             .unwrap()
-            .contains("schema = 3")
+            .contains("schema = 4")
     );
-    assert_eq!(config.repository.len(), 1);
-    assert_eq!(config.repository[0].branches, vec!["main".to_string()]);
-    // 人が読む形式にも mode は出ない。
-    let human = fx.run(&["enable", "--repo", fx.repo.to_str().unwrap()]);
+    assert_eq!(config.watch.folders.len(), 1);
+    // 範囲が広がったので、状態 DB に時刻が記録される。
+    let first = expanded_at(&fx).expect("範囲の拡大が記録されていません");
+    assert!(first > 0.0);
+    // 同じフォルダーの再追加は変更なし（保存も記録もしない）。人が読む形式にも「変更なし」が出る。
+    let again = fx.watch_repo().json();
+    assert_eq!(again["changed"], false);
+    assert_eq!(fx.config().watch.folders.len(), 1);
+    assert_eq!(expanded_at(&fx), Some(first));
+    let human = fx.run(&["watch", "add", "--path", fx.repo.to_str().unwrap()]);
     assert_eq!(human.code, 0, "{}", human.stderr);
     assert!(
-        human.stdout.contains("ブランチ") && !human.stdout.contains("モード"),
+        human.stdout.contains("監視フォルダーを追加しました")
+            && human.stdout.contains("変更なし")
+            && human.stdout.contains("監視フォルダー:")
+            && human.stdout.contains("対象ブランチ:"),
         "{}",
         human.stdout
     );
-    // 明示したブランチはそのまま使う。
-    let v = fx.enable(&["--branches", "main, release/1"]).json();
-    assert_eq!(v["branches"], json!(["main", "release/1"]));
-    assert_eq!(fx.enable(&["--branches", ","]).code, 1);
-    // サブフォルダーを指定しても Git ルートへ正規化される。
-    fs::create_dir_all(fx.repo.join("sub")).unwrap();
-    let out = fx.enable_repo(&fx.repo.join("sub"), &[]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(fx.config().repository.len(), 1);
-}
-
-#[test]
-fn enable_keeps_other_registrations_and_settings_and_leaves_no_temp_files() {
-    let fx = Fx::new();
-    let other = fx.base.join("other-repo");
-    let mut seed = Config::default();
-    seed.worker.timeout_secs = 300;
-    seed.defaults.exclude = vec!["private/**".into()];
-    seed.repository.push(config::Repository {
-        root: other.to_string_lossy().into_owned(),
-        remote: None,
-        branches: vec!["release".into()],
-        documents: None,
-        exclude: vec![],
-        paused: true,
-        migrated_from: None,
-    });
-    config::save_to(&fx.config_path(), &seed).unwrap();
-    let out = fx.enable(&["--documents", "README.md,agents.md"]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    let config = fx.config();
-    assert_eq!(config.worker.timeout_secs, 300);
-    assert_eq!(config.defaults.exclude, vec!["private/**".to_string()]);
-    assert_eq!(config.repository.len(), 2);
-    assert_eq!(config.repository[0].root, other.to_string_lossy());
-    assert!(config.repository[0].paused);
-    assert_eq!(config.repository[0].branches, vec!["release".to_string()]);
-    assert_eq!(
-        config.repository[1].documents,
-        Some(vec![config::Document::Readme, config::Document::Agents])
+    // 相対パスは cwd からの絶対パスとして扱い、同じフォルダーなら重複しない。
+    let out = fx.exec(
+        &["watch", "add", "--path", ".", "--json"],
+        &[],
+        None,
+        Some(&fx.repo),
     );
-    // 再実行は同じ登録を更新する（重複しない）。一時ファイルも残らない。
-    assert_eq!(fx.enable(&["--branches", "release"]).code, 0);
-    let config = fx.config();
-    assert_eq!(config.repository.len(), 2);
-    assert_eq!(config.repository[1].branches, vec!["release".to_string()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.json()["changed"], false);
+    // 別のフォルダー（Git リポジトリでなくてもよい）は足される。一時ファイルは残らない。
+    let other = fx.base.join("other-folder");
+    fs::create_dir_all(&other).unwrap();
+    let v = fx.watch_add(&other).json();
+    assert_eq!(v["changed"], true);
+    assert_eq!(fx.config().watch.folders.len(), 2);
+    assert!(expanded_at(&fx).unwrap() >= first);
     let leftovers: Vec<_> = fs::read_dir(&fx.base)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    // 未対応の文書名・設定に定義の無いカスタム種類は拒否する（設定は書き換えない）。
-    let before = fs::read_to_string(&fx.config_path()).unwrap();
-    for name in ["FOO.md", "architecture"] {
-        let out = fx.enable(&["--documents", name]);
-        assert_eq!(out.code, 1, "{name}");
-        assert!(
-            out.json()["error"].as_str().unwrap().contains(name),
-            "{name}"
-        );
-    }
-    assert_eq!(fs::read_to_string(&fx.config_path()).unwrap(), before);
-    // CHANGELOG.md は組み込みの種類として受け付ける（大文字小文字は区別しない）。
-    let out = fx.enable(&["--documents", "readme.md,Changelog.md"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(
-        out.json()["documents"],
-        json!(["README.md", "CHANGELOG.md"])
-    );
-    assert_eq!(
-        fx.config().repository[1].documents,
-        Some(vec![config::Document::Readme, config::Document::Changelog])
-    );
+}
+
+#[test]
+fn invalid_watch_requests_are_refused_without_creating_anything() {
+    let fx = Fx::new();
+    // 存在しないフォルダー・ファイルは追加できない。
+    let missing = fx.base.join("nowhere");
+    let out = fx.watch_add(&missing);
+    assert_eq!(out.code, 1);
     assert!(
-        fs::read_to_string(&fx.config_path())
+        out.json()["error"]
+            .as_str()
             .unwrap()
-            .contains("schema = 3")
+            .contains("フォルダーが存在しない")
+    );
+    let out = fx.watch_add(&fx.repo.join("source.txt"));
+    assert_eq!(out.code, 1);
+    // --path が無い・未知の操作は使い方を示す。
+    let out = fx.run(&["watch", "add", "--json"]);
+    assert_eq!(out.code, 1);
+    assert!(out.json()["error"].as_str().unwrap().contains("--path"));
+    for words in [vec!["watch", "--json"], vec!["watch", "bogus", "--json"]] {
+        let out = fx.run(&words);
+        assert_eq!(out.code, 1, "{words:?}");
+        assert!(out.json()["error"].as_str().unwrap().contains("使い方"));
+    }
+    let out = fx.run(&["watch", "branches", "set", ",", "--json"]);
+    assert_eq!(out.code, 1);
+    // 設定が無いとき、変化のない編集は設定も状態も作らない。
+    let repo = fx.repo.to_str().unwrap();
+    for words in [
+        vec!["watch", "remove", "--path", repo, "--json"],
+        vec!["watch", "exclude", "remove", "--path", repo, "--json"],
+        vec!["watch", "list", "--json"],
+    ] {
+        let out = fx.run(&words);
+        assert_eq!(out.code, 0, "{words:?}: {}", out.stderr);
+    }
+    assert!(!fx.config_path().exists(), "設定を作ってはいけない");
+    assert!(!fx.state_db().exists(), "状態 DB を作ってはいけない");
+}
+
+#[test]
+fn watch_list_remove_and_exclude_update_the_scope() {
+    let fx = Fx::new();
+    let repo = fx.repo.to_str().unwrap();
+    let v = fx.run(&["watch", "list", "--json"]).json();
+    assert_eq!(v["action"], "list");
+    assert_eq!(v["watch"]["folders"], json!([]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "master"]));
+    assert_eq!(fx.watch_repo().code, 0);
+    let human = fx.run(&["watch", "list"]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.contains("監視フォルダー:") && human.stdout.contains("repo"),
+        "{}",
+        human.stdout
+    );
+    // 対象外の追加は範囲を狭めるだけなので、記録は更新しない。重複は足さない。
+    let before = expanded_at(&fx).unwrap();
+    let v = fx
+        .run(&["watch", "exclude", "add", "--path", repo, "--json"])
+        .json();
+    assert_eq!(v["action"], "exclude-add");
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["watch"]["exclude"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fx.run(&["watch", "exclude", "add", "--path", repo, "--json"])
+            .json()["changed"],
+        false
+    );
+    assert_eq!(expanded_at(&fx), Some(before));
+    // 対象外の解除は範囲が広がるので、記録を更新する。
+    let v = fx
+        .run(&["watch", "exclude", "remove", "--path", repo, "--json"])
+        .json();
+    assert_eq!(v["action"], "exclude-remove");
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["watch"]["exclude"], json!([]));
+    assert!(expanded_at(&fx).unwrap() > before);
+    // フォルダーを外す。外しても設定は schema 4 のまま残り、再度外すと変更なし。
+    let kept = expanded_at(&fx);
+    let v = fx
+        .run(&["watch", "remove", "--path", repo, "--json"])
+        .json();
+    assert_eq!(v["action"], "remove");
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["watch"]["folders"], json!([]));
+    assert!(fx.config().watch.folders.is_empty());
+    assert_eq!(fx.config().schema, 4);
+    assert_eq!(expanded_at(&fx), kept);
+    assert_eq!(
+        fx.run(&["watch", "remove", "--path", repo, "--json"])
+            .json()["changed"],
+        false
     );
 }
 
 #[test]
-fn enable_records_history_and_restarts_a_registration_stopped_by_the_migration() {
-    // 旧形式（同意なし・propose）の設定は、enable で読まれるときに変換され、止めた登録は enable が解除する。
+fn watch_branches_set_and_reset_change_the_target_branches() {
+    let fx = Fx::new();
+    assert_eq!(fx.watch_repo().code, 0);
+    let first = expanded_at(&fx).unwrap();
+    // 空白区切りもカンマ区切りも受け付け、重複は除く。ブランチが増えるので範囲拡大を記録する。
+    let v = fx
+        .run(&["watch", "branches", "set", "main,", "release/1", "main", "--json"])
+        .json();
+    assert_eq!(v["action"], "branches");
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["watch"]["branches"], json!(["main", "release/1"]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "release/1"]));
+    assert_eq!(fx.config().watch.branches, ["main", "release/1"]);
+    let second = expanded_at(&fx).unwrap();
+    assert!(second > first);
+    // 同じ値は変更なし。ブランチを減らすだけなら記録を更新しない。
+    let same = fx.run(&["watch", "branches", "set", "main", "release/1", "--json"]);
+    assert_eq!(same.json()["changed"], false);
+    let v = fx
+        .run(&["watch", "branches", "set", "main", "--json"])
+        .json();
+    assert_eq!(v["changed"], true);
+    assert_eq!(expanded_at(&fx), Some(second));
+    // reset は既定（main・master）へ戻す。master が増えるので記録を更新する。
+    let v = fx.run(&["watch", "branches", "reset", "--json"]).json();
+    assert_eq!(v["watch"]["branches"], json!([]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "master"]));
+    assert!(expanded_at(&fx).unwrap() > second);
+    let human = fx.run(&["watch", "branches", "set", "main"]);
+    assert!(
+        human.stdout.contains("対象ブランチを更新しました") && human.stdout.contains("main"),
+        "{}",
+        human.stdout
+    );
+}
+
+#[test]
+fn legacy_config_is_read_without_rewriting_and_saved_as_schema_4_on_change() {
+    // 旧形式の設定は読み込み時に変換して扱う（リポジトリの登録は引き継がない）。読むだけの操作は書き換えない。
     let fx = Fx::new();
     let repo = fx.repo.to_string_lossy().replace('\\', "/");
     let old = format!("[defaults]\nmode = \"propose\"\n[[repository]]\nroot = \"{repo}\"\n");
     fs::write(fx.config_path(), &old).unwrap();
-    let out = fx.enable(&[]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.json()["created"], false);
-    assert_eq!(out.json()["migratedFrom"], Value::Null);
+    let before = fs::read(fx.config_path()).unwrap();
+    let v = fx.run(&["status", "--json"]).json();
+    assert_eq!(v["legacy"]["fromSchema"], 1);
+    assert_eq!(v["legacy"]["stopped"], 1);
+    assert_eq!(v["watch"]["folders"], json!([]));
+    let human = fx.run(&["status"]).stdout;
+    assert!(human.contains("旧形式"), "{human}");
+    let listed = fx.run(&["watch", "list", "--json"]).json();
+    assert_eq!(listed["watch"]["folders"], json!([]));
+    assert_eq!(fs::read(fx.config_path()).unwrap(), before);
+    // 設定を変える操作で schema 4 として保存される。直前の内容は変更履歴へ退避される。
+    let first = fx.watch_repo();
+    assert_eq!(first.code, 0);
+    // 登録を捨てたことは、この最初の書き込みの出力で 1 回だけ知らせる。
+    assert_eq!(first.json()["legacyMigrated"]["stopped"], 1, "{}", first.stdout);
+    assert_eq!(first.json()["legacyMigrated"]["policyReset"], false);
     let config = fx.config();
-    assert_eq!(config.repository.len(), 1);
-    assert!(!config.repository[0].paused);
-    assert_eq!(config.repository[0].migrated_from, None);
-    assert_eq!(config.schema, 3);
-    // CLI の変更も設定ロックと変更履歴を通る（状態フォルダーに直前の内容が退避される）。
+    assert_eq!(config.schema, 4);
+    assert_eq!(config.watch.folders.len(), 1);
     let history = fx.base.join("state").join("config-history");
     let saved: Vec<_> = fs::read_dir(&history)
         .unwrap()
@@ -494,194 +614,182 @@ fn enable_records_history_and_restarts_a_registration_stopped_by_the_migration()
         .map(|e| fs::read(e.path()).unwrap())
         .collect();
     assert_eq!(saved, vec![old.into_bytes()]);
+    let v = fx.run(&["status", "--json"]).json();
+    assert_eq!(v["legacy"], Value::Null);
+    let second = fx.run(&["watch", "exclude", "add", "--path", repo.as_str(), "--json"]);
+    assert_eq!(second.code, 0);
+    assert!(second.json().get("legacyMigrated").is_none(), "{}", second.stdout);
 }
 
 #[test]
-fn enable_without_remote_or_upstream_is_refused() {
+fn pause_on_a_legacy_config_prints_the_dropped_registrations_in_the_human_output() {
     let fx = Fx::new();
-    // remote が無い。
-    let bare_less = fx.base.join("no-remote");
-    fx.make_repo(&bare_less);
-    let out = fx.enable_repo(&bare_less, &[]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("remote"));
-    // remote はあるが現在のブランチに upstream が無い。
-    let no_upstream = fx.base.join("no-upstream");
-    fx.make_repo(&no_upstream);
-    git_in(
-        &no_upstream,
-        &[
-            "remote",
-            "add",
-            "origin",
-            fx.base.join("remote.git").to_str().unwrap(),
-        ],
+    let repo = fx.repo.to_string_lossy().replace('\\', "/");
+    let old = format!("schema = 3\n[[repository]]\nroot = \"{repo}\"\n");
+    fs::write(fx.config_path(), old).unwrap();
+    let human = fx.run(&["pause", "--repo", repo.as_str()]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.contains("一時停止しました") && human.stdout.contains("引き継いでいません"),
+        "{}",
+        human.stdout
     );
-    let out = fx.enable_repo(&no_upstream, &[]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("upstream"));
-    // --branches を明示しても upstream は必須。
-    let out = fx.enable_repo(&no_upstream, &["--branches", "main"]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("upstream"));
-    // detached HEAD も受け付けない。
-    git_in(&no_upstream, &["checkout", "--detach"]);
-    let out = fx.enable_repo(&no_upstream, &[]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("HEAD"));
-    assert!(!fx.config_path().exists(), "拒否したときは設定を作らない");
+    let again = fx.run(&["resume", "--repo", repo.as_str()]);
+    assert!(!again.stdout.contains("引き継いでいません"), "{}", again.stdout);
 }
 
 #[test]
-fn enable_records_a_normalized_remote_when_the_push_url_is_recognizable() {
+fn resume_is_refused_when_a_parent_folder_is_excluded() {
     let fx = Fx::new();
-    fx.git(&[
-        "remote",
-        "set-url",
-        "--push",
-        "origin",
-        "git@GitHub.com:Acme/Widget.git",
-    ]);
-    assert_eq!(fx.enable(&[]).code, 0);
+    let repo = fx.repo.to_str().unwrap();
+    assert_eq!(fx.watch_add(&fx.base).code, 0);
+    // 親フォルダー（base）を対象外にすると、配下のリポジトリも対象外になる。
+    let parent = fx.base.to_str().unwrap();
     assert_eq!(
-        fx.config().repository[0].remote.as_deref(),
-        Some("github.com/acme/widget")
+        fx.run(&["watch", "exclude", "add", "--path", parent, "--json"]).code,
+        0
     );
+    let before = fs::read(fx.config_path()).unwrap();
+    let out = fx.run(&["resume", "--repo", repo, "--json"]);
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    let v = out.json();
+    assert_eq!(v["ok"], false);
+    let message = v["error"].as_str().unwrap();
+    assert!(
+        message.contains("親フォルダー") && message.contains("watch exclude remove"),
+        "{message}"
+    );
+    assert_eq!(fs::read(fx.config_path()).unwrap(), before, "断るときは書かない");
+    // 親の除外を外せば、リポジトリは対象に戻る。
+    assert_eq!(
+        fx.run(&["watch", "exclude", "remove", "--path", parent, "--json"]).code,
+        0
+    );
+    assert!(fx.config().watch.exclude.is_empty());
 }
 
 #[test]
-fn enable_refuses_to_rewrite_a_broken_config() {
+fn run_now_refuses_a_submodule_with_a_reason() {
     let fx = Fx::new();
+    let child_source = fx.base.join("child");
+    fx.make_pushed_repo(&child_source);
+    fx.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        child_source.to_str().unwrap(),
+        "sub",
+    ]);
+    let sub = fx.repo.join("sub");
+    git_in(&sub, &["checkout", "-B", "main"]);
+    git_in(&sub, &["branch", "--set-upstream-to=origin/main", "main"]);
+    assert_eq!(fx.watch_add(&fx.base).code, 0);
+    let out = fx.exec(&["run-now", "--json"], &[], None, Some(&sub));
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.json()["error"].as_str().unwrap().contains("サブモジュール"),
+        "{}",
+        out.stdout
+    );
+    assert!(!fx.base.join("prompt.json").exists());
+}
+
+#[test]
+fn watch_commands_refuse_to_rewrite_a_broken_config() {
+    let fx = Fx::new();
+    let repo = fx.repo.to_str().unwrap();
     let broken = "this = is = broken\n";
     fs::write(fx.config_path(), broken).unwrap();
-    let out = fx.enable(&[]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("壊れている"));
-    assert_eq!(fs::read_to_string(fx.config_path()).unwrap(), broken);
-    // 他の書き込み系も同様。
-    for cmd in ["pause", "resume"] {
-        let out = fx.exec(
-            &[cmd, "--repo", fx.repo.to_str().unwrap(), "--json"],
-            &[],
-            None,
-            None,
+    for words in [
+        vec!["watch", "add", "--path", repo, "--json"],
+        vec!["watch", "remove", "--path", repo, "--json"],
+        vec!["watch", "exclude", "add", "--path", repo, "--json"],
+        vec!["watch", "branches", "set", "main", "--json"],
+        vec!["pause", "--repo", repo, "--json"],
+        vec!["resume", "--repo", repo, "--json"],
+    ] {
+        let out = fx.run(&words);
+        assert_eq!(out.code, 1, "{words:?}");
+        assert!(
+            out.json()["error"].as_str().unwrap().contains("壊れている"),
+            "{words:?}: {}",
+            out.stdout
         );
-        assert_eq!(out.code, 1, "{cmd}");
     }
+    // 一覧は読むだけだが、壊れた設定は空の範囲として見せず、失敗にする。
+    let out = fx.run(&["watch", "list", "--json"]);
+    assert_eq!(out.code, 1);
+    assert!(out.json()["error"].as_str().unwrap().contains("読めません"));
     assert_eq!(fs::read_to_string(fx.config_path()).unwrap(), broken);
-    assert!(!fx.state_db().exists(), "壊れた設定のまま起点を記録しない");
+    assert!(
+        !fx.state_db().exists(),
+        "壊れた設定のまま範囲の拡大を記録しない"
+    );
 }
 
 #[test]
-fn enable_records_a_baseline_so_earlier_pushes_are_not_processed() {
+fn watch_add_skips_earlier_pushes_but_processes_later_ones() {
     let fx = Fx::new();
-    // 有効化の前に push 済みの変更がある。
-    fx.push_change("before enable");
-    assert_eq!(fx.enable(&[]).code, 0);
-    // 起点が状態 DB に記録されている。
-    let db = rusqlite::Connection::open(fx.state_db()).unwrap();
-    let rows: i64 = db
-        .query_row("SELECT count(*) FROM poll_cursors", [], |r| r.get(0))
-        .unwrap();
-    assert!(rows >= 1);
-    drop(db);
+    // 監視を始める前に push 済みの変更がある。
+    fx.push_change("before watch");
+    assert_eq!(fx.watch_repo().code, 0);
     // 以前の push は処理されない（worker が呼ばれない）。
     let prompt = fx.base.join("prompt.json");
     let out = fx.hook(&[]);
     assert_eq!(out.code, 0);
-    assert!(!prompt.exists(), "有効化前の push を処理してはいけない");
-    // 有効化後の新しい push は処理される。
-    fx.push_change("after enable");
+    assert!(!prompt.exists(), "監視前の push を処理してはいけない");
+    // 範囲の拡大の記録は秒単位の push 時刻と比べられるので、次の push は記録より後の秒にする。
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    fx.push_change("after watch");
     let out = fx.hook(&[]);
     assert_eq!(out.code, 0);
     assert!(
         prompt.exists(),
-        "有効化後の push は worker が呼ばれる: {}",
+        "監視後の push は worker が呼ばれる: {}",
         out.stdout
     );
 }
 
 // ---------------------------------------------------------------------------
-// disable / pause / resume
+// pause / resume（対象外の追加・解除）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn disable_pause_and_resume_update_the_registration() {
+fn pause_and_resume_exclude_and_include_the_repository() {
     let fx = Fx::new();
     let repo = fx.repo.to_str().unwrap();
-    // 未登録（設定なし）は拒否。
-    for cmd in ["pause", "resume", "disable"] {
-        let out = fx.run(&[cmd, "--repo", repo, "--json"]);
-        assert_eq!(out.code, 1, "{cmd}");
-        assert_eq!(out.json()["ok"], false);
-    }
-    assert_eq!(fx.enable(&[]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
+    let before = expanded_at(&fx).unwrap();
     let out = fx.run(&["pause", "--repo", repo, "--json"]);
-    assert_eq!(out.code, 0);
-    assert_eq!(out.json()["paused"], true);
-    assert_eq!(out.json()["changed"], true);
-    assert!(fx.config().repository[0].paused);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let v = out.json();
+    assert_eq!(v["paused"], true);
+    assert_eq!(v["changed"], true);
+    assert_eq!(fx.config().watch.exclude.len(), 1);
     assert_eq!(
         fx.run(&["pause", "--repo", repo, "--json"]).json()["changed"],
         false
     );
-    // --repo 省略時は cwd のリポジトリ。
+    assert_eq!(expanded_at(&fx), Some(before));
+    // 対象外にしたリポジトリは run-now でも拒否される（worker は起動しない）。
+    let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
+    assert_eq!(out.code, 1);
+    assert!(out.json()["error"].as_str().unwrap().contains("対象外"));
+    // --repo 省略時は cwd のリポジトリ。再開は範囲が広がるので記録を更新する。
     let out = fx.exec(&["resume", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.json()["paused"], false);
-    assert!(!fx.config().repository[0].paused);
-    // disable は --repo が必須。
+    assert_eq!(out.json()["changed"], true);
+    assert!(fx.config().watch.exclude.is_empty());
+    assert!(expanded_at(&fx).unwrap() > before);
     assert_eq!(
-        fx.exec(&["disable", "--json"], &[], None, Some(&fx.repo))
-            .code,
-        1
+        fx.run(&["resume", "--repo", repo, "--json"]).json()["changed"],
+        false
     );
-    let out = fx.run(&["disable", "--repo", repo, "--json"]);
-    assert_eq!(out.code, 0);
-    assert_eq!(out.json()["removed"], true);
-    assert!(fx.config().repository.is_empty());
-    assert_eq!(fx.run(&["disable", "--repo", repo, "--json"]).code, 1);
-    // 登録だけが消え、設定は schema 3 のまま残る。
-    assert_eq!(fx.config().schema, 3);
-}
-
-#[test]
-fn migrated_registrations_cannot_be_resumed_from_the_cli() {
-    // 旧形式からの移行で止めた登録は resume では再開できず、enable で有効化し直す。
-    let fx = Fx::new();
-    let repo = fx.repo.to_str().unwrap();
-    let root = fx.repo.to_string_lossy().replace('\\', "/");
-    fs::write(
-        fx.config_path(),
-        format!("[[repository]]\nroot = \"{root}\"\n"),
-    )
-    .unwrap();
-    // 読み取り（status）は変換した結果を示し、ファイルは書き換えない。
-    let before = fs::read(fx.config_path()).unwrap();
-    let v = fx.run(&["status", "--json"]).json();
-    assert_eq!(v["legacy"]["fromSchema"], 1);
-    assert_eq!(v["legacy"]["stopped"], 1);
-    assert_eq!(v["repositories"][0]["paused"], true);
-    assert_eq!(v["repositories"][0]["migratedFrom"], "unconsented");
-    let human = fx.run(&["status"]).stdout;
-    assert!(
-        human.contains("unconsented") && human.contains("旧形式"),
-        "{human}"
-    );
-    assert_eq!(fs::read(fx.config_path()).unwrap(), before);
-    let out = fx.run(&["resume", "--repo", repo, "--json"]);
-    assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("enable"));
-    // 拒否では変換結果を保存しない。enable で解除すると新形式で保存される。
-    assert_eq!(fs::read(fx.config_path()).unwrap(), before);
-    assert_eq!(fx.enable(&[]).code, 0);
-    let config = fx.config();
-    assert_eq!(config.repository[0].migrated_from, None);
-    assert!(!config.repository[0].paused);
-    let v = fx.run(&["status", "--json"]).json();
-    assert_eq!(v["legacy"], Value::Null);
-    assert_eq!(v["repositories"][0]["migratedFrom"], Value::Null);
-    let _ = MigratedFrom::Off;
+    // 人が読む形式。
+    let human = fx.run(&["pause", "--repo", repo]);
+    assert!(human.stdout.contains("一時停止しました"), "{}", human.stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,14 +797,18 @@ fn migrated_registrations_cannot_be_resumed_from_the_cli() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn status_json_reports_config_repositories_and_worker_without_secrets() {
+fn status_json_reports_config_watch_and_worker_without_secrets() {
     let fx = Fx::new();
     let v = fx.run(&["status", "--json"]).json();
     assert_eq!(v["ok"], true);
     assert_eq!(v["config"]["state"], "missing");
-    assert_eq!(v["repositories"], json!([]));
+    assert_eq!(v["watch"]["folders"], json!([]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "master"]));
     assert!(
-        v.get("consent").is_none() && v.get("proposals").is_none(),
+        v.get("consent").is_none()
+            && v.get("proposals").is_none()
+            && v.get("repositories").is_none()
+            && v.get("policy").is_none(),
         "{v}"
     );
     assert_eq!(v["legacy"], Value::Null);
@@ -713,28 +825,32 @@ fn status_json_reports_config_repositories_and_worker_without_secrets() {
         human.stdout
     );
 
-    assert_eq!(fx.enable(&["--branches", "main"]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
+    assert_eq!(
+        fx.run(&["watch", "branches", "set", "main"]).code,
+        0,
+        "ブランチの指定"
+    );
     let v = fx.run(&["status", "--json"]).json();
     assert_eq!(v["config"]["state"], "ok");
     assert!(same_path(
         v["config"]["path"].as_str().unwrap(),
         fx.config_path()
     ));
-    assert_eq!(v["policy"], "explicit");
     assert!(v["defaults"].get("mode").is_none(), "{v}");
-    let repo = &v["repositories"][0];
-    assert!(
-        repo.get("mode").is_none() && repo.get("proposals").is_none(),
-        "{repo}"
-    );
-    assert_eq!(repo["paused"], false);
-    assert_eq!(repo["migratedFrom"], Value::Null);
-    assert_eq!(repo["branches"], json!(["main"]));
+    assert_eq!(v["watch"]["folders"].as_array().unwrap().len(), 1);
+    assert_eq!(v["watch"]["branches"], json!(["main"]));
+    assert_eq!(v["watch"]["effectiveBranches"], json!(["main"]));
     for key in ["model", "effort", "timeoutSecs", "permission", "claudePath"] {
         assert!(v["worker"].get(key).is_some(), "worker.{key}");
     }
     assert_eq!(v["worker"]["permission"], "restricted");
     assert!(v["stateDb"].is_string());
+    let human = fx.run(&["status"]).stdout;
+    assert!(
+        human.contains("監視フォルダー:") && human.contains("対象ブランチ:"),
+        "{human}"
+    );
 
     // 壊れた設定も状態として報告し、失敗しない。
     fs::write(fx.config_path(), "broken = = =").unwrap();
@@ -755,7 +871,7 @@ fn status_json_reports_config_repositories_and_worker_without_secrets() {
 #[test]
 fn doctor_never_prints_secret_values_and_scrubs_host_env_for_auth_status() {
     let fx = Fx::new();
-    assert_eq!(fx.enable(&[]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
     let log = fx.base.join("auth-log.json");
     let out = fx.exec(
         &["doctor", "--json"],
@@ -809,7 +925,7 @@ fn doctor_never_prints_secret_values_and_scrubs_host_env_for_auth_status() {
 #[test]
 fn doctor_detects_not_logged_in_and_missing_claude() {
     let fx = Fx::new();
-    assert_eq!(fx.enable(&[]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
     let out = fx.exec(
         &["doctor", "--json"],
         &[
@@ -893,7 +1009,7 @@ fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
     let out = fx.run(&["doctor", "--json"]);
     assert_eq!(out.code, 1);
     assert_eq!(item(&out.json(), "config")["status"], "fail");
-    // 旧形式（同意なし）の設定: 変換して読めるので config は ok、旧形式と移行で止めた登録の警告が出る。
+    // 旧形式の設定: 変換して読めるので config は ok、旧形式の警告と、監視フォルダーが無い警告が出る。
     // doctor は設定を書き換えない。
     let root = fx.repo.to_string_lossy().replace('\\', "/");
     let old = format!("[defaults]\nmode = \"propose\"\n[[repository]]\nroot = \"{root}\"\n");
@@ -901,28 +1017,60 @@ fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "config")["status"], "ok");
     assert_eq!(item(&v, "configLegacy")["status"], "warn");
-    assert_eq!(item(&v, "migratedStopped")["status"], "warn");
+    assert_eq!(item(&v, "watch")["status"], "warn");
     assert!(
-        item(&v, "migratedStopped")["detail"]
+        item(&v, "watch")["detail"]
             .as_str()
             .unwrap()
-            .contains("enable")
+            .contains("scriptura watch add")
     );
     assert_eq!(fs::read_to_string(fx.config_path()).unwrap(), old);
-    // 新形式に保存し直されても、移行で止めた登録は警告し続ける（旧形式の警告は消える）。
-    assert_eq!(
-        fx.run(&["pause", "--repo", fx.repo.to_str().unwrap()]).code,
-        0
+    // 監視フォルダーを足すと新形式で保存され、旧形式と空の警告は消える。
+    assert_eq!(fx.watch_repo().code, 0);
+    let v = fx.run(&["doctor", "--json"]).json();
+    for id in ["configLegacy", "watch"] {
+        assert!(
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["id"] != id),
+            "{id}"
+        );
+    }
+    assert!(
+        item(&v, "config")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("監視フォルダー 1 件")
     );
+}
+
+#[test]
+fn doctor_warns_about_watch_folders_that_do_not_exist() {
+    let fx = Fx::new();
+    let gone = fx.base.join("gone");
+    fs::create_dir_all(&gone).unwrap();
+    assert_eq!(fx.watch_add(&gone).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
     let v = fx.run(&["doctor", "--json"]).json();
     assert!(
         v["items"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|i| i["id"] != "configLegacy")
+            .all(|i| i["id"] != "watch")
     );
-    assert_eq!(item(&v, "migratedStopped")["status"], "warn");
+    // フォルダーが消えると警告する（走査はせず、設定の値を見るだけ）。
+    fs::remove_dir(&gone).unwrap();
+    let v = fx.run(&["doctor", "--json"]).json();
+    assert_eq!(item(&v, "watch")["status"], "warn");
+    assert!(
+        item(&v, "watch")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("gone")
+    );
 }
 
 #[test]
@@ -1424,50 +1572,64 @@ fn recover_previews_then_clears_the_record_and_never_touches_settings() {
 }
 
 #[test]
-fn run_now_refuses_unregistered_repositories_and_missing_config() {
+fn run_now_refuses_unwatched_repositories_and_missing_config() {
     let fx = Fx::new();
     // 設定なし。
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
     assert_eq!(out.json()["ok"], false);
-    // 別のリポジトリだけ登録 → こちらは未登録で拒否（worker は呼ばれない）。
+    assert!(
+        out.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("scriptura watch add")
+    );
+    // 別のフォルダーだけ監視 → こちらは監視フォルダーの配下にないので拒否（worker は呼ばれない）。
     let other = fx.base.join("other");
     fx.make_pushed_repo(&other);
-    assert_eq!(fx.enable_repo(&other, &[]).code, 0);
+    assert_eq!(fx.watch_add(&other).code, 0);
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("登録"));
+    assert!(
+        out.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("監視フォルダーの配下にない")
+    );
     assert!(!fx.base.join("prompt.json").exists());
-    // 登録済みでも一時停止中なら拒否。
-    assert_eq!(fx.enable(&[]).code, 0);
+    // 監視フォルダーの親を指定すると、配下のリポジトリも対象になる（拒否の理由が変わる）。
+    assert_eq!(fx.watch_add(&fx.base).code, 0);
+    assert_eq!(fx.config().watch.folders.len(), 2);
+    // 対象外にすると拒否。
     assert_eq!(
         fx.run(&["pause", "--repo", fx.repo.to_str().unwrap()]).code,
         0
     );
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("一時停止"));
-    // 旧形式からの移行で止めた登録も拒否し、enable での有効化し直しを案内する（worker は呼ばれない）。
+    assert!(out.json()["error"].as_str().unwrap().contains("対象外"));
+    // 現在のブランチが対象ブランチでなくても拒否し、変更の方法を案内する（worker は呼ばれない）。
     assert_eq!(
         fx.run(&["resume", "--repo", fx.repo.to_str().unwrap()])
             .code,
         0
     );
-    let mut config = fx.config();
-    let mine = config.repository.last_mut().unwrap();
-    mine.paused = true;
-    mine.migrated_from = Some(MigratedFrom::Propose);
-    config::save_to(&fx.config_path(), &config).unwrap();
+    assert_eq!(fx.run(&["watch", "branches", "set", "release"]).code, 0);
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
-    assert!(out.json()["error"].as_str().unwrap().contains("enable"));
+    assert!(
+        out.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("watch branches set")
+    );
     assert!(!fx.base.join("prompt.json").exists());
 }
 
 #[test]
 fn run_now_commits_and_pushes_the_documents() {
     let fx = Fx::new();
-    assert_eq!(fx.enable(&[]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
     fx.push_change("a change worth documenting");
     let writes = json!({"README.md": "updated readme\n"}).to_string();
     let out = fx.exec(
@@ -1585,18 +1747,19 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
             },
         );
     });
-    assert_eq!(
-        fx.enable(&["--documents", "README.md,architecture"]).code,
-        0
-    );
+    fx.set_documents(vec![
+        config::Document::Readme,
+        config::Document::Custom("architecture".into()),
+    ]);
+    assert_eq!(fx.watch_repo().code, 0);
     let before = fs::read(fx.config_path()).unwrap();
 
     let out = fx.exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let v = out.json();
     assert_eq!(v["ok"], true);
-    assert_eq!(v["registered"], true);
-    assert!(v.get("mode").is_none(), "{v}");
+    assert_eq!(v["watched"], true);
+    assert!(v.get("registered").is_none() && v.get("mode").is_none(), "{v}");
     let ids: Vec<&str> = v["kinds"]
         .as_array()
         .unwrap()
@@ -1723,14 +1886,14 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
 }
 
 #[test]
-fn docs_list_works_for_unregistered_repos_and_refuses_broken_config() {
+fn docs_list_works_for_unwatched_repos_and_refuses_broken_config() {
     let fx = Fx::new();
     // 設定なし: 組み込み既定だけで、どれも無効。
     let v = fx
         .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
         .json();
     assert_eq!(v["configPresent"], false);
-    assert_eq!(v["registered"], false);
+    assert_eq!(v["watched"], false);
     assert!(
         v["kinds"]
             .as_array()
@@ -1750,7 +1913,8 @@ fn docs_list_works_for_unregistered_repos_and_refuses_broken_config() {
 #[test]
 fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
     let fx = Fx::new();
-    assert_eq!(fx.enable(&["--documents", "README.md,DESIGN.md"]).code, 0);
+    fx.set_documents(vec![config::Document::Readme, config::Document::Design]);
+    assert_eq!(fx.watch_repo().code, 0);
     fx.push_change("narrowing");
     let prompt = fx.base.join("prompt.json");
     let run = |args: &[&str]| fx.exec(args, &[], None, Some(&fx.repo));
@@ -1797,10 +1961,8 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
 
     // 対照: 絞らなければ DESIGN.md も対象になる（別の環境で同じ手順）。
     let control = Fx::new();
-    assert_eq!(
-        control.enable(&["--documents", "README.md,DESIGN.md"]).code,
-        0
-    );
+    control.set_documents(vec![config::Document::Readme, config::Document::Design]);
+    assert_eq!(control.watch_repo().code, 0);
     control.push_change("narrowing");
     let out = control.exec(
         &["run-now", "--json"],
@@ -1836,7 +1998,8 @@ fn run_now_commits_with_a_warning_when_the_limits_are_still_violated_after_rerun
             },
         );
     });
-    assert_eq!(fx.enable(&["--documents", "README.md"]).code, 0);
+    fx.set_documents(vec![config::Document::Readme]);
+    assert_eq!(fx.watch_repo().code, 0);
     fx.push_change("rejected change");
     let head = fx.git(&["rev-parse", "HEAD"]).trim().to_string();
     let writes = json!({"README.md": "this readme is far too long
@@ -1865,7 +2028,9 @@ fn run_now_commits_with_a_warning_when_the_limits_are_still_violated_after_rerun
 fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
     let fx = Fx::new();
     // 既定の設定（種類の定義なし）: kinds 項目は ok で、カスタム 0 種。
-    assert_eq!(fx.enable(&[]).code, 0);
+    assert_eq!(fx.watch_repo().code, 0);
+    // 診断は状態 DB が知っているルート（hook や保守が見たリポジトリ）だけを調べる。まず hook で記録させる。
+    assert_eq!(fx.hook(&[]).code, 0);
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "kinds")["status"], "ok");
     assert!(
@@ -1886,11 +2051,11 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
                 ..Default::default()
             },
         );
-        c.repository[0].documents = Some(vec![
+        c.defaults.documents = vec![
             config::Document::Readme,
             config::Document::Changelog,
             config::Document::Custom("architecture".into()),
-        ]);
+        ];
     });
     let v = fx.run(&["doctor", "--json"]).json();
     let kinds = item(&v, "kinds");
@@ -1914,7 +2079,7 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             .unwrap()
             .contains("README.md")
     );
-    // CHANGELOG を保守する有効な登録があるので、リリース作業との競合の注意（info）が出る。
+    // CHANGELOG を保守する監視中のリポジトリがあるので、リリース作業との競合の注意（info）が出る。
     assert_eq!(item(&v, "kindsChangelog")["status"], "info");
 
     // テンプレートが無い種類が有効なら fail（保守が見送られ続ける）。
@@ -1930,9 +2095,9 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             .contains("architecture")
     );
 
-    // どの登録でも有効でなければ warn。CHANGELOG を保守する有効な登録があれば注意（info）。
+    // 対象の文書に含まれない種類の問題は warn（保守は見送られない）。CHANGELOG を対象にしていれば注意（info）。
     define_kinds(&fx, |c| {
-        c.repository[0].documents = Some(vec![config::Document::Changelog]);
+        c.defaults.documents = vec![config::Document::Changelog];
     });
     let out = fx.run(&["doctor", "--json"]);
     let v = out.json();

@@ -1,27 +1,24 @@
-// 利用者の操作（有効化・解除・一時停止・再開・設定の編集・履歴の復元・run-now）の本体。
+// 利用者の操作（監視範囲の編集・設定の編集・履歴の復元・run-now・文書の閲覧）の本体。
 //
-// CLI（src/cli.rs）と管理画面（後続の src/ui/）が同じ処理を通るよう、cli.rs から取り出した。
+// CLI（src/cli.rs）と管理画面（src/ui/）が同じ処理を通るよう、cli.rs から取り出した。
 // cli.rs は引数の解析と出力（JSON・人が読む形式）だけを持つ薄い層、画面はフォームの解析と表示だけを持つ。
 //
 // 設計上の要点:
 // - 設定の書き込みはすべて `config::update_in`（設定ロック・版の照合・変更履歴・アトミック保存）を通す。
 //   CLI は期待する版を省略（None）し、画面は表示時の版を必ず渡す。
-// - 拒否される経路（Git でない・remote / upstream が無い・設定が無い・未登録・壊れた設定）は、
-//   設定ロックを取る前に返す。拒否しただけで状態フォルダーにロックや履歴を作らないため。
-//   ロック内でも同じ判定をやり直す（ロック前の確認と保存の間に他で変更されうるため）。
-// - `update_in` に渡す変更関数は純粋・短時間にする（Git・poll ロックを使わない）。enable の起点の記録
-//   （`maintenance::baseline`。poll ロックを取る）はロックの外で、保存の前に行う。ロックの順序は常に
-//   「poll → 設定」の一方向になり、設定ロックを持ったまま poll ロックを待つことはない。
-// - エラー文は従来の CLI の文言を保つ（tests/cli.rs が文言の一部を検査している）。
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+// - 拒否される経路（絶対パスでない・存在しないフォルダー・壊れた設定）は、設定ロックを取る前に返す。
+//   拒否しただけで状態フォルダーにロックや履歴を作らないため。ロック内でも同じ判定をやり直す
+//   （ロック前の確認と保存の間に他で変更されうるため）。
+// - `update_in` に渡す変更関数は純粋・短時間にする（Git・poll ロックを使わない）。監視の範囲が広がる操作
+//   （フォルダーの追加・除外の解除・ブランチの追加）は、保存の前に poll ロックの下で
+//   `maintenance::record_watch_expanded` を呼ぶ。ロックの順序は常に「poll → 設定」の一方向になり、
+//   設定ロックを持ったまま poll ロックを待つことはない。範囲が狭まる操作は記録しない。
+use std::path::{Path, PathBuf};
 
 use crate::{
     config::{
-        self, Config, Document, HistoryEntry, Loaded, Repository, Revision, SkipReason, Store,
-        UpdateError, Updated, normalize_remote, normalize_root,
+        self, Config, Document, HistoryEntry, Loaded, Revision, SkipReason, Store, UpdateError,
+        Updated, Watch, normalize_root,
     },
     kinds, maintenance, timing,
 };
@@ -34,21 +31,6 @@ type OpResult<T> = Result<T, UpdateError>;
 
 fn windows() -> bool {
     cfg!(windows)
-}
-
-/// 登録済みリポジトリの位置（root は OS の規則で正規化して比べる）。
-pub fn find_repo(config: &Config, root: &str) -> Option<usize> {
-    let wanted = normalize_root(root, windows());
-    config
-        .repository
-        .iter()
-        .position(|r| normalize_root(&r.root, windows()) == wanted)
-}
-
-fn git_text(root: &Path, args: &[&str]) -> Option<String> {
-    let out = maintenance::run_git(root, args)?;
-    let text = String::from_utf8(out).ok()?.trim().to_string();
-    (!text.is_empty()).then_some(text)
 }
 
 /// 指定パスを含む Git リポジトリのルート（正規化済み）。Git リポジトリでなければエラー。
@@ -77,230 +59,235 @@ fn peek(store: &Store, expected: Option<&Revision>) -> OpResult<Option<Config>> 
     }
 }
 
-/// 設定が在り、`root` が登録済みであること。無ければ従来の CLI と同じ文言で拒否する。
-fn require_registered(config: Option<&Config>, root: &str) -> Result<usize, String> {
-    let config = config.ok_or(crate::t!("ops.no_config_unregistered"))?;
-    find_repo(config, root).ok_or_else(|| crate::t!("ops.not_registered", repo = root))
-}
-
 // ---------------------------------------------------------------------------
-// enable
+// 監視の範囲（[watch]）の編集
 // ---------------------------------------------------------------------------
 
-/// 有効化の要求。CLI は引数から、画面はフォームから組み立てる。
+/// 監視の範囲の編集の結果。
 #[derive(Clone, Debug, PartialEq)]
-pub struct EnableRequest {
-    /// リポジトリのパス（サブフォルダーでもよい。Git ルートへ正規化する）。
-    pub repo: String,
-    /// 許可ブランチ。None なら現在のブランチだけ。
-    pub branches: Option<Vec<String>>,
-    /// 対象の文書。None なら既存の登録の値（新規なら defaults）を保つ。
-    pub documents: Option<Vec<Document>>,
-}
-
-/// Git の状態から決めた、設定へ書き込む値。`apply_enable` は設定ロック内でこれを適用するだけ（純粋）。
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnablePlan {
-    pub root: String,
-    pub branches: Vec<String>,
-    pub remote: Option<String>,
-    pub documents: Option<Vec<Document>>,
-}
-
-/// 有効化の結果。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Enabled {
-    /// 保存後の設定全体（登録の未指定項目を defaults で補った表示に使う）。
-    pub config: Config,
-    /// `config.repository` 内の登録の位置。
-    pub index: usize,
-    /// 設定ファイルを新規に作ったか。
-    pub created: bool,
-    pub revision: Revision,
-}
-
-impl Enabled {
-    pub fn repository(&self) -> &Repository {
-        &self.config.repository[self.index]
-    }
-}
-
-/// 有効化を設定へ適用する（純粋関数）。登録の位置を返す。
-/// 既存の登録・他の設定は保つ。旧形式からの移行で止めた登録（`migrated_from`）はここで解除する。
-pub fn apply_enable(config: &mut Config, plan: &EnablePlan) -> usize {
-    let index = match find_repo(config, &plan.root) {
-        Some(i) => i,
-        None => {
-            config.repository.push(Repository {
-                root: plan.root.clone(),
-                remote: None,
-                branches: Vec::new(),
-                documents: None,
-                exclude: Vec::new(),
-                paused: false,
-                migrated_from: None,
-            });
-            config.repository.len() - 1
-        }
-    };
-    let repo = &mut config.repository[index];
-    repo.root = plan.root.clone();
-    repo.branches = plan.branches.clone();
-    repo.remote = plan.remote.clone();
-    if let Some(docs) = &plan.documents {
-        repo.documents = Some(docs.clone());
-    }
-    // 有効化し直したら再開扱い（移行で止めた由来も解除する）。
-    repo.paused = false;
-    repo.migrated_from = None;
-    index
-}
-
-/// Git の状態を調べて有効化の計画を作る（設定には触れない）。文書は push されるので、送信先が定まらないものは拒否。
-pub fn plan_enable(req: &EnableRequest) -> Result<(PathBuf, EnablePlan), String> {
-    let root = git_root(&req.repo)?;
-    if req.branches.as_ref().is_some_and(|b| b.is_empty()) {
-        return Err(crate::t!("cli.branches.empty").into());
-    }
-    if req.documents.as_ref().is_some_and(|d| d.is_empty()) {
-        return Err(crate::t!("cli.documents.empty").into());
-    }
-    // 現在のブランチ・upstream の remote・push 先 URL。
-    let branch = git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let remotes: Vec<String> = git_text(&root, &["remote"])
-        .map(|t| t.lines().map(|l| l.trim().to_string()).collect())
-        .unwrap_or_default();
-    let upstream_remote = branch
-        .as_ref()
-        .and_then(|b| git_text(&root, &["config", "--get", &format!("branch.{b}.remote")]))
-        .filter(|r| r != ".");
-    // 文書を実際に push するので、送信先が定まらないものは受け付けない。
-    if remotes.is_empty() {
-        return Err(crate::t!("ops.push_needs_remote").into());
-    }
-    // --branches を明示しても、現在のブランチの upstream は必須（push 先が定まらない登録を作らない）。
-    if branch.is_none() {
-        return Err(crate::t!("ops.push_detached").into());
-    }
-    if upstream_remote.is_none() {
-        return Err(crate::t!("ops.push_needs_upstream").into());
-    }
-    // 既定は「いま居るブランチ」だけ（意図しないブランチでの push を避ける）。
-    let branches = match &req.branches {
-        Some(list) => list.clone(),
-        None => vec![branch.clone().unwrap_or_default()],
-    };
-    // 期待する push 先。upstream の remote、無ければ origin、無ければ最初の remote。
-    let remote_name = upstream_remote
-        .clone()
-        .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
-        .or_else(|| remotes.first().cloned());
-    let remote = remote_name
-        .and_then(|name| git_text(&root, &["remote", "get-url", "--push", "--all", &name]))
-        .and_then(|urls| urls.lines().find_map(normalize_remote));
-    let plan = EnablePlan {
-        root: root.to_string_lossy().into_owned(),
-        branches,
-        remote,
-        documents: req.documents.clone(),
-    };
-    Ok((root, plan))
-}
-
-/// リポジトリを有効化（登録）する。
-///
-/// 順序: Git の状態 → 設定の事前確認（壊れていない・適用後に検証が通る。ロックなし）→
-/// 起点の記録（`maintenance::baseline`）→ 設定ロック内で同じ変更を適用して保存。
-/// 起点 → 設定の順にするのは、保存後に失敗して「登録済みなのに起点が無い」状態を作らないため
-/// （起点だけ残っても、登録が無ければ何も処理されない）。起点の記録は状態 DB を新版として開く
-/// （user_version=1）ので、保存に失敗して設定が無いまま起点だけ残っても、hook の旧利用者判定
-/// （user_version=0 の旧 DB だけが対象）には当たらない。
-/// 旧利用者の自動移行（maintenance.rs）も `config::update_in` を「ファイルなし」の版で呼ぶので、
-/// `enable` が先に設定を作っていれば移行は衝突として何もしない（ロック順はどちらも poll → 設定）。
-pub fn enable(
-    store: &Store,
-    req: &EnableRequest,
-    expected: Option<&Revision>,
-) -> OpResult<Enabled> {
-    let (root, plan) = plan_enable(req).map_err(UpdateError::Rejected)?;
-    // 事前確認: 壊れた設定・検証に通らない変更（未定義のカスタム種類など）では起点を記録しない。
-    let mut trial = peek(store, expected)?.unwrap_or_else(Config::initial);
-    apply_enable(&mut trial, &plan);
-    trial.validate().map_err(UpdateError::Invalid)?;
-    maintenance::baseline(&root)
-        .map_err(|e| UpdateError::Io(crate::t!("ops.baseline_failed", error = e)))?;
-    let updated = config::update_in(store, expected, |c, _| Ok(apply_enable(c, &plan)))?;
-    Ok(Enabled {
-        index: updated.value,
-        created: updated.created,
-        revision: updated.revision,
-        config: updated.config,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// disable / pause / resume
-// ---------------------------------------------------------------------------
-
-/// 登録の解除の結果。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Disabled {
-    /// 解除後に残った登録の件数。
-    pub remaining: usize,
-    pub revision: Revision,
-}
-
-/// 登録を解除する（他の設定は残る）。`root` は登録の root と OS の規則で照合する。
-pub fn disable(store: &Store, root: &str, expected: Option<&Revision>) -> OpResult<Disabled> {
-    require_registered(peek(store, expected)?.as_ref(), root).map_err(UpdateError::Rejected)?;
-    let updated = config::update_in(store, expected, |c, existed| {
-        let index = require_registered(existed.then_some(&*c), root)?;
-        c.repository.remove(index);
-        Ok(())
-    })?;
-    Ok(Disabled {
-        remaining: updated.config.repository.len(),
-        revision: updated.revision,
-    })
-}
-
-/// 一時停止・再開の結果。
-#[derive(Clone, Debug, PartialEq)]
-pub struct PauseChanged {
-    /// 状態が変わったか（同じ状態なら保存も履歴の退避もしない）。
+pub struct WatchChanged {
+    /// 範囲が変わったか（同じ内容なら保存も履歴の退避もしない）。
     pub changed: bool,
     pub revision: Revision,
+    /// 編集後の範囲。
+    pub watch: Watch,
+    /// この保存で旧形式（schema 1〜3）から schema 4 へ変換し、登録・方針を捨てたときの要約。
+    /// 利用者へ 1 回だけ知らせるために CLI が使う（変換が済んだ後の保存では None）。
+    pub legacy: Option<config::LegacyNotice>,
 }
 
-/// 登録を一時停止（paused=true）・再開（false）する。旧形式からの移行で止めた登録（`migrated_from`）は
-/// 再開できない（`enable` で有効化し直す）。
-pub fn set_paused(
-    store: &Store,
-    root: &str,
-    paused: bool,
-    expected: Option<&Revision>,
-) -> OpResult<PauseChanged> {
-    let refuse_resume = |c: &Config, index: usize| -> Result<(), String> {
-        if !paused && c.repository[index].migrated_from.is_some() {
-            return Err(crate::t!("ops.resume_migrated").to_string());
-        }
-        Ok(())
-    };
-    let current = peek(store, expected)?;
-    let index = require_registered(current.as_ref(), root).map_err(UpdateError::Rejected)?;
-    if let Some(c) = &current {
-        refuse_resume(c, index).map_err(UpdateError::Rejected)?;
+/// 設定へ保存するフォルダーの表記。絶対パスだけを受け付け、実在すれば正規化（シンボリックリンク・`..` の解決。
+/// Windows の `\\?\` は除く）したパス、実在しなければ末尾の区切りを除いたそのパスを返す。
+pub fn watch_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !Path::new(trimmed).is_absolute() {
+        return Err(crate::t!(
+            "config.watch_not_absolute",
+            field = "watch",
+            value = trimmed
+        ));
     }
-    let updated = config::update_in(store, expected, |c, existed| {
-        let index = require_registered(existed.then_some(&*c), root)?;
-        refuse_resume(c, index)?;
-        let changed = c.repository[index].paused != paused;
-        c.repository[index].paused = paused;
-        Ok(changed)
+    Ok(match std::fs::canonicalize(trimmed) {
+        Ok(real) => maintenance::path_string(&real),
+        Err(_) => {
+            let mut text = trimmed.to_string();
+            while text.len() > 1 && text.ends_with(['/', '\\']) {
+                text.pop();
+            }
+            text
+        }
+    })
+}
+
+/// 一覧の中の、`raw` と同じ場所の項目を照合するための鍵（入力そのものと正規化後のどちらにも一致させる）。
+fn match_keys(raw: &str) -> Vec<String> {
+    let mut keys = vec![normalize_root(raw, windows())];
+    if let Ok(path) = watch_path(raw) {
+        keys.push(normalize_root(&path, windows()));
+    }
+    keys
+}
+
+fn contains_path(list: &[String], path: &str) -> bool {
+    let key = normalize_root(path, windows());
+    list.iter().any(|p| normalize_root(p, windows()) == key)
+}
+
+/// 監視の範囲が広がるか（`before` では対象外だったものが `after` で対象になりうるか）。
+/// フォルダーの追加・除外の解除・ブランチの追加が当たる。広がる保存の前には記録が要る。
+pub fn watch_expands(before: &Watch, after: &Watch) -> bool {
+    after.folders.iter().any(|p| !contains_path(&before.folders, p))
+        || before.exclude.iter().any(|p| !contains_path(&after.exclude, p))
+        || {
+            let known = before.effective_branches();
+            after
+                .effective_branches()
+                .iter()
+                .any(|b| !known.contains(b))
+        }
+}
+
+/// 範囲が広がる保存の前に行う記録。poll ロックを取り（実行中なら拒否）、ロックを持ったまま返す。
+fn record_expansion(before: &Watch, after: &Watch) -> OpResult<rusqlite::Connection> {
+    let failed = |e: &dyn std::fmt::Display| {
+        UpdateError::Io(crate::t!("ops.watch_record_failed", error = e))
+    };
+    let lock = maintenance::acquire_poll_lock()
+        .map_err(|e| failed(&e))?
+        .ok_or_else(|| UpdateError::Rejected(crate::t!("maint.busy").to_string()))?;
+    maintenance::record_watch_expanded(before, after).map_err(|e| failed(&e))?;
+    Ok(lock)
+}
+
+/// `[watch]` を `change` で書き換えて保存する共通処理。順序: 事前確認（ロックなし）→ 範囲が広がるなら記録 →
+/// 設定ロック内で同じ変更を適用して保存。設定ファイルが無く変化もないときは何も作らない。
+fn edit_watch(
+    store: &Store,
+    expected: Option<&Revision>,
+    change: impl Fn(&mut Watch) -> Result<(), String>,
+) -> OpResult<WatchChanged> {
+    let current = peek(store, expected)?;
+    let before = current
+        .as_ref()
+        .map_or_else(Watch::default, |c| c.watch.clone());
+    let mut trial = before.clone();
+    change(&mut trial).map_err(UpdateError::Rejected)?;
+    if current.is_none() && trial == before {
+        return Ok(WatchChanged {
+            changed: false,
+            revision: Revision::missing(),
+            watch: before,
+            legacy: None,
+        });
+    }
+    let expands = watch_expands(&before, &trial);
+    let _poll = if expands {
+        Some(record_expansion(&before, &trial)?)
+    } else {
+        None
+    };
+    let updated = config::update_in(store, expected, |c, _| {
+        let was = c.watch.clone();
+        change(&mut c.watch)?;
+        if !expands && watch_expands(&was, &c.watch) {
+            return Err(crate::t!("ops.watch_changed").to_string());
+        }
+        Ok(was != c.watch)
     })?;
-    Ok(PauseChanged {
+    Ok(WatchChanged {
         changed: updated.value,
         revision: updated.revision,
+        watch: updated.config.watch,
+        legacy: updated.legacy.filter(|l| updated.saved && l.changed_behavior()),
+    })
+}
+
+/// 監視するフォルダーを足す。実在するフォルダー（絶対パス）だけを受け付ける。登録済みなら変更なし。
+pub fn watch_add(
+    store: &Store,
+    path: &str,
+    expected: Option<&Revision>,
+) -> OpResult<WatchChanged> {
+    let stored = watch_path(path).map_err(UpdateError::Rejected)?;
+    if !Path::new(&stored).is_dir() {
+        return Err(UpdateError::Rejected(crate::t!(
+            "ops.watch_missing_folder",
+            path = stored
+        )));
+    }
+    edit_watch(store, expected, |w| {
+        if !contains_path(&w.folders, &stored) {
+            w.folders.push(stored.clone());
+        }
+        Ok(())
+    })
+}
+
+/// 監視するフォルダーを外す（入力と同じ場所の項目をすべて外す。無ければ変更なし）。
+pub fn watch_remove(
+    store: &Store,
+    path: &str,
+    expected: Option<&Revision>,
+) -> OpResult<WatchChanged> {
+    let keys = match_keys(path.trim());
+    edit_watch(store, expected, |w| {
+        w.folders
+            .retain(|p| !keys.contains(&normalize_root(p, windows())));
+        Ok(())
+    })
+}
+
+/// 対象外のフォルダーを足す（`excluded = true`）・外す（false）。一時停止・再開の代わり。
+/// 実在しなくてもよい（絶対パスであること）。足すのは範囲が狭まる操作、外すのは広がる操作。
+pub fn set_excluded(
+    store: &Store,
+    path: &str,
+    excluded: bool,
+    expected: Option<&Revision>,
+) -> OpResult<WatchChanged> {
+    let stored = watch_path(path).map_err(UpdateError::Rejected)?;
+    let keys = match_keys(path.trim());
+    edit_watch(store, expected, |w| {
+        if excluded {
+            if !contains_path(&w.exclude, &stored) {
+                w.exclude.push(stored.clone());
+            }
+        } else {
+            w.exclude
+                .retain(|p| !keys.contains(&normalize_root(p, windows())));
+        }
+        Ok(())
+    })
+}
+
+/// `root` 自身の除外項目を外しても `root` を対象外にしたままの、親フォルダーの除外項目（自身と親の両方で
+/// 除外されている場合を含む）。親の除外のパスは正規化後の表記で返す。`resume` はこのときの再開を断る。
+pub fn excluded_by_parent(watch: &Watch, root: &str) -> Option<String> {
+    let keys = match_keys(root.trim());
+    let mut rest = watch.clone();
+    rest.exclude
+        .retain(|p| !keys.contains(&normalize_root(p, windows())));
+    let canonical = rest.canonicalized();
+    canonical
+        .exclude
+        .into_iter()
+        .find(|base| {
+            let base_key = normalize_root(base, windows());
+            keys.iter()
+                .any(|key| *key != base_key && config::is_within(key, &base_key))
+        })
+}
+
+/// `pause` の対（リポジトリのルートの除外を外す）。`root` 自身の除外項目を外した後も、親フォルダーの除外の
+/// 配下に残るときは、外しても対象外のままなので、その親の除外のパスを示して断る（設定は書かない）。
+pub fn resume(store: &Store, root: &str, expected: Option<&Revision>) -> OpResult<WatchChanged> {
+    if let Some(config) = peek(store, expected)? {
+        // 自身の項目を外した後の範囲で、親の除外が残るかを見る（自身と親の両方で除外されている場合を含む）。
+        if let Some(parent) = excluded_by_parent(&config.watch, root) {
+            return Err(UpdateError::Rejected(crate::t!(
+                "ops.resume_parent_excluded",
+                path = parent
+            )));
+        }
+    }
+    set_excluded(store, root, false, expected)
+}
+
+/// 対象ブランチを置き換える。空なら既定（main・master）へ戻す。重複と前後の空白は除く。
+pub fn set_branches(
+    store: &Store,
+    branches: Vec<String>,
+    expected: Option<&Revision>,
+) -> OpResult<WatchChanged> {
+    let mut list: Vec<String> = Vec::new();
+    for branch in branches.iter().map(|b| b.trim().to_string()) {
+        if !list.contains(&branch) {
+            list.push(branch);
+        }
+    }
+    edit_watch(store, expected, |w| {
+        w.branches = list.clone();
+        Ok(())
     })
 }
 
@@ -376,15 +363,11 @@ pub fn read_history(store: &Store, id: &str) -> OpResult<(Vec<u8>, Loaded)> {
 /// 復元前の内容も履歴に退避されるので、復元自体も取り消せる。
 /// 書き込むのは解釈した設定を整形し直した内容（意味は同じ。コメントや書式は戻らない）。
 ///
-/// 登録が増える復元（解除済みの登録が戻る・新しく増える）の扱い:
-/// - 復元後に有効な登録（一時停止でも移行由来の停止でもない）が増える、または既存の登録が有効に変わる
-///   場合は拒否し、`enable` へ案内する。push は remote・upstream の確認と既定ブランチの絞り込みを行う
-///   `enable` だけが経路。
-/// - 停止中（paused・移行由来）の登録が増える場合は、保存の前に `maintenance::baseline` で起点を記録する。
-///   記録しないと、解除していた間の push が「新しい push」として処理されてしまう（enable と同じ理由）。
-///   起点の記録は poll ロックを取るので設定ロックの外で行い、ロック順は「poll → 設定」の一方向を保つ。
-///   ロック内では増える登録を判定し直し、起点を記録していない登録が増える（間に設定が変わった）なら
-///   何も書かずに拒否する。
+/// 監視の範囲が広がる復元（解除済みのフォルダーが戻る・除外が外れる・ブランチが増える）は、保存の前に
+/// poll ロックの下で `maintenance::record_watch_expanded(before, after)`（`before` は復元前の範囲）を
+/// 記録する（範囲外だった間の push を、範囲に戻った後の最初の hook で処理しないため。フォルダーの追加と
+/// 同じ理由）。保守の実行中は poll ロックを待たずに断る（`maint.busy`）。ロック内で範囲が広がると
+/// 分かったのに記録していなければ（間に設定が変わった）、何も書かずに拒否する。
 pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult<Updated<()>> {
     let (_, loaded) = read_history(store, id)?;
     let restored = match loaded {
@@ -403,71 +386,22 @@ pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult
             )));
         }
     };
-    // 事前確認（ロックなし）: 有効化の拒否と、増える登録の起点の記録。
+    // 事前確認（ロックなし）: 範囲が広がるなら記録する。
     let current = peek(store, expected)?.unwrap_or_default();
-    if let Some(root) = restore_becomes_active(&current, &restored) {
-        return Err(UpdateError::Rejected(restore_push_refusal(&root)));
-    }
-    let added = added_registrations(&current, &restored);
-    for root in &added {
-        maintenance::baseline(Path::new(root)).map_err(|e| {
-            UpdateError::Io(crate::t!(
-                "ops.restore_baseline_failed",
-                repo = root,
-                error = e
-            ))
-        })?;
-    }
-    let baselined: HashSet<String> = added
-        .iter()
-        .map(|r| config::normalize_root(r, windows()))
-        .collect();
+    let expands = watch_expands(&current.watch, &restored.watch);
+    let _poll = if expands {
+        Some(record_expansion(&current.watch, &restored.watch)?)
+    } else {
+        None
+    };
     edit(store, expected, |c| {
         // ロック内で同じ判定をやり直す（事前確認と保存の間に設定が変わりうるため）。
-        if let Some(root) = restore_becomes_active(c, &restored) {
-            return Err(restore_push_refusal(&root));
-        }
-        if let Some(root) = added_registrations(c, &restored)
-            .into_iter()
-            .find(|r| !baselined.contains(&config::normalize_root(r, windows())))
-        {
-            return Err(crate::t!("ops.restore_changed", repo = root));
+        if !expands && watch_expands(&c.watch, &restored.watch) {
+            return Err(crate::t!("ops.watch_changed").to_string());
         }
         *c = restored;
         Ok(())
     })
-}
-
-/// `before` に無く `after` にある登録の root（root は OS の規則で正規化して比べる）。
-fn added_registrations(before: &Config, after: &Config) -> Vec<String> {
-    after
-        .repository
-        .iter()
-        .filter(|r| find_repo(before, &r.root).is_none())
-        .map(|r| r.root.clone())
-        .collect()
-}
-
-/// 復元で有効になる登録（新しく増える、または停止中・移行由来の停止から有効に変わる）の root。無ければ None。
-fn restore_becomes_active(before: &Config, after: &Config) -> Option<String> {
-    after
-        .repository
-        .iter()
-        .find(|r| {
-            r.is_active()
-                && find_repo(before, &r.root).is_none_or(|i| !before.repository[i].is_active())
-        })
-        .map(|r| r.root.clone())
-}
-
-/// 復元を有効化のため拒否するときの説明（拒否しないなら None）。画面の事前確認（preview）でも使い、
-/// 確認画面を出してから拒否する遠回りを避ける。
-pub fn restore_refusal(current: &Config, restored: &Config) -> Option<String> {
-    restore_becomes_active(current, restored).map(|root| restore_push_refusal(&root))
-}
-
-fn restore_push_refusal(root: &str) -> String {
-    crate::t!("ops.restore_push", repo = root)
 }
 
 // ---------------------------------------------------------------------------
@@ -477,10 +411,8 @@ fn restore_push_refusal(root: &str) -> String {
 /// 判定で見送ったときの利用者向けの説明。
 pub fn skip_message(reason: SkipReason) -> &'static str {
     match reason {
-        SkipReason::NotEnrolled => crate::t!("ops.skip_not_enrolled"),
-        SkipReason::Paused => crate::t!("ops.skip_paused"),
-        SkipReason::Migrated => crate::t!("ops.skip_migrated"),
-        SkipReason::RemoteMismatch => crate::t!("ops.skip_remote_mismatch"),
+        SkipReason::NotWatched => crate::t!("ops.skip_not_watched"),
+        SkipReason::Excluded => crate::t!("ops.skip_excluded"),
         SkipReason::BranchNotAllowed => crate::t!("ops.skip_branch"),
     }
 }
@@ -499,7 +431,7 @@ pub fn run_now(store: &Store, root: &Path) -> Result<RunNow, String> {
 }
 
 /// `run-now --documents` の絞り込み。指定した種類だけを処理するオプションを作る。
-/// 拒否するもの: 設定に定義が無いカスタム種類、このリポジトリで有効でない種類
+/// 拒否するもの: 設定に定義が無いカスタム種類、対象の文書（`defaults.documents`）にない種類
 /// （有効にしていない種類を run-now で勝手に動かさない）。worker を起動する前に判定する。
 fn narrow_to_documents(
     config: &Config,
@@ -574,8 +506,12 @@ pub fn run_now_reported(
             ));
         }
     };
-    let (branch, urls) = maintenance::push_target(root).ok_or(crate::t!("ops.run_no_upstream"))?;
-    let decision = config::resolve(&config, root, &urls, &branch);
+    // サブモジュールは hook と同じ判定で断る（監視の対象外）。
+    if maintenance::is_submodule(root) {
+        return Err(crate::t!("ops.skip_submodule").into());
+    }
+    let (branch, _urls) = maintenance::push_target(root).ok_or(crate::t!("ops.run_no_upstream"))?;
+    let decision = config::resolve(&config.with_canonical_watch(), root, &branch);
     if let Some(reason) = decision.skip_reason {
         return Err(skip_message(reason).into());
     }
@@ -623,7 +559,7 @@ pub enum TemplateState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KindView {
     pub kind: kinds::ResolvedKind,
-    /// 登録済みで、このリポジトリの対象文書に含まれているか。
+    /// 監視の対象で、対象の文書（`defaults.documents`）に含まれているか。
     pub enabled: bool,
     pub files: Vec<KindFileView>,
     /// 設定上のテンプレート指定（`builtin` / `none` / `templates/<名前>.md`）。
@@ -637,7 +573,8 @@ pub struct KindView {
 pub struct DocsOverview {
     /// 設定ファイルがあるか（無いときは組み込み既定だけを示す）。
     pub config_present: bool,
-    pub registered: bool,
+    /// 監視フォルダーの配下にあり、除外されていないか（ブランチは問わない）。
+    pub watched: bool,
     pub kinds: Vec<KindView>,
 }
 
@@ -716,11 +653,23 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
             ));
         }
     };
-    let root_text = root.to_string_lossy().into_owned();
-    let repo = find_repo(&config, &root_text).map(|i| &config.repository[i]);
-    let enabled_docs: &[Document] = repo
-        .map(|r| r.documents.as_deref().unwrap_or(&config.defaults.documents))
-        .unwrap_or(&[]);
+    // ブランチは問わない（フォルダーの配下かどうかだけを見るので、実効ブランチの先頭を渡す）。
+    let branch = config
+        .watch
+        .effective_branches()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let decision = config::resolve(&config.with_canonical_watch(), root, &branch);
+    let watched = !matches!(
+        decision.skip_reason,
+        Some(SkipReason::NotWatched | SkipReason::Excluded)
+    );
+    let enabled_docs: &[Document] = if watched {
+        &config.defaults.documents
+    } else {
+        &[]
+    };
     let mut runs = timing::read_kind_runs(root);
     // 表示順: 組み込み 4 種、続いて定義済みのカスタム（id 順）。
     let mut documents: Vec<Document> = Document::BUILTIN.to_vec();
@@ -751,7 +700,7 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
         .collect();
     Ok(DocsOverview {
         config_present,
-        registered: repo.is_some(),
+        watched,
         kinds,
     })
 }

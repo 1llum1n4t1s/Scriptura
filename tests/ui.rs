@@ -18,7 +18,7 @@ use common::Scratch;
 use http_body_util::BodyExt;
 use regex::Regex;
 use scriptura::{
-    config::{self, Config, Loaded, Permission, Policy, Store},
+    config::{self, Config, Loaded, Permission, Store},
     ui::{self, AppState},
 };
 use std::{
@@ -278,20 +278,49 @@ impl Fx {
         }
     }
 
-    /// 画面から有効化する（常に確認画面を挟む）。登録の root を返す。
+    /// 画面から `repo` の親フォルダーを監視フォルダーに足し（範囲が広がるので確認画面を挟む）、
+    /// 現在の push を処理済みにして状態 DB へ記録する。状態 DB のキー（正規化した root）を返す。
     async fn enable(&self, repo: &Path) -> String {
-        let rev = self.revision();
-        let repo_text = repo.to_string_lossy().into_owned();
-        let r = self
-            .post_confirmed(
-                "/repos/enable",
-                &[("revision", rev.as_str()), ("repo", repo_text.as_str())],
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-        let c = self.config();
-        c.repository.last().unwrap().root.clone()
+        let folder = repo.parent().unwrap().to_string_lossy().into_owned();
+        let watched = match config::load_from(&self.store.config_file) {
+            Loaded::Ok(c) => c.watch.folders.iter().any(|f| {
+                f.trim_end_matches(['/', '\\']) == folder.trim_end_matches(['/', '\\'])
+            }),
+            _ => false,
+        };
+        if !watched {
+            let rev = self.revision();
+            let r = self
+                .post_confirmed(
+                    "/repos/watch/add",
+                    &[("revision", rev.as_str()), ("path", folder.as_str())],
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        }
+        // 現在の push を処理済み位置として状態 DB に記録する（保守はしない）。
+        let init = scriptura::maintenance::PollOptions {
+            initialize: true,
+            ..Default::default()
+        };
+        scriptura::maintenance::poll_repository_with(
+            repo,
+            init,
+            None,
+            &scriptura::maintenance::PollPlan::Silent,
+        )
+        .unwrap();
+        scriptura::timing::repo_key(repo).expect("状態 DB のキー")
     }
+}
+
+/// 次の秒の頭まで待つ（reflog の時刻は整数秒なので、前後の操作を別の秒に分ける）。
+fn next_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let rest = 1_000_000_000 - u64::from(now.subsec_nanos());
+    std::thread::sleep(std::time::Duration::from_nanos(rest + 20_000_000));
 }
 
 fn make_repo(path: &Path) {
@@ -722,7 +751,7 @@ async fn get_pages_render_without_creating_state_or_config() {
         .post("/settings/general", &[("revision", "x"), ("policy", "all")])
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
-    assert_eq!(fx.get("/repos/0").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(fx.get("/repos/0").await.status, StatusCode::SEE_OTHER);
     assert_eq!(
         fx.get("/settings/history/..%2Fconfig.toml").await.status,
         StatusCode::NOT_FOUND
@@ -869,17 +898,9 @@ async fn dangerous_change_needs_a_one_time_nonce_bound_to_the_content() {
 
 #[test]
 fn dangers_cover_the_listed_changes() {
-    let repo = |root: &str| config::Repository {
-        root: root.into(),
-        remote: None,
-        branches: Vec::new(),
-        documents: None,
-        exclude: Vec::new(),
-        paused: false,
-        migrated_from: None,
-    };
     let mut before = Config::default();
-    before.repository.push(repo("D:/r1"));
+    before.watch.folders.push("D:/w1".into());
+    before.watch.exclude.push("D:/w1/skip".into());
     assert!(ui::dangers(&before, &before).is_empty());
     let check = |f: &dyn Fn(&mut Config), needle: &str| {
         let mut after = before.clone();
@@ -889,13 +910,10 @@ fn dangers_cover_the_listed_changes() {
             list.iter().any(|d| d.contains(needle)),
             "{needle}: {list:?}"
         );
+        // 範囲が広がる変更は、ops が記録を要する変更と一致する。
+        assert!(scriptura::ops::watch_expands(&before.watch, &after.watch) || needle == "bypass" || needle == "docs/ARCH.md");
     };
     check(&|c| c.worker.permission = Permission::Bypass, "bypass");
-    check(&|c| c.enrollment.policy = Policy::All, "all");
-    check(
-        &|c| c.enrollment.policy = Policy::RemoteOwner,
-        "remote-owner",
-    );
     check(
         &|c| {
             c.kinds.insert(
@@ -909,40 +927,24 @@ fn dangers_cover_the_listed_changes() {
         },
         "docs/ARCH.md",
     );
-    check(&|c| c.repository.clear(), "登録を解除");
-    // 有効な登録が増える（履歴の復元で解除済みの登録が戻るなど）と、確認を挟む。
-    check(
-        &|c| c.repository.push(repo("D:/r2")),
-        "D:/r2 の登録を有効に",
-    );
-    // 一時停止から再開する変更も、有効な登録が増えるので確認を挟む。
-    let mut paused = before.clone();
-    paused.repository[0].paused = true;
-    let mut resumed = paused.clone();
-    resumed.repository[0].paused = false;
-    assert!(
-        ui::dangers(&paused, &resumed)
-            .iter()
-            .any(|d| d.contains("D:/r1 の登録を有効に"))
-    );
-    // 停止中（一時停止・移行由来）の登録の追加は worker が動かないので危険ではない。
-    let mut stopped = before.clone();
-    let mut r3 = repo("D:/r3");
-    r3.paused = true;
-    stopped.repository.push(r3);
-    let mut migrated = before.clone();
-    let mut r4 = repo("D:/r4");
-    r4.migrated_from = Some(config::MigratedFrom::Propose);
-    migrated.repository.push(r4);
-    assert!(ui::dangers(&before, &stopped).is_empty());
-    assert!(ui::dangers(&before, &migrated).is_empty());
-    // 同意の記録・既定のモードは廃止した（確認の文面にも出さない）。
-    for list in [
-        ui::dangers(&before, &stopped),
-        ui::dangers(&before, &migrated),
-    ] {
-        assert!(list.iter().all(|d| !d.contains("同意")));
-    }
+    // 範囲が広がる 3 つの変更（フォルダーの追加・除外の解除・ブランチの追加）は確認を挟む。
+    check(&|c| c.watch.folders.push("D:/w2".into()), "D:/w2");
+    check(&|c| c.watch.exclude.clear(), "D:/w1/skip");
+    check(&|c| c.watch.branches = vec!["release".into()], "release");
+    // 書き方の違い（区切り・大文字小文字・末尾の区切り）だけなら同じフォルダーなので、確認は要らない。
+    let mut same = before.clone();
+    same.watch.folders = vec!["d:\\w1\\".into()];
+    assert!(ui::dangers(&before, &same).is_empty());
+    assert!(!scriptura::ops::watch_expands(&before.watch, &same.watch));
+    // 範囲が狭まる変更（フォルダーを外す・除外を足す・ブランチを減らす）は危険ではない。
+    let mut wide = before.clone();
+    wide.watch.branches = vec!["main".into(), "master".into(), "release".into()];
+    let mut narrow = before.clone();
+    narrow.watch.folders.clear();
+    narrow.watch.exclude.push("D:/w1/more".into());
+    assert!(ui::dangers(&before, &narrow).is_empty());
+    assert!(!scriptura::ops::watch_expands(&before.watch, &narrow.watch));
+    assert!(ui::dangers(&wide, &before).is_empty());
     // bypass から restricted へ戻す変更は危険ではない。
     let mut a = before.clone();
     a.worker.permission = Permission::Bypass;
@@ -952,71 +954,66 @@ fn dangers_cover_the_listed_changes() {
 }
 
 // ---------------------------------------------------------------------------
-// リポジトリ: 有効化・一時停止・対象文書・解除・run-now
+// 監視の範囲: フォルダー・除外・ブランチ・run-now
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn enable_from_ui_always_confirms_and_saves_schema_3() {
+async fn widening_the_watch_range_always_confirms_and_saves_schema_4() {
     let fx = Fx::new().await;
-    let rev = fx.revision();
-    let repo = fx.repo.to_string_lossy().into_owned();
-    // 有効化は常に二段階確認（1 回目は書き込まない）。同意・モードの欄は無い。
+    let folder = fx.base.to_string_lossy().into_owned();
+    // 1 つも無いうちの一覧は案内を出し、登録の欄（有効化・取り込み方針）は無い。
     let page = fx.get("/repos").await;
-    for gone in ["name=\"mode\"", "name=\"consent\"", "consent_version"] {
+    for gone in ["action=\"/repos/enable\"", "action=\"/repos/enrollment\""] {
         assert!(!page.body.contains(gone), "{gone}");
     }
-    let pairs = [
-        ("revision", rev.as_str()),
-        ("repo", repo.as_str()),
-        ("documents", "AGENTS.md"),
-        ("documents", "README.md"),
-    ];
-    let first = fx.post("/repos/enable", &pairs).await;
-    assert_eq!(first.status, StatusCode::OK);
-    assert!(first.body.contains("を有効化します"), "{}", first.body);
-    assert!(!fx.store.config_file.exists());
-    let r = fx
-        .post_exact("/repos/enable", &hidden_fields(&first.body))
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/repos/0?msg=enabled");
-    let c = fx.config();
-    assert_eq!(c.schema, 3);
-    assert_eq!(c.repository.len(), 1);
-    assert!(c.repository[0].is_active());
-    assert_eq!(
-        c.repository[0].documents,
-        Some(vec![config::Document::Agents, config::Document::Readme])
-    );
-    let text = fs::read_to_string(&fx.store.config_file).unwrap();
-    assert!(
-        !text.contains("consent") && !text.contains("\nmode ="),
-        "{text}"
-    );
-    // 詳細画面と一覧に出る（モードの欄・更新案の欄は無い）。
-    let r = fx.get("/repos/0").await;
-    assert_eq!(r.status, StatusCode::OK);
-    for gone in ["propose", "action=\"/repos/mode\"", "/proposals"] {
-        assert!(!r.body.contains(gone), "{gone}");
+    for part in ["watch-folders", "watch-exclude", "watch-branches", "known-repos"] {
+        assert!(page.body.contains(&format!("id=\"{part}\"")), "{part}");
     }
-    assert!(fx.get("/repos").await.body.contains("/repos/0"));
-    // remote の無いリポジトリは有効化できない（確認の後に ops が拒否し、登録は増えない）。
-    let lonely = fx.base.join("lonely");
-    make_repo(&lonely);
-    let lonely_text = lonely.to_string_lossy().into_owned();
+    // 書き方の違う同じフォルダー（".." を含む）でも、広がる操作は確認画面を挟み、確認前は書かない。
     let rev = fx.revision();
+    let spelled = format!("{}/repo/..", folder.replace('\\', "/"));
     let first = fx
         .post(
-            "/repos/enable",
-            &[("revision", rev.as_str()), ("repo", lonely_text.as_str())],
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", spelled.as_str())],
         )
         .await;
-    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("確認してください"), "{}", first.body);
+    assert!(first.body.contains("監視フォルダーに"), "{}", first.body);
+    assert!(!fx.store.config_file.exists());
     let r = fx
-        .post_exact("/repos/enable", &hidden_fields(&first.body))
+        .post_exact("/repos/watch/add", &hidden_fields(&first.body))
         .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert_eq!(fx.config().repository.len(), 1);
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/repos?msg=saved");
+    let c = fx.config();
+    assert_eq!(c.schema, 4);
+    assert_eq!(c.watch.folders.len(), 1);
+    assert!(!c.watch.folders[0].contains(".."), "{:?}", c.watch.folders);
+    // 同じフォルダーをもう一度足しても変わらず、確認も要らない。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", folder.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/repos?msg=unchanged");
+    // 絶対パスでない・空の入力は 400（書かない）。
+    for bad in ["relative/dir", "  "] {
+        let rev = fx.revision();
+        let r = fx
+            .post(
+                "/repos/watch/add",
+                &[("revision", rev.as_str()), ("path", bad)],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+    }
+    // 画面には追加したフォルダーが出る。
+    assert!(fx.get("/repos").await.body.contains("action=\"/repos/watch/remove\""));
     // 変更履歴は ops 経由の保存なので、初回作成では退避なし。
     assert!(
         fx.get("/settings/history")
@@ -1027,90 +1024,201 @@ async fn enable_from_ui_always_confirms_and_saves_schema_3() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repository_operations_go_through_ops() {
+async fn exclusions_and_branches_confirm_only_when_they_widen_the_range() {
     let fx = Fx::new().await;
     let root = fx.enable(&fx.repo).await;
-    // 一時停止・再開。
-    let rev = fx.revision();
-    let r = fx
-        .post("/repos/pause", &[("revision", &rev), ("root", &root)])
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(fx.config().repository[0].paused);
-    let rev = fx.revision();
-    // 再開は有効な登録が増えるので確認を挟む。
-    let r = fx
-        .post_confirmed("/repos/resume", &[("revision", &rev), ("root", &root)])
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(!fx.config().repository[0].paused);
-    // モードの変更は無い（廃止した URL は受け付けず、設定は変わらない。/repos/{n} は GET だけなので 405）。
+    let skip = fx.repo.to_string_lossy().into_owned();
+    // 除外を足すのは範囲が狭まるので確認なし。
     let rev = fx.revision();
     let r = fx
         .post(
-            "/repos/mode",
-            &[("revision", &rev), ("root", &root), ("mode", "off")],
+            "/repos/exclude/add",
+            &[("revision", rev.as_str()), ("path", skip.as_str())],
         )
         .await;
-    assert!(
-        matches!(
-            r.status,
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        ),
-        "{}",
-        r.status
-    );
-    assert_eq!(fx.revision(), rev);
-    // 対象文書: CHANGELOG を追加 → 既定に戻す。
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.exclude.len(), 1);
+    // 除外の中のリポジトリも一覧と詳細に残り、「除外中」と再開の入口が出る。
+    let list = fx.get("/repos").await.body;
+    assert!(list.contains("除外中"), "{list}");
+    let detail = fx.get(&view_path(&root)).await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.body);
+    assert!(detail.body.contains("action=\"/repos/exclude/remove\""));
+    // 除外を外す（再開）は範囲が広がるので確認を挟む。詳細から押したら詳細へ戻る。
+    let rev = fx.revision();
     let r = fx
-        .post(
-            "/repos/documents",
+        .post_confirmed(
+            "/repos/exclude/remove",
             &[
-                ("revision", &rev),
-                ("root", &root),
-                ("documents", "README.md"),
-                ("documents", "CHANGELOG.md"),
+                ("revision", rev.as_str()),
+                ("path", skip.as_str()),
+                ("from", "view"),
             ],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(
-        fx.config().repository[0].documents,
-        Some(vec![config::Document::Readme, config::Document::Changelog])
-    );
+    assert!(r.location().starts_with("/repos/view?root="), "{}", r.location());
+    assert!(fx.config().watch.exclude.is_empty());
+    // ブランチ: 既定（main・master）への追加は確認、減らすのは確認なし、空は既定へ戻す。
+    let rev = fx.revision();
+    let r = fx
+        .post_confirmed(
+            "/repos/branches",
+            &[("revision", rev.as_str()), ("branches", "main, release")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.branches, vec!["main", "release"]);
     let rev = fx.revision();
     let r = fx
         .post(
-            "/repos/documents",
-            &[("revision", &rev), ("root", &root), ("use_default", "1")],
+            "/repos/branches",
+            &[("revision", rev.as_str()), ("branches", "main")],
         )
         .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert_eq!(fx.config().repository[0].documents, None);
-    // 未登録の root は 404。
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.branches, vec!["main"]);
+    let rev = fx.revision();
+    // main だけの状態から既定（main・master）へ戻すと master が増えるので、確認を挟む。
+    let r = fx
+        .post_confirmed(
+            "/repos/branches",
+            &[("revision", rev.as_str()), ("branches", "")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(fx.config().watch.branches.is_empty());
+    // フォルダーを外すのは確認なし。
+    let folder = fx.config().watch.folders[0].clone();
     let rev = fx.revision();
     let r = fx
         .post(
-            "/repos/pause",
-            &[("revision", &rev), ("root", "D:/not/registered")],
+            "/repos/watch/remove",
+            &[("revision", rev.as_str()), ("path", folder.as_str())],
         )
         .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    // 解除は二段階確認。
-    let first = fx
-        .post("/repos/disable", &[("revision", &rev), ("root", &root)])
-        .await;
-    assert_eq!(first.status, StatusCode::OK);
-    assert!(first.body.contains("登録を解除"));
-    assert_eq!(fx.config().repository.len(), 1);
-    let r = fx
-        .post_exact("/repos/disable", &hidden_fields(&first.body))
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert!(fx.config().repository.is_empty());
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(fx.config().watch.folders.is_empty());
+    // 範囲の外になった既知のリポジトリは詳細も 404（一覧にも出ない）。
+    assert_eq!(fx.get(&view_path(&root)).await.status, StatusCode::NOT_FOUND);
     // 変更のたびに直前の版が履歴へ退避されている。
     let history = scriptura::ops::history(&fx.store).unwrap();
     assert!(history.len() >= 5, "{}", history.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_is_refused_and_not_offered_when_a_parent_folder_is_excluded() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    // enable は base を監視する。さらに上のフォルダーを監視し、base を対象外にする（リポジトリは親の除外の配下）。
+    let outer = fx.base.parent().unwrap().to_string_lossy().into_owned();
+    let rev = fx.revision();
+    let r = fx
+        .post_confirmed(
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", outer.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let parent = fx.base.to_string_lossy().into_owned();
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/exclude/add",
+            &[("revision", rev.as_str()), ("path", parent.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // 詳細は、再開の代わりに親の除外が理由であることを示す。
+    let detail = fx.get(&view_path(&root)).await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.body);
+    assert!(detail.body.contains("親フォルダーが除外されている"), "{}", detail.body);
+    assert!(!detail.body.contains("action=\"/repos/exclude/remove\""));
+    // 古い画面などから再開を送っても、何も変えずに断る。
+    let before = fx.config();
+    let rev = fx.revision();
+    let repo_path = fx.repo.to_string_lossy().into_owned();
+    let r = fx
+        .post(
+            "/repos/exclude/remove",
+            &[
+                ("revision", rev.as_str()),
+                ("path", repo_path.as_str()),
+                ("from", "view"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("watch exclude remove"), "{}", r.body);
+    assert_eq!(fx.config(), before);
+    // 一覧画面の除外の解除（`from` なし）は再開ではないので、親の除外があっても、その項目だけを外す。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/exclude/add",
+            &[("revision", rev.as_str()), ("path", repo_path.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.exclude.len(), 2);
+    let rev = fx.revision();
+    let r = fx
+        .post_confirmed(
+            "/repos/exclude/remove",
+            &[("revision", rev.as_str()), ("path", repo_path.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.exclude, before.watch.exclude, "子の項目だけが外れ、親の除外は残る");
+}
+
+/// クエリの値として符号化する。
+fn enc(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// 既知のリポジトリの詳細画面の URL。
+fn view_path(root: &str) -> String {
+    format!(
+        "/repos/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("root", root)
+            .finish()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_registration_urls_are_stale_and_unknown_roots_are_404() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    // 旧い登録・取り込み方針・停止・対象文書・解除の POST は 400 で、設定を変えない。
+    let rev = fx.revision();
+    for old in [
+        "/repos/enable",
+        "/repos/enrollment",
+        "/repos/pause",
+        "/repos/resume",
+        "/repos/documents",
+        "/repos/disable",
+    ] {
+        let r = fx
+            .post(old, &[("revision", rev.as_str()), ("root", root.as_str())])
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{old}: {}", r.body);
+        assert!(r.body.contains("読み込み直"), "{old}: {}", r.body);
+    }
+    assert_eq!(fx.revision(), rev);
+    // 旧い /repos/{n} は一覧へ転送する。
+    let r = fx.get("/repos/0").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/repos");
+    // 詳細は、既知で範囲の中のルートだけ。
+    assert_eq!(fx.get(&view_path(&root)).await.status, StatusCode::OK);
+    for unknown in ["D:/not/known", "", ".."] {
+        let r = fx.get(&view_path(unknown)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{unknown}");
+    }
+    assert_eq!(fx.get("/repos/view").await.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1704,26 +1812,17 @@ async fn old_kind_screens_redirect_and_old_posts_are_refused() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn enrollment_lives_on_repos_confirms_policy_and_is_saved_apart_from_documents() {
+async fn watch_range_lives_on_repos_and_is_saved_apart_from_documents() {
     let fx = Fx::new().await;
-    // 自動登録は「リポジトリ」画面（一覧 → 登録 → 自動登録の順の折りたたみ）にあり、文書の画面には無い。
+    // 監視の範囲は「リポジトリ」画面にあり、文書の画面には無い。
     let page = fx.get("/repos").await;
-    assert!(page.body.contains(r#"action="/repos/enrollment""#));
-    let at = |needle: &str| page.body.find(needle).unwrap_or_else(|| panic!("{needle}"));
-    assert!(at("まだ登録がありません") < at(r#"action="/repos/enable""#));
-    assert!(at(r#"action="/repos/enable""#) < at(r#"action="/repos/enrollment""#));
-    // 登録も自動登録も折りたたみ（`<details class="panel">`）。登録は 0 件なので開いている。
-    assert_eq!(page.body.matches(r#"<details class="panel""#).count(), 2);
-    assert!(
-        page.body.contains(r#"<details class="panel" open>"#),
-        "{}",
-        page.body
-    );
+    for form in ["watch/add", "exclude/add", "branches"] {
+        assert!(page.body.contains(&format!("action=\"/repos/{form}\"")), "{form}");
+    }
     let docs = fx.get("/settings/documents").await;
-    for gone in ["name=\"policy\"", "name=\"owners\""] {
+    for gone in ["name=\"policy\"", "name=\"owners\"", "name=\"folders\""] {
         assert!(!docs.body.contains(gone), "{gone}");
     }
-    assert!(!fx.get("/repos").await.body.contains(r#"name="exclude""#));
     // 共通の指示は文書の画面から先に保存する。
     let rev = fx.revision();
     let r = fx
@@ -1737,54 +1836,26 @@ async fn enrollment_lives_on_repos_confirms_policy_and_is_saved_apart_from_docum
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    // 自動登録の方針を all にするのは確認画面が先（書き込まない）。
+    // 範囲の保存は、文書の共通設定を消さない。
+    let folder = fx.base.to_string_lossy().into_owned();
     let rev = fx.revision();
-    let pairs = [("revision", rev.as_str()), ("policy", "all")];
-    let before = fs::read(&fx.store.config_file).unwrap();
-    let first = fx.post("/repos/enrollment", &pairs).await;
-    assert_eq!(first.status, StatusCode::OK);
-    assert!(first.body.contains("all"));
-    assert_eq!(fs::read(&fx.store.config_file).unwrap(), before);
     let r = fx
-        .post_exact("/repos/enrollment", &hidden_fields(&first.body))
+        .post_confirmed(
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", folder.as_str())],
+        )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/repos?msg=saved");
     let c = fx.config();
-    assert_eq!(c.enrollment.policy, Policy::All);
-    // 自動登録の保存は、文書の共通設定を消さない。
+    assert_eq!(c.watch.folders.len(), 1);
     assert_eq!(c.defaults.instructions, "日本語で書く");
     assert_eq!(c.defaults.documents, vec![config::Document::Agents]);
-    // 逆に、文書の共通設定の保存は自動登録を消さない。
+    // 逆に、文書の共通設定の保存は範囲を消さない。
     let docs = fx.get("/settings/documents").await;
     let r = fx.submit(&docs.body, "/settings/documents").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(fx.config().enrollment.policy, Policy::All);
-    let rev = fx.revision();
-    let r = fx
-        .post(
-            "/settings/documents",
-            &[
-                ("revision", rev.as_str()),
-                ("documents", "AGENTS.md"),
-                ("instructions", "英語で書く"),
-            ],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    let c = fx.config();
-    assert_eq!(c.enrollment.policy, Policy::All);
-    assert_eq!(c.defaults.instructions, "英語で書く");
-    // 方針が不正なら 400（書かない）。
-    let rev = fx.revision();
-    let r = fx
-        .post(
-            "/repos/enrollment",
-            &[("revision", rev.as_str()), ("policy", "nope")],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    // 警告と確認の文面は、自動で commit・push することを伝える（概要に出る）。
+    assert_eq!(fx.config().watch.folders.len(), 1);
+    // 警告は、自動で commit・push することを伝える（概要に出る）。
     let overview = fx.get("/").await;
     assert!(
         overview.body.contains("自動で commit・push"),
@@ -1805,8 +1876,9 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     c.defaults.language = Some("en".into());
     c.defaults.max_chars = Some(3000);
     c.defaults.max_bytes = Some(40000);
-    c.enrollment.policy = Policy::RemoteOwner;
-    c.enrollment.owners = vec!["github.com/acme".into()];
+    c.watch.folders = vec![fx.base.to_string_lossy().into_owned()];
+    c.watch.exclude = vec![fx.base.join("skip").to_string_lossy().into_owned()];
+    c.watch.branches = vec!["main".into(), "release".into()];
     c.kinds.insert(
         "agents".into(),
         config::KindSettings {
@@ -1857,7 +1929,7 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     for (screen, action) in [
         ("/settings/documents?tab=common", "/settings/documents"),
         (KINDS_TAB, KINDS_ACTION),
-        ("/repos", "/repos/enrollment"),
+        ("/repos", "/repos/branches"),
     ] {
         let page = fx.get(screen).await;
         assert_eq!(page.status, StatusCode::OK, "{screen}");
@@ -2515,7 +2587,7 @@ async fn saving_defaults_without_a_config_file_records_no_overrides() {
     for (screen, action) in [
         ("/settings/documents?tab=common", "/settings/documents"),
         (KINDS_TAB, KINDS_ACTION),
-        ("/repos", "/repos/enrollment"),
+        ("/repos", "/repos/branches"),
     ] {
         let page = fx.get(screen).await;
         let r = fx.submit(&page.body, action).await;
@@ -2526,8 +2598,8 @@ async fn saving_defaults_without_a_config_file_records_no_overrides() {
     // 新しく作る設定には AGENTS・DESIGN の 3000 文字だけが入る（README・CHANGELOG には書かない）。
     assert_eq!(c.kinds, Config::initial().kinds);
     assert_eq!(c.defaults, defaults.defaults);
-    assert_eq!(c.enrollment.policy, Policy::Explicit);
-    assert!(c.enrollment.owners.is_empty());
+    assert!(c.watch.folders.is_empty() && c.watch.exclude.is_empty());
+    assert!(c.watch.branches.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2649,70 +2721,25 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn migrated_registration_is_not_resumable_and_enable_clears_it() {
-    let fx = Fx::new().await;
-    let root = fx.enable(&fx.repo).await;
-    scriptura::ops::edit(&fx.store, None, |c| {
-        c.repository[0].paused = true;
-        c.repository[0].migrated_from = Some(config::MigratedFrom::Propose);
-        Ok(())
-    })
-    .unwrap();
-    // 一覧・詳細・概要が「移行で停止」と案内し、詳細には再開ボタンも run-now も無い。
-    let list = fx.get("/repos").await;
-    assert!(list.body.contains("移行で停止"), "{}", list.body);
-    let page = fx.get("/repos/0").await;
-    assert!(page.body.contains("移行で停止"));
-    assert!(page.body.contains("有効化し直す"));
-    for gone in [
-        "action=\"/repos/resume\"",
-        "action=\"/repos/pause\"",
-        "action=\"/repos/run-now\"",
-    ] {
-        assert!(!page.body.contains(gone), "{gone}");
-    }
-    assert!(page.body.contains("action=\"/repos/enable\""));
-    let overview = fx.get("/").await;
-    assert!(
-        overview.body.contains("設定の移行で止めた登録が 1 件"),
-        "{}",
-        overview.body
-    );
-    // 再開の POST を直接送っても拒否される（有効化し直す案内つき）。
-    let rev = fx.revision();
-    let r = fx
-        .post("/repos/resume", &[("revision", &rev), ("root", &root)])
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(r.body.contains("有効化し直して"), "{}", r.body);
-    assert!(fx.config().repository[0].migrated_from.is_some());
-    // 有効化し直すと、移行由来の停止も一時停止も消える。
-    fx.enable(&fx.repo).await;
-    let c = fx.config();
-    assert_eq!(c.repository.len(), 1);
-    assert!(c.repository[0].migrated_from.is_none());
-    assert!(c.repository[0].is_active());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_config_is_shown_as_converted_without_being_rewritten() {
     let fx = Fx::new().await;
     let text = format!(
-        "schema = 2\n[[repository]]\nroot = '{}'\n",
+        "schema = 3\n[[repository]]\nroot = '{}'\n[enrollment]\npolicy = 'all'\n",
         fx.repo.to_string_lossy()
     );
     fs::write(&fx.store.config_file, &text).unwrap();
-    // 閲覧は旧形式のまま変換して表示するだけで、ファイルを書き換えない。
+    // 閲覧は旧形式のまま変換して表示するだけで、ファイルを書き換えない。登録は引き継がない。
     let r = fx.get("/").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.contains("旧形式"), "{}", r.body);
-    assert!(r.body.contains("移行で停止"), "{}", r.body);
+    assert!(r.body.contains("停止した登録: 1 件"), "{}", r.body);
+    assert!(r.body.contains("監視フォルダーを追加してください"), "{}", r.body);
     assert_eq!(fs::read_to_string(&fx.store.config_file).unwrap(), text);
-    for path in ["/repos", "/repos/0", "/settings/documents", "/settings/app"] {
+    for path in ["/repos", "/settings/documents", "/settings/app"] {
         assert_eq!(fx.get(path).await.status, StatusCode::OK, "{path}");
     }
     assert_eq!(fs::read_to_string(&fx.store.config_file).unwrap(), text);
-    // 設定を変えると新形式（schema 3）で保存され、直前の旧形式が変更履歴へ残る。
+    // 設定を変えると新形式（schema 4）で保存され、直前の旧形式が変更履歴へ残る。登録は残らない。
     let rev = fx.revision();
     let r = fx
         .post(
@@ -2722,8 +2749,8 @@ async fn legacy_config_is_shown_as_converted_without_being_rewritten() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let saved = fs::read_to_string(&fx.store.config_file).unwrap();
-    assert!(saved.contains("schema = 3"), "{saved}");
-    assert!(saved.contains("migrated_from"), "{saved}");
+    assert!(saved.contains("schema = 4"), "{saved}");
+    assert!(!saved.contains("repository") && !saved.contains("enrollment"), "{saved}");
     assert_eq!(scriptura::ops::history(&fx.store).unwrap().len(), 1);
     assert!(!fx.get("/").await.body.contains("旧形式"));
 }
@@ -2820,10 +2847,6 @@ async fn secrets_never_appear_in_pages() {
         env::set_var("GH_TOKEN", "ghp_SENTINELGHTOKEN000000000");
     }
     let root = fx.enable(&fx.repo).await;
-    // 資格情報入りの remote を設定に直接書く（画面は正規化した host/owner/repo だけを出す）。
-    let mut c = fx.config();
-    c.repository[0].remote = Some("https://user:SENTINELREMOTE@github.com/acme/repo.git".into());
-    config::save_to(&fx.store.config_file, &c).unwrap();
     // 処理済み位置のエラーと publication に資格情報入りの URL を仕込む。
     let db = scriptura::maintenance::open_state_db().unwrap();
     let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
@@ -2864,11 +2887,6 @@ async fn secrets_never_appear_in_pages() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let history_id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
-    assert!(
-        fs::read_to_string(fx.store.history_dir().join(&history_id))
-            .unwrap()
-            .contains("SENTINELREMOTE")
-    );
     let history_page = format!("/settings/history/{history_id}");
     // 検証エラーの文言（設定の値を含みうる）にも出さない。
     let rev = fx.revision();
@@ -2877,10 +2895,11 @@ async fn secrets_never_appear_in_pages() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let mut seen = r.body;
+    let detail = view_path(&root);
     for path in [
         "/",
         "/repos",
-        "/repos/0",
+        detail.as_str(),
         "/settings/documents",
         "/settings/documents?tab=kinds",
         "/settings/worker",
@@ -2897,7 +2916,6 @@ async fn secrets_never_appear_in_pages() {
     for sentinel in [
         "SENTINELAPIKEY",
         "SENTINELGHTOKEN",
-        "SENTINELREMOTE",
         "SENTINELCURSOR",
         "SENTINELPUB",
         "SENTINELHISTORY",
@@ -3044,29 +3062,42 @@ fn real_server_binds_loopback_on_port_zero_and_shuts_down_from_the_page() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_a_removed_paused_registration_records_its_baseline() {
+async fn restoring_a_removed_watch_folder_confirms_and_records_the_expansion() {
     let fx = Fx::new().await;
     let root = fx.enable(&fx.repo).await;
-    // 一時停止にしてから解除し（直前の内容 = 停止中の登録ありの版が履歴に残る）、解除中に push する。
-    scriptura::ops::set_paused(&fx.store, &root, true, None).unwrap();
-    scriptura::ops::disable(&fx.store, &root, None).unwrap();
-    let id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
-    fs::write(fx.repo.join("source.txt"), "pushed while disabled").unwrap();
-    git_in(&fx.repo, &["commit", "-am", "while disabled"]);
-    git_in(&fx.repo, &["push"]);
-    // 停止中の登録が戻る復元は、worker が動かないので確認なしで通る（有効な登録は増えない）。
+    let folder = fx.config().watch.folders[0].clone();
+    // フォルダーを外し（直前の内容 = フォルダーありの版が履歴に残る）、外している間に push する。
     let rev = fx.revision();
     let r = fx
         .post(
-            "/settings/history/restore",
-            &[("revision", &rev), ("id", &id)],
+            "/repos/watch/remove",
+            &[("revision", rev.as_str()), ("path", folder.as_str())],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(fx.config().repository.len(), 1);
-    assert!(fx.config().repository[0].paused);
-    // 復元時に起点を記録したので、再開しても解除中の push は処理しない（worker を起動しない）。
-    scriptura::ops::set_paused(&fx.store, &root, false, None).unwrap();
+    let id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
+    fs::write(fx.repo.join("source.txt"), "pushed while removed").unwrap();
+    git_in(&fx.repo, &["commit", "-am", "while removed"]);
+    git_in(&fx.repo, &["push"]);
+    // reflog の時刻は整数秒で、拡大と同じ秒の push は拡大の後とみなす。復元（拡大の記録）を次の秒にする。
+    next_second();
+    // 範囲が広がる復元は確認を挟み、確認前は書かない。
+    let rev = fx.revision();
+    let first = fx
+        .post(
+            "/settings/history/restore",
+            &[("revision", rev.as_str()), ("id", id.as_str())],
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("確認してください"), "{}", first.body);
+    assert!(fx.config().watch.folders.is_empty());
+    let r = fx
+        .post_exact("/settings/history/restore", &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(fx.config().watch.folders, vec![folder]);
+    // 復元時に起点を記録したので、戻した後でも外している間の push は処理しない（worker を起動しない）。
     let message = scriptura::maintenance::handle_hook(
         &serde_json::json!({"hook_event_name": "Stop", "cwd": fx.repo}),
     )
@@ -3074,9 +3105,10 @@ async fn restoring_a_removed_paused_registration_records_its_baseline() {
     assert_eq!(message, None);
     assert!(
         !fx.base.join("prompt.json").exists(),
-        "解除中の push で worker を起動してはならない"
+        "範囲の外にいた間の push で worker を起動してはならない"
     );
-    // 再開後の新しい push は通常どおり処理する。
+    // 戻した後の新しい push は通常どおり処理する。
+    next_second();
     fs::write(fx.repo.join("source.txt"), "after restore").unwrap();
     git_in(&fx.repo, &["commit", "-am", "after restore"]);
     git_in(&fx.repo, &["push"]);
@@ -3085,28 +3117,7 @@ async fn restoring_a_removed_paused_registration_records_its_baseline() {
     )
     .unwrap();
     assert!(fx.base.join("prompt.json").exists());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_a_version_that_activates_a_registration_is_refused_before_confirmation() {
-    let fx = Fx::new().await;
-    let root = fx.enable(&fx.repo).await;
-    // 有効な登録を持つ版を履歴に作る（一時停止にすると、直前の有効な版が退避される）。
-    scriptura::ops::set_paused(&fx.store, &root, true, None).unwrap();
-    let id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
-    let rev = fx.revision();
-    let r = fx
-        .post(
-            "/settings/history/restore",
-            &[("revision", &rev), ("id", &id)],
-        )
-        .await;
-    // 確認画面を出す前に拒否する（有効化は enable だけが経路）。
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(r.body.contains("保守が有効になる"), "{}", r.body);
-    assert!(!r.body.contains("確認してください"), "{}", r.body);
-    assert!(fx.config().repository[0].paused);
-    assert_eq!(fx.config().repository[0].root, root, "登録はそのまま");
+    assert!(scriptura::timing::repo_key(&fx.repo).is_some_and(|k| k == root));
 }
 
 // 画面の言語: Cookie（明示の選択）→ Accept-Language → 英語。選択欄は POST /language（CSRF 必須）で、
@@ -4283,9 +4294,9 @@ async fn non_resident_update_install_creates_no_handoff() {
     assert!(!handoff_file(&fx).exists());
 }
 
-/// 「アプリ」画面と自動登録の保存は、他の画面と同じ保護を通り、利用者の文面はエスケープされ、秘密値を出さない。
+/// 「アプリ」画面と監視の範囲の保存は、他の画面と同じ保護を通り、利用者の文面はエスケープされ、秘密値を出さない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_screen_and_enrollment_post_are_guarded_escaped_and_secret_free() {
+async fn app_screen_and_watch_post_are_guarded_escaped_and_secret_free() {
     let fx = Fx::new().await;
     unsafe {
         env::set_var("ANTHROPIC_API_KEY", "sk-ant-SENTINELAPPKEY0000");
@@ -4294,17 +4305,18 @@ async fn app_screen_and_enrollment_post_are_guarded_escaped_and_secret_free() {
     let r = fx.raw(get("/settings/app")).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(!r.body.contains("アプリの更新"), "{}", r.body);
-    // 自動登録の POST: Cookie 無し 401・CSRF 違い 403・Origin 違い 403・Origin 無し 403。書き込みはしない。
+    // 監視フォルダーの POST: Cookie 無し 401・CSRF 違い 403・Origin 違い 403・Origin 無し 403。書き込みはしない。
     let rev = fx.revision();
+    let folder = fx.base.to_string_lossy().into_owned();
     let body = |csrf: &str| {
         url::form_urlencoded::Serializer::new(String::new())
             .append_pair("csrf", csrf)
             .append_pair("revision", &rev)
-            .append_pair("policy", "explicit")
+            .append_pair("path", &folder)
             .finish()
     };
     let post = |origin: Option<&str>, cookie: Option<&str>, csrf: &str| {
-        let mut b = Request::post("/repos/enrollment")
+        let mut b = Request::post("/repos/watch/add")
             .header(header::HOST, HOST)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         if let Some(origin) = origin {
@@ -4327,20 +4339,16 @@ async fn app_screen_and_enrollment_post_are_guarded_escaped_and_secret_free() {
         assert_eq!(fx.raw(req).await.status.as_u16(), expected);
     }
     assert_eq!(
-        fx.get("/repos/enrollment").await.status,
+        fx.get("/repos/watch/add").await.status,
         StatusCode::METHOD_NOT_ALLOWED
     );
     assert!(!fx.store.config_file.exists());
     assert!(!fx.base.join("state").exists());
-    // 不正な owner は 400。入力した文字列はエスケープされて出る（そのままの HTML としては出ない）。
+    // 不正なパスは 400。入力した文字列はエスケープされて出る（そのままの HTML としては出ない）。
     let r = fx
         .post(
-            "/repos/enrollment",
-            &[
-                ("revision", rev.as_str()),
-                ("policy", "remote-owner"),
-                ("owners", "<script>alert(1)"),
-            ],
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", "<script>alert(1)")],
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
@@ -4387,7 +4395,11 @@ async fn overview_shows_the_five_latest_runs_and_the_repository_list_only() {
     assert!(r.body.contains("DOC6.md") && !r.body.contains("DOC0.md"));
     assert!(r.body.contains(r#"href="/history""#));
     assert!(r.body.contains("保守履歴をすべて見る"), "{}", r.body);
-    assert!(r.body.contains(r#"href="/repos/0""#));
+    assert!(
+        r.body.contains(&format!("href=\"{}\"", view_path(&root).replace('&', "&#38;"))),
+        "{}",
+        r.body
+    );
     for gone in ["id=\"updates\"", "設定ファイル", "設定の状態", "導入と設定"] {
         assert!(!r.body.contains(gone), "{gone}");
     }
@@ -4457,7 +4469,7 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
     assert!(!r.body.contains("/proposals"));
     assert!(!r.body.contains("<th>モード</th>"));
     assert!(r.body.contains("失敗"));
-    assert!(r.body.contains("href=\"/repos/0\""));
+    assert!(r.body.contains("href=\"/repos/view?root="), "{}", r.body);
     assert!(!r.body.contains("<script>alert(1)"));
     assert!(r.body.contains("&#60;script&#62;alert(1)"), "{}", r.body);
     assert!(!r.body.contains("u:tok@") && !r.body.contains("u:tok2@"));
@@ -4471,22 +4483,22 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
     // ヘッダーの「履歴」だけが強調され、設定のサブナビは出ない。
     assert!(r.body.contains("href=\"/history\" aria-current=\"page\""));
     assert!(!r.body.contains("class=\"subnav\""));
-    // 絞り込み: 登録済みのリポジトリ・全体・範囲外・不正値。
-    assert_eq!(fx.get("/history?repo=0").await.status, StatusCode::OK);
-    assert!(fx.get("/history?repo=0").await.body.contains("AGENTS.md"));
+    // 絞り込み: 既知のリポジトリ（ルートで指定）・全体・知らないルート・不正値。
+    let by_root = format!("/history?repo={}", enc(&root));
+    assert_eq!(fx.get(&by_root).await.status, StatusCode::OK);
+    assert!(fx.get(&by_root).await.body.contains("AGENTS.md"));
     assert_eq!(fx.get("/history?repo=").await.status, StatusCode::OK);
     for bad in [
         "/history?repo=9",
-        "/history?repo=x",
-        "/history?repo=-1",
+        "/history?repo=D%3A%2Fnot%2Fknown",
         "/history?before=0",
         "/history?before=x",
     ] {
         assert_eq!(fx.get(bad).await.status, StatusCode::BAD_REQUEST, "{bad}");
     }
-    // /repos/0 に最近の保守が出る。
-    let page = fx.get("/repos/0").await;
-    assert!(page.body.contains("/history?repo=0"));
+    // 詳細に最近の保守が出る。
+    let page = fx.get(&view_path(&root)).await;
+    assert!(page.body.contains("/history?repo="), "{}", page.body);
     assert!(page.body.contains("AGENTS.md +3"));
 }
 
@@ -4506,8 +4518,9 @@ async fn runs_page_filters_by_repository_and_pages_with_before() {
     drop(db);
     let all = fx.get("/history").await;
     assert!(all.body.contains("D:/unregistered/repo"), "{}", all.body);
-    // 登録解除済み（設定に無い）リポジトリはリンクにならず、パスだけが出る。
-    assert!(!all.body.contains("<a href=\"/repos/1\""));
+    // 既知でない（範囲の外・記録だけ残る）リポジトリはリンクにならず、パスだけが出る。
+    assert_eq!(all.body.matches("href=\"/repos/view?").count() > 0, true);
+    assert!(!all.body.contains("root=D%3A%2Funregistered"), "{}", all.body);
     // 50 件で区切られ、古い方へのリンクが出る。
     let next = Regex::new(r#"href="(/history\?before=\d+)""#)
         .unwrap()
@@ -4521,9 +4534,13 @@ async fn runs_page_filters_by_repository_and_pages_with_before() {
     assert!(!second.body.contains("D:/unregistered/repo"));
     assert!(!second.body.contains("古い記録を表示"));
     // リポジトリで絞ると、別のリポジトリの行は出ない。次のページのリンクも絞り込みを引き継ぐ。
-    let one = fx.get("/history?repo=0").await;
+    let one = fx.get(&format!("/history?repo={}", enc(&root))).await;
     assert!(!one.body.contains("D:/unregistered/repo"));
-    assert!(one.body.contains("repo=0&#38;before="), "{}", one.body);
+    assert!(
+        one.body.contains(&format!("repo={}&#38;before=", enc(&root).replace('&', "&#38;"))),
+        "{}",
+        one.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4875,19 +4892,20 @@ fn at(body: &str, needle: &str) -> usize {
     body.find(needle)
         .unwrap_or_else(|| panic!("{needle} が無い\n{body}"))
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overview_leads_with_repository_state_and_recent_runs_side_by_side() {
     let fx = Fx::new().await;
-    // 0 件のときは、登録へ進む主ボタンを出す。
+    // 監視フォルダーが 0 件のときは、追加を促す案内と、範囲の画面へ進む主ボタンを出す。
     let empty = fx.get("/").await;
     assert!(
         empty
             .body
-            .contains(r#"<a class="button primary" href="/repos">リポジトリを登録</a>"#),
+            .contains(r#"<a class="button primary" href="/repos">監視フォルダーを追加</a>"#),
         "{}",
         empty.body
     );
+    assert!(empty.body.contains("監視フォルダーを追加してください"), "{}", empty.body);
+    assert!(empty.body.contains(r#"id="watch-empty""#), "{}", empty.body);
     let root = fx.enable(&fx.repo).await;
     let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
     let db = scriptura::maintenance::open_state_db().unwrap();
@@ -4903,53 +4921,55 @@ async fn overview_leads_with_repository_state_and_recent_runs_side_by_side() {
     assert!(b.contains(r#"class="overview-grid""#), "{b}");
     assert!(at(b, r#"id="overview-repos""#) < at(b, r#"id="overview-runs""#));
     assert!(b.contains("稼働中"), "{b}");
+    assert!(!b.contains(r#"id="watch-empty""#), "{b}");
     // 自動で commit・push する注意は、警告ではなく一覧の下の補足として残す。
-    assert!(b.contains(r#"<p class="note">有効な登録が 1 件"#), "{b}");
+    assert!(b.contains(r#"<p class="note">監視フォルダーが 1 件"#), "{b}");
     assert!(
-        !b.contains("リポジトリを登録</a>"),
-        "登録済みなら主ボタンは出さない"
+        !b.contains(">監視フォルダーを追加</a>"),
+        "追加済みなら主ボタンは出さない"
     );
     // 保守の行はフォルダー名で出し、フルパスは title と下段の小字に置く。失敗の理由も読める。
     let folder = fx.repo.file_name().unwrap().to_string_lossy().into_owned();
     assert!(b.contains(&format!(">{folder}</a>")), "{b}");
     assert!(b.contains(&format!(r#"title="{root}""#)), "{b}");
     assert!(b.contains("理由: push が拒否されました"), "{b}");
-    assert!(b.contains(r#"href="/repos/0""#));
-    // 停止中・要再有効化のバッジ。
-    scriptura::ops::edit(&fx.store, None, |c| {
-        c.repository[0].paused = true;
-        Ok(())
-    })
-    .unwrap();
-    assert!(fx.get("/").await.body.contains("停止中"));
-    scriptura::ops::edit(&fx.store, None, |c| {
-        c.repository[0].migrated_from = Some(config::MigratedFrom::Propose);
-        Ok(())
-    })
-    .unwrap();
-    assert!(fx.get("/repos").await.body.contains("要再有効化"));
+    assert!(b.contains("href=\"/repos/view?root="), "{b}");
+    // 除外中のバッジ。
+    scriptura::ops::set_excluded(&fx.store, &root, true, None).unwrap();
+    assert!(fx.get("/").await.body.contains("除外中"));
+    assert!(fx.get("/repos").await.body.contains("除外中"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repo_detail_orders_status_runs_documents_internals_and_management() {
+async fn repo_detail_orders_status_runs_documents_and_internals() {
     let fx = Fx::new().await;
-    fx.enable(&fx.repo).await;
-    let page = fx.get("/repos/0").await;
+    let root = fx.enable(&fx.repo).await;
+    let page = fx.get(&view_path(&root)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let b = &page.body;
     let order = [
         r#"repo-head""#,
         r#"action="/repos/run-now""#,
-        r#"action="/repos/pause""#,
+        r#"action="/repos/exclude/add""#,
         r#"id="repo-runs""#,
         r#"id="repo-documents""#,
         r#"id="repo-internal""#,
-        r#"id="repo-manage""#,
     ];
     let positions: Vec<usize> = order.iter().map(|n| at(b, n)).collect();
     assert!(
         positions.windows(2).all(|w| w[0] < w[1]),
         "{positions:?}\n{b}"
     );
+    // 登録・解除・文書の個別設定の欄は無い。
+    for gone in [
+        r#"id="repo-manage""#,
+        r#"action="/repos/enable""#,
+        r#"action="/repos/disable""#,
+        r#"action="/repos/documents""#,
+        r#"action="/repos/pause""#,
+    ] {
+        assert!(!b.contains(gone), "{gone}");
+    }
     // 今すぐ保守は主ボタン。
     assert!(
         Regex::new(r#"class="primary"[^>]*>今すぐ保守<"#)
@@ -4959,40 +4979,17 @@ async fn repo_detail_orders_status_runs_documents_internals_and_management() {
     // 内部情報（cursor と publication）は 1 つの折りたたみで、問題が無ければ閉じている。
     let internal = Regex::new(r#"<details class="panel" id="repo-internal"([^>]*)>"#).unwrap();
     assert!(!internal.captures(b).unwrap()[1].contains("open"), "{b}");
-    // 再有効化と解除は最下部。再有効化の空欄の意味が分かる。
-    assert_eq!(b.matches(r#"action="/repos/enable""#).count(), 1);
-    assert!(at(b, r#"action="/repos/enable""#) > at(b, r#"id="repo-manage""#));
-    assert!(at(b, r#"action="/repos/disable""#) > at(b, r#"id="repo-manage""#));
-    assert!(
-        Regex::new(r#"name="branches"[^>]*placeholder="[^"]*現在のブランチ"#)
-            .unwrap()
-            .is_match(b),
-        "{b}"
-    );
-    // 種類表の「有効」は記号と読み上げ用の文言で分かる。対象は 1 つの枠にまとめ、既定に従う間は個別欄を CSS で隠す。
+    // 種類表の「有効」は記号と読み上げ用の文言で分かる。
     assert!(
         b.contains(r#"<span aria-hidden="true">✓</span><span class="visually-hidden">有効</span>"#),
         "{b}"
     );
-    assert!(b.contains(r#"class="doc-targets""#));
-    let css = include_str!("../assets/ui/app.css");
-    assert!(
-        css.contains(":has(input[name=use_default]:checked)"),
-        "既定に従う間は個別欄を隠す"
-    );
-    // 隠す欄も無効化しない（GET した値のまま POST できる）。
-    assert!(!b.contains("disabled"), "{b}");
-    // 移行で停止した登録は、再有効化を見出しの直下へ出し、下には重複させない。
-    scriptura::ops::edit(&fx.store, None, |c| {
-        c.repository[0].paused = true;
-        c.repository[0].migrated_from = Some(config::MigratedFrom::Propose);
-        Ok(())
-    })
-    .unwrap();
-    let m = fx.get("/repos/0").await.body;
-    assert_eq!(m.matches(r#"action="/repos/enable""#).count(), 1, "{m}");
-    assert!(at(&m, r#"action="/repos/enable""#) < at(&m, r#"id="repo-runs""#));
-    assert!(at(&m, r#"action="/repos/disable""#) > at(&m, r#"id="repo-documents""#));
+    // 除外中は、今すぐ保守の代わりに再開の入口と案内を出す。
+    scriptura::ops::set_excluded(&fx.store, &root, true, None).unwrap();
+    let m = fx.get(&view_path(&root)).await.body;
+    assert!(!m.contains(r#"action="/repos/run-now""#), "{m}");
+    assert!(m.contains(r#"action="/repos/exclude/remove""#), "{m}");
+    assert!(m.contains("除外されています"), "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5595,12 +5592,16 @@ async fn every_screen_embeds_the_csrf_of_its_own_request() {
     let repo = fx.repo.clone();
     fx.enable(&repo).await;
     let rev = fx.revision();
+    let other = fx.base.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let other = other.to_string_lossy().into_owned();
     let r = fx
         .post(
-            "/repos/enable",
-            &[("revision", rev.as_str()), ("repo", "/no/such/repo")],
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", other.as_str())],
         )
         .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let found = csrf_values(&r.body);
     assert!(
         !found.is_empty() && found.iter().all(|c| *c == fx.csrf),

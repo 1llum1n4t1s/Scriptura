@@ -1,5 +1,5 @@
-// 利用者向けの CLI コマンド（enable / disable / pause / resume / status / doctor / run-now /
-// docs / update / uninstall-setup。廃止した review / apply / discard は専用のエラーを返す）。
+// 利用者向けの CLI コマンド（watch / pause / resume / status / doctor / run-now / docs / update /
+// uninstall-setup。廃止した enable / disable / review / apply / discard は専用のエラーを返す）。
 // プラグインのスキルは `scriptura <cmd> --json` でこれらを呼ぶ薄い層で、
 // 判断はすべてここ（と config / maintenance）に置く。
 //
@@ -10,16 +10,19 @@
 // - 設定の変更は `ops` 経由で `config::update_in`（設定ロック・変更履歴・アトミック保存）だけを通り、
 //   壊れた設定（Invalid）は書き換えずに失敗する。CLI は期待する版を渡さない（None）。
 //   リポジトリ内のファイルから有効化・設定を読むことはしない（config.rs の契約）。
-// - 有効化は常に push（文書を commit して push する）。remote・upstream が無いリポジトリは登録できない。
-//   廃止した `--mode` と `--accept-consent` は専用のエラーで拒否する。
-// - enable は有効化前の push を処理しないよう、登録を保存する前に `maintenance::baseline` で起点を記録する
-//   （`ops::enable`）。
+// - 監視の範囲は `watch add|remove|list`・`watch exclude add|remove`・`watch branches set|reset` で編集する。
+//   リポジトリの登録は無い（廃止した `enable` / `disable` は専用のエラーで拒否する）。`pause` / `resume` は
+//   リポジトリのルートを対象外（`watch.exclude`）へ足す・外す操作。
+// - 範囲が広がる操作は、保存の前に `maintenance::record_watch_expanded(before, after)` で範囲の拡大の記録
+//   （`poll_metadata.watch_expansions`）を残す（`ops`）。
+// - 旧形式（schema 2/3）の設定をこれらの書き込みが schema 4 で保存したときは、登録を捨てたことを 1 回だけ
+//   出力する（JSON は `legacyMigrated`、人向けは 1 行）。`resume` は親フォルダーの除外の配下にあるリポジトリを断る。
 // - 出力に秘密値を入れない（パス・設定の要約・件数だけ）。
 use crate::{
     app, app_update,
-    config::{self, Config, Document, Loaded, Store},
+    config::{self, Document, Loaded, Store},
     doctor,
-    ops::{self, EnableRequest, RunNow},
+    ops::{self, RunNow},
 };
 use serde_json::{Value, json};
 use std::{
@@ -29,8 +32,10 @@ use std::{
 
 /// この CLI が扱うコマンド名。bin 側の分岐が使う。
 pub const COMMANDS: &[&str] = &[
+    // 廃止（リポジトリの登録の廃止）。専用のエラーを返す。
     "enable",
     "disable",
+    "watch",
     "pause",
     "resume",
     "status",
@@ -73,8 +78,9 @@ struct Parsed {
 /// コマンドごとの (値を取るオプション, 値を取らないオプション, 位置引数の最大数)。
 fn spec(command: &str) -> (&'static [&'static str], &'static [&'static str], usize) {
     match command {
-        "enable" => (&["repo", "branches", "documents"], &[], 0),
-        "disable" | "pause" | "resume" => (&["repo"], &[], 0),
+        // watch list | add | remove | exclude add|remove | branches set <b>... | branches reset
+        "watch" => (&["path"], &[], 2 + config::MAX_WATCH_PATHS),
+        "pause" | "resume" => (&["repo"], &[], 0),
         "run-now" => (&["repo", "documents"], &[], 0),
         "recover" => (&["repo"], &["apply"], 0),
         // docs <list|show> [<id>]
@@ -106,8 +112,6 @@ fn parse(command: &str, args: &[String]) -> Result<Parsed, String> {
             };
             if name == "json" && inline.is_none() {
                 parsed.json = true;
-            } else if command == "enable" && ["mode", "accept-consent"].contains(&name) {
-                return Err(crate::t!("cli.option_removed", name = name));
             } else if bool_flags.contains(&name) && inline.is_none() {
                 parsed.flags.insert(name.to_string());
             } else if value_flags.contains(&name) {
@@ -146,11 +150,12 @@ pub fn run(command: &str, args: &[String]) -> Reply {
     let wants_json = args.iter().any(|a| a == "--json");
     let result = if matches!(command, "review" | "apply" | "discard") {
         Err(crate::t!("cli.command_removed", command = command))
+    } else if matches!(command, "enable" | "disable") {
+        Err(crate::t!("cli.registration_removed", command = command))
     } else {
         parse(command, args).and_then(|p| {
             let value = match command {
-                "enable" => enable(&p),
-                "disable" => disable(&p),
+                "watch" => watch(&p),
                 "pause" => set_paused(&p, true),
                 "resume" => set_paused(&p, false),
                 "status" => Ok(status()),
@@ -301,16 +306,13 @@ fn documents_json(docs: &[Document]) -> Value {
     json!(docs.iter().map(|d| d.file_name()).collect::<Vec<_>>())
 }
 
-/// 登録 1 件の要約（有効な値。未指定は defaults で補う）。
-fn repo_json(config: &Config, repo: &config::Repository) -> Value {
+/// 監視の範囲の要約。`branches` は設定の値（空なら既定）、`effectiveBranches` は実際に対象になるブランチ。
+fn watch_json(watch: &config::Watch) -> Value {
     json!({
-        "root": repo.root,
-        "paused": repo.paused,
-        // 旧形式からの移行で止めた登録の由来（propose / off / unconsented）。止めていなければ null。
-        "migratedFrom": repo.migrated_from.map(config::MigratedFrom::as_str),
-        "branches": repo.branches,
-        "documents": documents_json(repo.documents.as_deref().unwrap_or(&config.defaults.documents)),
-        "remote": repo.remote,
+        "folders": watch.folders,
+        "exclude": watch.exclude,
+        "branches": watch.branches,
+        "effectiveBranches": watch.effective_branches(),
     })
 }
 
@@ -345,69 +347,116 @@ fn parse_documents(raw: &str) -> Result<Vec<Document>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// enable / disable / pause / resume
+// watch / pause / resume
 // ---------------------------------------------------------------------------
 
-fn enable(p: &Parsed) -> R {
-    let raw = p.values.get("repo").ok_or(crate::t!("cli.repo.required"))?;
-    let root = git_root(raw)?;
-    let branches_arg = match p.values.get("branches") {
-        Some(raw) => {
-            let list = split_list(raw);
-            if list.is_empty() {
-                return Err(crate::t!("cli.branches.empty").into());
-            }
-            Some(list)
-        }
-        None => None,
-    };
-    let documents_arg = p
+/// `--path` を絶対パスにする（相対パスは cwd からの絶対パスへ）。必須。
+fn path_arg(p: &Parsed) -> Result<String, String> {
+    let raw = p
         .values
-        .get("documents")
-        .map(|raw| parse_documents(raw))
-        .transpose()?;
+        .get("path")
+        .ok_or(crate::t!("cli.watch.path_required"))?;
+    std::path::absolute(raw)
+        .map(|a| a.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}
 
-    // 本体（Git の状態の確認 → 設定の事前確認 → 起点の記録 → 設定ロック内で保存）は ops に任せる。
-    let request = EnableRequest {
-        repo: root.to_string_lossy().into_owned(),
-        branches: branches_arg,
-        documents: documents_arg,
+/// `watch <list|add|remove|exclude add|exclude remove|branches set|branches reset>`。
+fn watch(p: &Parsed) -> R {
+    let words: Vec<&str> = p.positional.iter().map(String::as_str).collect();
+    let usage = || -> R { Err(crate::t!("cli.watch.usage").into()) };
+    let (action, done) = match words.as_slice() {
+        ["list"] => {
+            let snapshot = config::read();
+            let watch = match &snapshot.loaded {
+                Loaded::Ok(c) => c.watch.clone(),
+                Loaded::Missing => config::Watch::default(),
+                Loaded::Invalid(reason) => {
+                    return Err(crate::t!(
+                        "ops.config_invalid",
+                        path = config::config_path().display(),
+                        reason = one_line(reason)
+                    ));
+                }
+            };
+            let mut out = json!({"ok": true, "action": "list", "configPath": config::config_path()});
+            out["watch"] = watch_json(&watch);
+            return Ok(out);
+        }
+        ["add"] => ("add", ops::watch_add(&store(), &path_arg(p)?, None)),
+        ["remove"] => ("remove", ops::watch_remove(&store(), &path_arg(p)?, None)),
+        ["exclude", "add"] => (
+            "exclude-add",
+            ops::set_excluded(&store(), &path_arg(p)?, true, None),
+        ),
+        ["exclude", "remove"] => (
+            "exclude-remove",
+            ops::set_excluded(&store(), &path_arg(p)?, false, None),
+        ),
+        ["branches", "set", names @ ..] if !names.is_empty() => {
+            let list: Vec<String> = names.iter().flat_map(|n| split_list(n)).collect();
+            if list.is_empty() {
+                return Err(crate::t!("cli.watch.branches_empty").into());
+            }
+            ("branches", ops::set_branches(&store(), list, None))
+        }
+        ["branches", "reset"] => ("branches", ops::set_branches(&store(), Vec::new(), None)),
+        _ => return usage(),
     };
-    let enabled = ops::enable(&store(), &request, None).map_err(|e| e.to_string())?;
-
-    let mut out = repo_json(&enabled.config, enabled.repository());
-    out["ok"] = json!(true);
-    out["created"] = json!(enabled.created);
-    out["baseline"] = json!(true);
-    out["configPath"] = json!(config::config_path());
+    let done = done.map_err(|e| e.to_string())?;
+    let mut out = json!({
+        "ok": true, "action": action, "changed": done.changed,
+        "configPath": config::config_path(),
+    });
+    if p.values.contains_key("path") {
+        out["path"] = json!(path_arg(p)?);
+    }
+    out["watch"] = watch_json(&done.watch);
+    add_legacy_migrated(&mut out, done.legacy.as_ref());
     Ok(out)
 }
 
-fn disable(p: &Parsed) -> R {
-    // 取り消しは明示の対象だけ。cwd からの暗黙の解除はしない。
-    if !p.values.contains_key("repo") {
-        return Err(crate::t!("cli.repo.required").into());
+/// 旧形式から変換して登録を捨てた保存だったときだけ、`legacyMigrated` を足す（変換は 1 回きりなので、通知も 1 回）。
+fn add_legacy_migrated(out: &mut Value, legacy: Option<&config::LegacyNotice>) {
+    if let Some(l) = legacy {
+        out["legacyMigrated"] = json!({"stopped": l.stopped, "policyReset": l.policy_reset});
     }
-    let root = target_root(p)?;
-    let done = ops::disable(&store(), &root, None).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "ok": true, "repo": root, "removed": true,
-        "remaining": done.remaining,
-        "configPath": config::config_path(),
-    }))
 }
 
+/// `legacyMigrated` を人が読む 1 行にする（無ければ None）。
+fn legacy_migrated_line(v: &Value) -> Option<String> {
+    let l = v.get("legacyMigrated").filter(|l| l.is_object())?;
+    Some(crate::t!(
+        "cli.legacy_migrated",
+        stopped = l["stopped"].as_u64().unwrap_or(0),
+        policy = if l["policyReset"] == json!(true) {
+            crate::t!("maint.legacy_policy_reset")
+        } else {
+            ""
+        }
+    ))
+}
+
+/// `pause` / `resume`。リポジトリのルートを対象外（`watch.exclude`）へ足す・外す。
+/// 親フォルダーの除外の配下にあるリポジトリの `resume` は、外しても対象外のままなので断る。
 fn set_paused(p: &Parsed, paused: bool) -> R {
     let root = target_root(p)?;
-    let done = ops::set_paused(&store(), &root, paused, None).map_err(|e| e.to_string())?;
-    Ok(json!({
+    let done = if paused {
+        ops::set_excluded(&store(), &root, true, None)
+    } else {
+        ops::resume(&store(), &root, None)
+    }
+    .map_err(|e| e.to_string())?;
+    let mut out = json!({
         "ok": true, "repo": root, "paused": paused, "changed": done.changed,
         "configPath": config::config_path(),
-    }))
+    });
+    add_legacy_migrated(&mut out, done.legacy.as_ref());
+    Ok(out)
 }
 
-/// 登録の照合に使う root（`--repo`、省略時は cwd）。
-/// 作業ツリーが消えていても解除できるよう、Git ルートを解決できなければ指定パスのまま照合する。
+/// 対象外にするルート（`--repo`、省略時は cwd）。
+/// 作業ツリーが消えていても外せるよう、Git ルートを解決できなければ指定パスのまま使う。
 fn target_root(p: &Parsed) -> Result<String, String> {
     match repo_root(p) {
         Ok(r) => Ok(r.to_string_lossy().into_owned()),
@@ -433,12 +482,11 @@ fn status() -> Value {
         Loaded::Ok(c) => ("ok", None, Some(c)),
     };
     out["ok"] = json!(true);
-    // 設定が無い・壊れているときも形を変えない（null で返す）。
-    out["policy"] = Value::Null;
+    // 設定が無い・壊れているときも形を変えない（空の範囲・null で返す）。
     out["defaults"] = Value::Null;
     out["config"] = json!({"path": config::config_path(), "state": state, "error": error});
-    // 旧形式（同意と mode を持つ設定）のまま。読み込み時に変換して扱っており、次の hook か設定の変更で
-    // schema 3 として保存される。
+    // 旧形式（schema 1〜3）のまま。読み込み時に変換して扱っており（リポジトリの登録は引き継がない）、
+    // 次の hook か設定の変更で schema 4 として保存される。
     out["legacy"] = match &snapshot.legacy {
         Some(l) => json!({
             "fromSchema": l.from_schema,
@@ -460,17 +508,13 @@ fn status() -> Value {
         // パスだけ。認証情報は持たない。
         "claudePath": worker.claude_path,
     });
-    let mut repos = Vec::new();
+    let default_watch = config::Watch::default();
+    out["watch"] = watch_json(cfg.map_or(&default_watch, |c| &c.watch));
     if let Some(c) = cfg {
-        out["policy"] = json!(c.enrollment.policy);
         out["defaults"] = json!({
             "documents": documents_json(&c.defaults.documents),
         });
-        for repo in &c.repository {
-            repos.push(repo_json(c, repo));
-        }
     }
-    out["repositories"] = json!(repos);
     out
 }
 
@@ -707,7 +751,7 @@ fn docs(p: &Parsed) -> R {
     let overview = ops::docs_overview(&store(), &root)?;
     let mut out = json!({
         "ok": true, "repo": repo,
-        "registered": overview.registered,
+        "watched": overview.watched,
         "configPresent": overview.config_present,
     });
     match view {
@@ -835,10 +879,10 @@ fn render_docs(v: &Value) -> String {
     let mut lines = vec![crate::t!(
         "cli.docs.repo_line",
         repo = text(v, "repo"),
-        state = if v["registered"] == json!(true) {
-            crate::t!("cli.docs.registered").to_string()
+        state = if v["watched"] == json!(true) {
+            crate::t!("cli.docs.watched").to_string()
         } else {
-            crate::t!("cli.docs.unregistered").to_string()
+            crate::t!("cli.docs.unwatched").to_string()
         }
     )];
     let enabled = |k: &Value| {
@@ -925,22 +969,55 @@ fn render_docs(v: &Value) -> String {
     lines.join("\n")
 }
 
+/// 監視の範囲の人が読む形式（`watch` と `status` が共有する）。
+fn watch_lines(watch: &Value) -> Vec<String> {
+    let or_none = |value: &Value| {
+        if value.as_array().is_some_and(|a| a.is_empty()) {
+            crate::t!("cli.none").to_string()
+        } else {
+            list(value)
+        }
+    };
+    vec![
+        crate::t!("cli.watch.folders_line", value = or_none(&watch["folders"])),
+        crate::t!("cli.watch.exclude_line", value = or_none(&watch["exclude"])),
+        crate::t!(
+            "cli.watch.branches_line",
+            value = list(&watch["effectiveBranches"])
+        ),
+    ]
+}
+
 fn render(command: &str, v: &Value) -> String {
     match command {
-        "enable" => crate::t!(
-            "cli.enable.done",
-            root = text(v, "root"),
-            branches = if v["branches"].as_array().is_some_and(|b| b.is_empty()) {
-                crate::t!("cli.branches.any").into()
+        "watch" => {
+            let mut lines = Vec::new();
+            let path = text(v, "path");
+            let unchanged = if v["changed"] == json!(false) {
+                crate::t!("cli.unchanged")
             } else {
-                list(&v["branches"])
-            },
-            documents = list(&v["documents"]),
-            config = text(v, "configPath"),
-        ),
-        "disable" => crate::t!("cli.disable.done", repo = text(v, "repo")),
+                ""
+            };
+            match text(v, "action") {
+                "add" => lines.push(crate::t!("cli.watch.added", path = path, unchanged = unchanged)),
+                "remove" => {
+                    lines.push(crate::t!("cli.watch.removed", path = path, unchanged = unchanged))
+                }
+                "exclude-add" => {
+                    lines.push(crate::t!("cli.watch.excluded", path = path, unchanged = unchanged))
+                }
+                "exclude-remove" => {
+                    lines.push(crate::t!("cli.watch.included", path = path, unchanged = unchanged))
+                }
+                "branches" => lines.push(crate::t!("cli.watch.branches_done", unchanged = unchanged)),
+                _ => {}
+            }
+            lines.extend(watch_lines(&v["watch"]));
+            lines.extend(legacy_migrated_line(v));
+            lines.join("\n")
+        }
         "pause" | "resume" => format!(
-            "{}: {}{}",
+            "{}: {}{}{}",
             if v["paused"] == json!(true) {
                 crate::t!("cli.pause.done")
             } else {
@@ -952,6 +1029,7 @@ fn render(command: &str, v: &Value) -> String {
             } else {
                 ""
             },
+            legacy_migrated_line(v).map_or_else(String::new, |l| format!("\n{l}")),
         ),
         "status" => {
             let mut lines = vec![
@@ -984,25 +1062,7 @@ fn render(command: &str, v: &Value) -> String {
                 ));
             }
             lines.push(crate::t!("cli.status.state_db", path = text(v, "stateDb")));
-            for r in v["repositories"].as_array().into_iter().flatten() {
-                lines.push(crate::t!(
-                    "cli.status.repo_line",
-                    root = text(r, "root"),
-                    state = match r["migratedFrom"].as_str() {
-                        Some(from) => crate::t!("cli.status.migrated", from = from),
-                        None if r["paused"] == json!(true) => crate::t!("cli.status.paused").into(),
-                        None => String::new(),
-                    },
-                    branches = if r["branches"].as_array().is_some_and(|b| b.is_empty()) {
-                        crate::t!("cli.branches.any").into()
-                    } else {
-                        list(&r["branches"])
-                    },
-                ));
-            }
-            if v["repositories"].as_array().is_some_and(|a| a.is_empty()) {
-                lines.push(crate::t!("cli.status.no_repos").into());
-            }
+            lines.extend(watch_lines(&v["watch"]));
             if v["setup"].is_object() {
                 lines.extend(render_setup(&v["setup"]));
             }

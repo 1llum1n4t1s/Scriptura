@@ -1,8 +1,9 @@
 {% extends "ui/base.html" %}
 {% block content %}
-<div class="heading"><h1>{{ crate::locale::tr("ui.nav.overview") }}</h1>{% if repos.is_empty() %}<a class="button primary" href="/repos">{{ crate::locale::tr("ui.overview.register") }}</a>{% endif %}</div>
+<div class="heading"><h1>{{ crate::locale::tr("ui.nav.overview") }}</h1>{% if watch_empty %}<a class="button primary" href="/repos">{{ crate::locale::tr("ui.overview.register") }}</a>{% endif %}</div>
 {% for w in warnings %}<p class="notice warning">{{ w }}</p>
 {% endfor %}
+{% if watch_empty %}<p class="notice warning" id="watch-empty">{{ crate::locale::tr("ui.overview.watch_empty") }}</p>{% endif %}
 <section class="panel activity-panel" id="overview-activity" data-activity data-stale="{{ crate::locale::tr("ui.activity.stale") }}" data-expired="{{ crate::locale::tr("ui.activity.expired") }}" data-reload="{{ crate::locale::tr("ui.activity.reload") }}">
   <h2>{{ crate::locale::tr("ui.activity.title") }}</h2>
   {% include "ui/activity_body.html" %}
@@ -12,22 +13,23 @@
 <div class="overview-grid">
 <section class="panel" id="overview-repos">
   <h2>{{ crate::locale::tr("ui.overview.repos") }} <span class="count">{{ repos.len() }}</span></h2>
-  {% if repos.is_empty() %}<p class="note">{{ crate::locale::tr("ui.overview.no_repos") }} <a href="/repos">{{ crate::locale::tr("ui.nav.repos") }}</a></p>
+  {% if repos.is_empty() %}<p class="note">{{ crate::locale::tr("ui.repos.known_none") }}</p>
+  <p><a class="button small" href="/repos">{{ crate::locale::tr("ui.nav.repos") }}</a></p>
   {% else %}
   <ul class="repo-list">
   {% for r in repos %}<li>
-    <div class="repo-name"><a href="/repos/{{ r.index }}" title="{{ r.root }}">{{ r.name }}</a> <span class="badge{% if !r.status_class.is_empty() %} {{ r.status_class }}{% endif %}"{% if r.migrated %} title="{{ crate::locale::tr("ui.repo.migrated") }}"{% endif %}>{{ r.status_label }}</span></div>
+    <div class="repo-name"><a class="button small" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a> <span class="badge{% if !r.status_class.is_empty() %} {{ r.status_class }}{% endif %}">{{ r.status_label }}</span></div>
     <div class="path">{{ r.root }}</div>
   </li>
   {% endfor %}
   </ul>
-  {% if !active_note.is_empty() %}<p class="note">{{ active_note }}</p>{% endif %}
   {% endif %}
+  {% if !active_note.is_empty() %}<p class="note">{{ active_note }}</p>{% endif %}
 </section>
 <section class="panel" id="overview-runs">
   <h2>{{ crate::locale::tr("ui.runs.recent") }}</h2>
   <div data-activity-runs>{% include "ui/recent_runs.html" %}</div>
-  <p><a href="/history">{{ crate::locale::tr("ui.overview.runs_all") }}</a></p>
+  <p><a class="button small" href="/history">{{ crate::locale::tr("ui.overview.runs_all") }}</a></p>
 </section>
 </div>
 {% endblock %}

@@ -4,7 +4,7 @@
 
 Scriptura 會在你 push 到自己的儲存庫之後，於背景維護 `AGENTS.md` / `DESIGN.md` / `README.md`（以及可選擇啟用的 `CHANGELOG.md` 和使用者自訂文件）。它由 Claude Code 的 hook 啟動（在透過 Bash 或 PowerShell 工具執行 `git push` 之後，以及工作階段開始時補處理遺漏的 push），負責維護的 worker 是 Claude Code CLI（預設為 `claude -p --model claude-sonnet-5-5 --effort medium`）。
 
-- **預設即安全。** 在你用 `scriptura enable`（或在管理介面）註冊儲存庫之前，什麼都不會執行，而啟用需要 remote 與 upstream。沒有審核步驟：每次 push 之後，worker 會更新目標文件，Scriptura 會自動 commit 並 push；維護後檢查發現目標文件以外有變更時，不會 commit。同意紀錄與先前的 `propose` 模式（更新提案）已被移除（請見「舊設定的遷移」）。
+- **預設即安全。** 在你用 `scriptura watch add --path <資料夾>`（或在管理介面）指定監看資料夾之前，什麼都不會執行，而且只處理對這些資料夾下的儲存庫的 push。沒有審核步驟：每次 push 之後，worker 會更新目標文件，Scriptura 會自動 commit 並 push；維護後檢查發現目標文件以外有變更時，不會 commit。儲存庫註冊（`enable` / `disable`）、同意紀錄與先前的 `propose` 模式（更新提案）已被移除（請見「舊設定的遷移」）。
 - 設定只會從使用者家目錄下的單一檔案（`config.toml`）及其旁邊的 `templates/` 資料夾讀取。儲存庫內的檔案一律不會被當作啟用或設定的來源（因此只是 clone 他人的儲存庫，也絕不會觸發自動行為）。
 - 設定也可以在 `scriptura ui`（以瀏覽器操作的管理介面，詳見後文）中編輯。
 
@@ -59,16 +59,16 @@ worker 不會繼承桌面工作階段的中繼設定，因此請事先在單機�
 
 ## 首次設定
 
-在你想要維護的儲存庫中，執行下列其中一種做法。
+把包含你想要維護的儲存庫的資料夾（存放你的儲存庫的上層資料夾，或單一儲存庫）指定為監看資料夾。不需要逐一註冊儲存庫。執行下列其中一種做法。
 
-- 若已安裝外掛程式：在 Claude Code 中執行 `/scriptura:setup`（它會先在對話中確認文件將被自動 commit 並 push，再執行 `scriptura enable`）。
+- 若已安裝外掛程式：在 Claude Code 中執行 `/scriptura:setup`（它會先在對話中確認文件將被自動 commit 並 push，再執行 `scriptura watch add`）。
 - 直接從命令列執行：
 
 ```powershell
-scriptura enable --repo D:\Dev\MyRepo
+scriptura watch add --path D:\Dev
 ```
 
-`enable` 需要 remote、分支（不能是 detached HEAD）與 upstream；省略 `--branches` 時只以目前的分支為對象。此後，每次 push 之後文件都會被自動 commit 並 push（請見「費用與資料傳送」）。註冊之前，`enable` 會把「目前的 push 狀態」記錄為已處理，因此啟用之前的 push 之後也不會被處理。先前的 `--mode` 與 `--accept-consent` 選項已被移除，指定它們會報錯並被拒絕。
+`--path` 是已存在資料夾的絕對路徑。只有當 hook 收到的儲存庫根目錄位於該資料夾之下（包含完全相同；以路徑區段比較，Windows 上不區分大小寫），不在排除項（`watch exclude add --path <資料夾>`，包含其下的所有內容；`pause` 效果相同）之下，且目前的分支是目標分支（預設為 `main` 與 `master`；可用 `watch branches set <分支>...` 變更）時，才會進行維護。不會走訪資料夾，子模組不在對象之內。擴大範圍的操作（新增資料夾、解除排除、新增分支、還原歷史）會把該時刻記錄到狀態 DB，此前的 push 之後也不會被處理（`run-now` 不受影響）。此後，每次符合條件的 push 之後文件都會被自動 commit 並 push（請見「費用與資料傳送」）。先前的 `scriptura enable` / `disable` 以及 `--mode`、`--accept-consent` 選項已被移除，指定它們會報錯並被拒絕。
 
 ## 設定檔
 
@@ -78,12 +78,17 @@ scriptura enable --repo D:\Dev\MyRepo
 | macOS | `~/Library/Application Support/Scriptura/config.toml` |
 | Linux | `$XDG_CONFIG_HOME/scriptura/config.toml`（預設為 `~/.config/scriptura/config.toml`） |
 
-你可以用 `SCRIPTURA_CONFIG`（檔案的絕對路徑）或 `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）覆寫它。它通常會由 `enable` / `disable` / `pause` / `resume` 以及管理介面改寫，因此不需要手動編輯。設定檔損壞、出現未知的鍵，或 `schema` 過新時，都會退回「什麼都不做」，而 `enable` 等指令會失敗且不會改寫該檔案。
+你可以用 `SCRIPTURA_CONFIG`（檔案的絕對路徑）或 `SCRIPTURA_HOME`（`<SCRIPTURA_HOME>/config.toml`）覆寫它。它通常會由 `watch` / `pause` / `resume` 以及管理介面改寫，因此不需要手動編輯。設定檔損壞、出現未知的鍵，或 `schema` 過新時，都會退回「什麼都不做」，而 `watch add` 等指令會失敗且不會改寫該檔案。
 
-儲存時一律寫入 `schema = 3`。`schema` 為 1、2 或省略（由舊版 Scriptura 寫入）的檔案會被視為舊格式，並在讀取時轉換（請見「舊設定的遷移」）；比 3 更新的 schema 會退回「什麼都不做」。舊版 Scriptura 讀取 schema 3 的檔案時同樣什麼都不做，因此同時使用外掛程式版與 Setup 版時，請兩者都更新。
+儲存時一律寫入 `schema = 4`。`schema` 為 1 至 3 或省略（由舊版 Scriptura 寫入）的檔案會被視為舊格式，並在讀取時轉換（不會沿用儲存庫註冊；請見「舊設定的遷移」）；比 4 更新的 schema 會退回「什麼都不做」。舊版 Scriptura 讀取 schema 4 的檔案時同樣什麼都不做，因此同時使用外掛程式版與 Setup 版時，請兩者都更新。
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]                            # 監看資料夾（絕對路徑；空白或省略表示什麼都不做；最多 64 個）
+exclude = ["D:/Dev/Scratch"]                    # 連同其下內容一起排除（取代暫停；最多 64 個）
+branches = ["main", "master"]                   # 目標分支（省略時為 main 與 master）
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md"]
@@ -95,18 +100,9 @@ effort = "medium"
 timeout_secs = 1200                             # 60..=1500（比 hook 的 1800 秒短）
 permission = "restricted"                       # restricted / bypass
 claude_path = ""                                # 空字串表示搜尋 PATH（若有指定則為絕對路徑）
-
-[enrollment]
-policy = "explicit"                             # explicit / remote-owner / all
-owners = []                                     # 用於 remote-owner，例如 "github.com/acme"
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-remote = "github.com/me/myrepo"                 # 預期的 push 目的地（不符時會略過）
-branches = ["main"]                             # 空陣列表示不限制
-documents = ["README.md"]
-paused = false
 ```
+
+`folders` 與 `exclude` 是絕對路徑；相對路徑、空項目或（正規化後）重複的項目會使整個設定無效，什麼都不會執行。`defaults.documents`、`[kinds.*]` 與 `[worker]` 對所有被監看的儲存庫共用，不能依儲存庫變更。
 
 ## 文件種類
 
@@ -120,7 +116,7 @@ paused = false
 | `changelog` | 根目錄的 `CHANGELOG.md` | **選擇啟用**（僅在 `documents` 中列出 `CHANGELOG.md` 時） |
 | 自訂（`[kinds.<id>]`） | 在 `paths` 中以固定路徑列出的文件（最多 20 種；id 以小寫字母開頭，由小寫字母、數字與連字號組成，最長 32 個字元） | 僅在 `documents` 中列出該 id 時 |
 
-目標種類列於 `defaults.documents`（可被各儲存庫的 `documents` 覆寫），可以用文件名稱（`"CHANGELOG.md"`）或 id（`"changelog"`；自訂種類則為其 id）來指定。若只有原本的 3 種，且沒有撰寫任何各種類設定，其行為與以往完全相同（傳給 worker 的提示詞也相同）。
+目標種類列於 `defaults.documents`，可以用文件名稱（`"CHANGELOG.md"`）或 id（`"changelog"`；自訂種類則為其 id）來指定。若只有原本的 3 種，且沒有撰寫任何各種類設定，其行為與以往完全相同（傳給 worker 的提示詞也相同）。
 
 ### 各種類設定（`[kinds.<id>]`）
 
@@ -175,10 +171,13 @@ paused = false
 - 將版本與標籤比對時，去掉 `release_tag` 固定前綴（`v*` 的 `v`、`release-*` 的 `release-` 等）後的版本名稱也視為相符（`## [1.2.0]`）。`## Version 1.2.0`、`## 2026-01-01 (v1.2.0)`、`## [v1.2.0]` 這樣的標題也對應標籤 `1.2.0`。以 BOM 開頭的文件，其第一行的標題也能辨識。違反的原因不會印出標題文字，而是以編號表示，例如「第 n 個版本區段」。對於已發布區段的連結參考定義，也會檢查其內容與順序是否保持不變，以及既有的標籤是否未被重新定義。
 - 限制：僅含標籤的 push（`git push --tags`）無法被偵測。它會在下一次分支 push，或使用 `--follow-tags` 時被取得。維護 `CHANGELOG.md` 時，若發布流程會更新同一個檔案，可能會發生衝突（`doctor` 會指出這一點）。
 
-### 設定範例（schema 3）
+### 設定範例（schema 4）
 
 ```toml
-schema = 3
+schema = 4
+
+[watch]
+folders = ["D:/Dev"]
 
 [defaults]
 documents = ["AGENTS.md", "DESIGN.md", "README.md", "CHANGELOG.md", "architecture"]
@@ -206,15 +205,11 @@ required_headings = ["Overview"]
 [kinds.architecture.timing]
 paths = ["src/**", "Cargo.toml"]
 min_interval_hours = 24
-
-[[repository]]
-root = "D:/Dev/MyRepo"
-documents = ["README.md", "CHANGELOG.md"]
 ```
 
 ## 寫入設定與變更歷史
 
-所有設定的寫入，無論來自 CLI、管理介面，或舊版使用者的自動遷移，都經由同一條路徑（`src/ops.rs` 與 `config::update_in`）。寫入者會透過狀態資料夾中的 `config-lock.sqlite3` 序列化；管理介面會比對它所顯示的版本（檔案的 SHA-256，檔案不存在時為 `missing`），若檔案已在其他地方被變更，就不會儲存，並提示你重新載入（CLI 不會比對版本）。儲存之前，先前的內容會被保存到狀態資料夾的 `config-history/` 中（保留 50 筆），而儲存本身是原子性的。已損壞的設定不會被改寫。沒有任何變更的操作既不會儲存，也不會保存備份。你可以從管理介面的「設定變更歷程」檢視差異並還原；還原前的內容也會保留在歷史中。當還原會新增註冊（包括已暫停的）時，每筆註冊的起點（用來避免處理啟用之前的 push 的位置）會在儲存之前記錄下來。若還原會新增有效的註冊（既未暫停，也不是被遷移停止的），或把註冊變為有效，則會被拒絕，並導向 `enable`（它會檢查 remote 與 upstream）；被遷移停止的註冊也不能透過還原重新啟用。
+所有設定的寫入，無論來自 CLI 或管理介面，都經由同一條路徑（`src/ops.rs` 與 `config::update_in`）。寫入者會透過狀態資料夾中的 `config-lock.sqlite3` 序列化；管理介面會比對它所顯示的版本（檔案的 SHA-256，檔案不存在時為 `missing`），若檔案已在其他地方被變更，就不會儲存，並提示你重新載入（CLI 不會比對版本）。儲存之前，先前的內容會被保存到狀態資料夾的 `config-history/` 中（保留 50 筆），而儲存本身是原子性的。已損壞的設定不會被改寫。沒有任何變更的操作既不會儲存，也不會保存備份。你可以從管理介面的「設定變更歷程」檢視差異並還原；還原前的內容也會保留在歷史中。當還原會擴大監看範圍（新增資料夾、解除排除、新增分支）時，會在儲存之前記錄該時刻，使範圍擴大之前的 push 之後不會被處理。
 
 ## 管理介面（`scriptura ui`）
 
@@ -231,8 +226,8 @@ scriptura ui --autostart on|off
 - **「應用程式更新」面板（僅限 Setup 版）**：「設定 › 應用程式」（`/settings/app#updates`）中的「應用程式更新」面板顯示目前版本，提供自動更新與登入時常駐的核取方塊、「檢查更新」按鈕，以及「安裝更新」按鈕（有新版本時顯示）。檢查會忽略 24 小時的間隔，且不會下載。安裝會下載並驗證簽署者；若安裝資料夾中沒有其他 Scriptura 處理程序（hook、worker、另一個管理介面）在執行，也沒有進行中的 run-now，就請求更新程式套用並結束管理介面（否則不做任何事，並提示稍後再試；不會強制終止任何處理程序）。常駐時由更新程式啟動新版本，已開啟的分頁會在重新啟動完成後自動重新登入（若未恢復，請從系統匣（功能表列）圖示重新開啟管理畫面）。從終端機啟動的管理介面只會結束。系統匣選單中的「檢查更新」會開啟 `/settings/app?check_updates=1#updates` 並自動開始檢查。沒有 JavaScript 時，同樣的按鈕仍可使用，結果顯示在另一個畫面。在非 Setup 版中，面板只顯示「僅 Setup 版可用」。
 - **保護**：每次啟動時產生的一次性金鑰 URL（`/auth?key=…`）會被換成一次性的工作階段 cookie（`HttpOnly; SameSite=Strict`）（沒有 cookie 時，回應為 401）。Host 必須只能是 `127.0.0.1:<port>` 或 `localhost:<port>`；若有 Origin，必須為同源；POST 需要同源（`Origin` 或 `Sec-Fetch-Site`）加上 CSRF 權杖。回應標頭如 CSP、`nosniff` 與 `no-store` 都會加上，且絕不顯示祕密值。由於瀏覽器不會依連接埠隔離 cookie，該 cookie 也會被送往同一台 PC 上其他 127.0.0.1 連接埠上執行的服務（同一位使用者的處理程序本來就能存取設定檔，因此唯一的疑慮是權限不同的本機服務）。
 - **衝突**：儲存時會比對其所顯示的版本，若檔案已在其他地方被變更，會提示你重新載入。
-- **確認畫面**：啟用儲存庫（文件會被自動 commit 並 push）、將權限切換為 `bypass`、將自動註冊政策改為 `all` / `remote-owner`（你 push 的所有儲存庫，或所列擁有者名下的所有儲存庫都會被維護）、新增自訂種類的目標路徑、移除註冊，以及 `run-now`（以及還原到包含這些內容的歷史版本），第一次送出時不會寫入，而是顯示變更清單並要求一次性確認（10 分鐘內有效）。
-- **畫面**：頁首有四個項目（語言選擇器在頁尾）：總覽（警告、即時顯示執行中與等待中的維護與程序、最近的維護、儲存庫狀態）/ 儲存庫（註冊、自動註冊政策、啟用、暫停、恢復、移除、目標文件、`run-now`；詳細頁把操作放在標題處，內部資訊摺疊，重新啟用與移除放在最下方；被設定遷移停止的註冊不顯示「恢復」按鈕而顯示說明，並把重新啟用放在上方）/ 維護歷程（結果、提交、原因）/ 設定（`/settings/documents`）。設定以分頁呈現：文件（以一個表單儲存所有文件共用的設定：預設的目標文件、語言、上限、共用的指示、排除項目；在第二個分頁（`?tab=common` / `?tab=kinds`）新增、編輯與刪除文件種類和編輯 `templates/` 中的範本；每列的詳細設定顯示實際生效的值，與預設相同的值會以未設定儲存）/ 維護執行 / 應用程式（更新、登入時常駐、版本、設定檔；`/settings/app`）/ 設定變更歷程（變更歷史、差異、還原）/ 診斷。先前的「一般」（`/settings/general`）、Document kinds、Update proposals 與 Consent 畫面已被移除（舊的 URL 會回傳 404）。「維護執行」畫面的模型與 effort 以清單選擇，而非手動輸入：模型清單為內建清單；若已設定環境變數 `ANTHROPIC_API_KEY`，按下「更新模型清單」按鈕會從 Anthropic API 將最新模型取得到記憶體中（Scriptura 不會儲存或顯示金鑰，僅開啟畫面不會連線，已儲存但不在清單中的值會以「不在清單中」保留）。時間依執行畫面的電腦的本地時區顯示（`YYYY-MM-DD HH:MM`），儲存格式與 CLI 的 JSON 不變。`run-now` 需要時間，因此會在背景執行，你可以在畫面上確認其狀態。
+- **確認畫面**：擴大監看範圍的操作（新增資料夾、解除排除、新增分支；其下儲存庫的文件會被自動 commit 並 push）、將權限切換為 `bypass`、新增自訂種類的目標路徑，以及 `run-now`（以及還原到包含這些內容的歷史版本），第一次送出時不會寫入，而是顯示變更清單並要求一次性確認（10 分鐘內有效）。
+- **畫面**：頁首有四個項目（語言選擇器在頁尾）：總覽（警告、即時顯示執行中與等待中的維護與程序、最近的維護、儲存庫狀態）/ 儲存庫（編輯監看資料夾、排除項與目標分支，以及狀態 DB 中已有紀錄的儲存庫清單；詳細頁（`/repos/view?root=…`）把操作（`run-now`、暫停 = 加入排除項／恢復 = 解除排除）放在標題處，內部資訊摺疊；總覽在監看資料夾為空時提示新增；儲存庫註冊、啟用、移除的畫面已移除，來自舊畫面的送出不會儲存任何內容並提示重新載入）/ 維護歷程（結果、提交、原因）/ 設定（`/settings/documents`）。設定以分頁呈現：文件（以一個表單儲存所有文件共用的設定：預設的目標文件、語言、上限、共用的指示、排除項目；在第二個分頁（`?tab=common` / `?tab=kinds`）新增、編輯與刪除文件種類和編輯 `templates/` 中的範本；每列的詳細設定顯示實際生效的值，與預設相同的值會以未設定儲存）/ 維護執行 / 應用程式（更新、登入時常駐、版本、設定檔；`/settings/app`）/ 設定變更歷程（變更歷史、差異、還原）/ 診斷。先前的「一般」（`/settings/general`）、Document kinds、Update proposals 與 Consent 畫面已被移除（舊的 URL 會回傳 404）。「維護執行」畫面的模型與 effort 以清單選擇，而非手動輸入：模型清單為內建清單；若已設定環境變數 `ANTHROPIC_API_KEY`，按下「更新模型清單」按鈕會從 Anthropic API 將最新模型取得到記憶體中（Scriptura 不會儲存或顯示金鑰，僅開啟畫面不會連線，已儲存但不在清單中的值會以「不在清單中」保留）。時間依執行畫面的電腦的本地時區顯示（`YYYY-MM-DD HH:MM`），儲存格式與 CLI 的 JSON 不變。`run-now` 需要時間，因此會在背景執行，你可以在畫面上確認其狀態。
 - **維護歷程**：每次啟動了 worker 的維護執行，以及在啟動前就失敗的嘗試（由 hook 或 `run-now` 觸發），都會記錄到狀態 DB（`maintenance_runs`），並顯示在「維護歷程」中（可依儲存庫篩選，每頁 50 筆）：觸發方式、種類、結果（已提交並推送 / 無變更 / 已駁回 / 已暫停 / 失敗 / 結果不明）、各文件新增與刪除的行數、範圍與結果提交，以及原因。不會儲存文件內容與差異。每個儲存庫最多保留最新 200 筆，總計 2,000 筆，重複發生的相同失敗會合併為一列，並以「×次數」顯示。既未啟動 worker 也未失敗的執行（例如沒有到期的種類）不會記錄。
 
 ## 輸出語言
@@ -245,12 +240,14 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 
 | 指令 | 說明 |
 | --- | --- |
-| `enable --repo <path> [--branches a,b] [--documents AGENTS.md,README.md]` | 註冊並啟用儲存庫（此後文件會被自動 commit 並 push）；被設定遷移停止的註冊也用它重新啟用。需要 remote、分支與 upstream，省略 `--branches` 時以目前的分支為對象。`--documents` 接受 4 種內建種類（包含 `CHANGELOG.md`；不區分大小寫）以及設定中所定義的自訂種類 id。已移除的 `--mode` / `--accept-consent` 選項與已移除的 `review` / `apply` / `discard` 指令會報錯並被拒絕（`<state>/proposals/` 中遺留的修補檔仍可用 `git apply` 套用）。 |
-| `disable --repo <path>` | 移除註冊。 |
-| `pause [--repo <path>]` / `resume [--repo <path>]` | 暫停／恢復（省略 `--repo` 時為目前工作目錄所在的儲存庫）。 |
-| `status` | 顯示安裝狀態、設定、註冊（各自的 `paused` 與 `migratedFrom`）、worker 設定、設定檔是否仍為舊格式（`legacy`），以及 Setup 版的資訊（`setup`：是否受管理、packId、版本、執行檔、自動更新、登入時管理介面是否常駐（`trayAutostart`）、最近的檢查／失敗時間、已下載的版本、註冊結果，以及遺留的舊版單機安裝）。`installedVersion` 來自單機版 `install` 的記錄（`install.json`，若無則為更早版本的 `current.json`）。 `installForm` 表示執行中程式的安裝形式（`setup` = Setup 版，`standalone` = 單機版 `install`，`other` = 外掛內建或開發建置），而 `installed` 只表示單機版 `install` 的安裝位置是否有執行檔。 |
+| `watch list` | 顯示監看資料夾、排除項與目標分支（包含生效的值，即未指定時的 main 與 master）。 |
+| `watch add --path <folder>` / `watch remove --path <folder>` | 新增／移除監看資料夾（已存在資料夾的絕對路徑；最多 64 個）。新增會擴大範圍，因此此前的 push 不會被處理。 |
+| `watch exclude add --path <folder>` / `watch exclude remove --path <folder>` | 連同其下內容一起排除／解除排除（解除會擴大範圍）。 |
+| `watch branches set <branch>...` / `watch branches reset` | 設定目標分支／恢復預設（main、master）（新增分支會擴大範圍）。 |
+| `pause [--repo <path>]` / `resume [--repo <path>]` | 把該儲存庫（省略 `--repo` 時為目前工作目錄所在的儲存庫）加入排除項／解除排除。已移除的 `enable` / `disable`（儲存庫註冊）、`--mode` / `--accept-consent` 選項與 `review` / `apply` / `discard` 指令會報錯並被拒絕（`<state>/proposals/` 中遺留的修補檔仍可用 `git apply` 套用）。 |
+| `status` | 顯示安裝狀態、設定、監看範圍（`watch`：`folders`、`exclude`、`branches`、`effectiveBranches`）、worker 設定、設定檔是否仍為舊格式（`legacy`），以及 Setup 版的資訊（`setup`：是否受管理、packId、版本、執行檔、自動更新、登入時管理介面是否常駐（`trayAutostart`）、最近的檢查／失敗時間、已下載的版本、註冊結果，以及遺留的舊版單機安裝）。`installedVersion` 來自單機版 `install` 的記錄（`install.json`，若無則為更早版本的 `current.json`）。 `installForm` 表示執行中程式的安裝形式（`setup` = Setup 版，`standalone` = 單機版 `install`，`other` = 外掛內建或開發建置），而 `installed` 只表示單機版 `install` 的安裝位置是否有執行檔。 |
 | `doctor [--verify]` | 診斷環境與設定（詳見後文）。 |
-| `run-now [--repo <path>] [--documents <id,...>]` | 不等待 push，立即執行一次維護（僅限已註冊且未暫停的儲存庫；忽略時機，並處理所有已啟用的種類）。文件會和一般執行一樣被 commit 並 push。`--documents` 可縮小要處理的種類（未定義的種類，或在該儲存庫中已停用的種類，會在不啟動 worker 的情況下被拒絕）。**注意**：縮小範圍的 `run-now` 同樣會推進已處理位置，因此縮小範圍之外的種類在該次 push 中不會被維護。成功時 `outcome` 為 `completed`。 |
+| `run-now [--repo <path>] [--documents <id,...>]` | 不等待 push，立即執行一次維護（僅限位於監看資料夾之下、未被排除且目前分支為目標分支的儲存庫，其他情況會說明原因並拒絕；忽略時機，並處理所有已啟用的種類）。文件會和一般執行一樣被 commit 並 push。`--documents` 可縮小要處理的種類（未定義的種類，或在該儲存庫中已停用的種類，會在不啟動 worker 的情況下被拒絕）。**注意**：縮小範圍的 `run-now` 同樣會推進已處理位置，因此縮小範圍之外的種類在該次 push 中不會被維護。成功時 `outcome` 為 `completed`。 |
 | `recover --repo <path> [--apply] [--json]` | 用於在使用者自行確認狀態之後，從以 fail-closed 方式停止的維護記錄（結果不明的 commit / push、未能還原 index、無法確定中斷原因等）中脫離。不帶 `--apply` 時只顯示記錄（階段、錯誤、相關提交、已變更的文件、index 中殘留的路徑、被中斷 worker 的結束確認、記錄中的 HEAD 與目前 HEAD），不寫入任何內容。`--apply` 只刪除記錄（將其設為 complete），不改變工作樹、index、提交、ref、remote、設定與游標，也不會重新執行 commit、add、push。刪除之後，從下一次 push 或 `run-now` 起恢復維護（同一次 push 會被視為新的維護）。HEAD 領先於 upstream 時停止的記錄，刪除之後也要等到 push 或還原後才會恢復維護。它不讀取設定，因此也可用於未註冊或已暫停的儲存庫的記錄。被中斷的 worker 仍在執行、另一次維護正在執行、正在套用更新，或記錄處於未知階段（由較新版本寫入）時，會以 exit 1 拒絕。在 `--apply` 會被拒絕的情形（被中斷的 worker 仍在執行、未知階段）下，不帶 `--apply` 的顯示會給出原因並以 exit 0 結束。在無法確認 worker 是否已結束的環境（`pwsh`、`ps` 無法使用）中，附帶 `--apply` 即視為使用者的確認並刪除記錄，顯示時會給出提示。沒有記錄或記錄已完成時，輸出「沒有記錄」並以 exit 0 結束，不寫入任何內容。`--json` 輸出 `ok`、`repo`、`phase`、`error`、`commits`（`kind`、`sha`）、`changedPaths`、`indexPaths`、`workerCheck`、`recordHead`、`currentHead`（取不到時為 null）、`applied`、`message`。僅限 CLI，沒有管理介面按鈕，也沒有外掛技能。 |
 | `docs list [--repo <path>]` / `docs show <id> [--repo <path>]` | 列出文件種類（內建與自訂），並顯示單一種類的詳細資訊（啟用或停用、目標路徑及其是否存在、上限、時機、範本狀態、最後完成時間；`show` 也會印出已設定的 guidance 與額外指示。唯讀，且不會印出文件內容）。 |
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 啟動管理介面（詳見前文；`--tray` 使其常駐）/ 切換 Setup 版的登入時常駐設定。不可使用 `--json`。 |
@@ -262,8 +259,8 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 
 ## 安全性
 
-- **選擇啟用**：在註冊儲存庫（`enable` 或管理介面）之前，什麼都不會執行，甚至不會建立狀態資料夾。註冊只保存在使用者自己的設定檔中。
-- **自動 commit 並 push**：worker 在你真實的工作樹中執行，Scriptura 會不經詢問就 commit 並 push 目標文件。因此 `enable` 要求有 remote、分支與 upstream，而且下面的執行後檢查發現問題時不會 commit。請只對可以接受這種做法的儲存庫啟用；先前的 propose 模式（更新提案）已不存在。
+- **選擇啟用**：在指定監看資料夾（`watch add` 或管理介面）之前，什麼都不會執行，甚至不會建立狀態資料夾。範圍只保存在使用者自己的設定檔中。
+- **自動 commit 並 push**：worker 在你真實的工作樹中執行，Scriptura 會不經詢問就 commit 並 push 目標文件；下面的執行後檢查發現問題時不會 commit。請選擇監看資料夾，使其中只包含可以接受這種做法的儲存庫，其餘的用 `exclude` 排除；先前的 propose 模式（更新提案）已不存在。
 - **敏感樣式**：`.env*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `id_ed25519*` / `**/secrets/**` / `.git/config` 在 `restricted` 時，會被套用為 worker 的 Read / Edit 拒絕規則（`--disallowedTools`）。你可以用 `exclude` 追加，但無法取代它們而移除任何一項。使用 `bypass`（相容舊版；略過所有權限提示）時，這些規則不會被套用。
 - **執行後檢查**：若 worker 變更了目標文件（與 `.gitignore`）以外的內容，其結果不會被採用。由於 worker 在使用者真實的工作樹中執行，無論權限模式為何，都會在 worker 前後比對工作樹中已追蹤與未追蹤的檔案（`target/` 等被忽略的檔案無法與使用者同時進行的工作區分，因此不在比對範圍內）。發現目標之外的變更時，`restricted` 視為 worker 違規並以失敗處理；`bypass` 則視為使用者同時進行的作業且不觸碰（工作樹與 index 維持原樣，也不納入 commit），只將文件的輸出限定路徑後 commit 與 push。公開之前若目標文件與記錄不一致，會因可能有同時編輯而將輸出存入 stash。限制：若只有目標文件被同時變更，則無法與 worker 的輸出區分，可能被一併 commit，因此維護執行期間請勿編輯目標文件。commit 與 push 的結果不確定時不會重新執行，而是透過狀態 DB 進行核對。上限、必要標題與已發布 CHANGELOG 項目的不變性，與權限模式無關，一律會被檢查（見上文）。
 - **環境衛生**：源自父工作階段（例如桌面應用程式）的中繼設定，會從傳給 worker 的環境變數中移除。
@@ -276,7 +273,7 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 
 `scriptura doctor [--verify] [--json]` 會為每個項目回傳 `{id, status, detail}`（status 為 `ok` / `warn` / `fail` / `info`）。只要有任何 `fail`，結束碼就是 1。
 
-它會檢查所支援的平台、`git`、`claude`（執行檔的解析）、`claude auth status`（在與 worker 相同的環境中執行，只查看結束碼與 `authMethod`）、`gh`（僅在有已啟用的 GitHub 儲存庫時）、設定（包含代表舊格式設定的 `configLegacy`、代表被遷移停止的註冊的 `migratedStopped`，以及代表已移除的更新提案遺留修補檔的 `legacyProposals`）、狀態資料夾是否可寫入、重複的 hook 註冊，以及 `allowManagedHooksOnly` / `disableAllHooks`。對於 Setup 版，它還會回報外掛程式與 Setup 版之間的重複註冊（`setupPlugin`）、Setup 版的 hook 是否存在（`setupHook`）、遺留的舊版單機安裝（`legacyInstall`），以及自動更新狀態（`autoUpdate`）（非 Setup 版則只有單一個 `info` 項目 `setup`）。`kinds` 項目會檢查文件種類的範本是否可讀取（位置與大小），並在上限小於既有文件目前的大小時（下一次維護可能會被駁回），以及存在維護 `CHANGELOG.md` 的儲存庫時（與發布流程衝突），回報 `info`。`--verify` 只會檢查外掛程式隨附的 `SHA256SUMS` 中所列執行檔（`bin/scriptura.exe` 與 `libexec/scriptura-*`）的 SHA-256（啟動器、hook 與 skill 不在範圍內；外掛程式之外的執行檔也不在範圍內）。
+它會檢查所支援的平台、`git`、`claude`（執行檔的解析）、`claude auth status`（在與 worker 相同的環境中執行，只查看結束碼與 `authMethod`）、`gh`（僅在監看範圍內有 GitHub 儲存庫時）、設定（包含代表舊格式設定的 `configLegacy` 以及代表已移除的更新提案遺留修補檔的 `legacyProposals`）、監看資料夾（`watch`；為空或有不存在的資料夾時給出警告，也會診斷狀態 DB 中已知的儲存庫根目錄）、狀態資料夾是否可寫入、重複的 hook 註冊，以及 `allowManagedHooksOnly` / `disableAllHooks`。對於 Setup 版，它還會回報外掛程式與 Setup 版之間的重複註冊（`setupPlugin`）、Setup 版的 hook 是否存在（`setupHook`）、遺留的舊版單機安裝（`legacyInstall`），以及自動更新狀態（`autoUpdate`）（非 Setup 版則只有單一個 `info` 項目 `setup`）。`kinds` 項目會檢查文件種類的範本是否可讀取（位置與大小），並在上限小於既有文件目前的大小時（下一次維護可能會被駁回），以及存在維護 `CHANGELOG.md` 的儲存庫時（與發布流程衝突），回報 `info`。`--verify` 只會檢查外掛程式隨附的 `SHA256SUMS` 中所列執行檔（`bin/scriptura.exe` 與 `libexec/scriptura-*`）的 SHA-256（啟動器、hook 與 skill 不在範圍內；外掛程式之外的執行檔也不在範圍內）。
 
 ## 狀態與儲存位置
 
@@ -287,25 +284,21 @@ CLI、hook 與安裝程式的指引輸出提供 9 種語言（ja、en、zh-CN、
 
 將 `SCRIPTURA_HOME` 設為絕對路徑時，狀態會放在 `<SCRIPTURA_HOME>/state`，安裝位置為 `<SCRIPTURA_HOME>/app`，設定則為 `<SCRIPTURA_HOME>/config.toml`。`SCRIPTURA_DB` 也可以只把狀態 DB 移到別處。範本放在與設定檔相同資料夾的 `templates/` 中。不會寫入任何東西到 Claude Code 的家目錄（除了 `connect claude-code --apply` / `--remove`、Setup 版的自動註冊，以及 `uninstall-setup --apply` 會改寫 `settings.json` 之外）。Setup 版的安裝位置（Windows 為 `%LOCALAPPDATA%\ScripturaApp`）由 Velopack 管理，並會在更新時被取代，因此不會在那裡保存任何狀態或設定。
 
-## 舊版使用者的自動遷移
+## 舊設定的遷移（移除註冊、同意與 propose）
 
-曾執行過較舊的 Scriptura（沒有設定檔的版本）且仍保有狀態 DB 的使用者，在沒有設定檔的情況下執行 hook 時，會自動建立恰好一次設定檔，其行為與以往相同（所有儲存庫、`push` 模式、權限 bypass），並會收到通知。新使用者不會建立任何東西。若想縮小對象範圍，請以 `enable` 重新註冊，並設定 `policy = "explicit"`。
-
-## 舊設定的遷移（移除同意與 propose）
-
-- 設定檔現在一律以 `schema = 3` 儲存。`schema` 為 1、2 或省略的檔案會被視為舊格式，並在讀取時轉換；下一次 hook（或任何設定變更）會一次性以 schema 3 儲存，把先前的內容保存到 `config-history/`，並一次性通知被停止的註冊數量。
-- 有同意且實際以 `push` 模式執行的註冊會維持原樣繼續執行。其他註冊（`propose`、`off` 或沒有同意）會被暫停並記錄來源（`migrated_from`），在你用 `scriptura enable --repo <path>` 或管理介面重新啟用之前什麼都不做（由於 `enable` 會檢查 remote 與 upstream，`resume` 與從歷史還原都不能讓它們重新執行）。`status` 會顯示 `migratedFrom`，`doctor` 也會回報這些註冊。
-- `enrollment.policy` 為 `all` / `remote-owner` 時會回到 `explicit`（保留 owners），但檔案中有同意且 `defaults.mode = "push"` 的情況除外。
-- 刪除 `consent` 與 `mode` 鍵。仍帶有它們的 schema 3 檔案無效，什麼都不會執行。
+- 設定檔現在一律以 `schema = 4` 儲存。`schema` 為 1 至 3 或省略的檔案會被視為舊格式，並在讀取時轉換；下一次 hook（或任何設定變更）會一次性以 schema 4 儲存，把先前的內容保存到 `config-history/`，並一次性通知被捨棄的註冊數量。
+- **儲存庫註冊（`[[repository]]`）與自動註冊政策（`[enrollment]`）不會遷移。** 更新後監看資料夾為空，在你用 `scriptura watch add --path <資料夾>` 或管理介面新增資料夾之前，不會維護任何儲存庫。`defaults`、`[kinds.*]` 與 `[worker]` 等設定會保留。
+- 舊的 `consent` 與 `mode` 鍵也會被捨棄。`status` 以 `legacy`、`doctor` 以 `configLegacy` 回報仍為舊格式的設定。
+- 為沒有設定檔的舊版使用者自動建立與以往行為相同的設定檔（所有儲存庫、`push` 模式、權限 bypass）的遷移已被移除。
 - `<state>/proposals/` 中遺留的修補檔既不會被讀取，也不會被刪除。不需要的話請手動刪除；尚未套用的修補檔可以用 `git apply` 套用。用完即丟的複製（`work-*`）也不再被自動清理。
-- 舊版 Scriptura 讀取 schema 3 的檔案時什麼都不做，因此同時使用外掛程式版與 Setup 版時，請兩者都更新。
+- 舊版 Scriptura 讀取 schema 4 的檔案時什麼都不做，因此同時使用外掛程式版與 Setup 版時，請兩者都更新。
 
 ## 不支援／未驗證
 
 - 尚未在實機上驗證任何項目（開發與驗證都在 Windows 上進行）。已設定在 GitHub 提供的執行器上以 CI 檢查：Linux（x64 / arm64）執行 Setup 版的隔離 E2E，macOS 進行建置、測試、簽署與公證；在 macOS 上套用更新尚未驗證。macOS Intel 不在支援範圍內。Setup 版針對 macOS 與 Linux 的程式碼（LaunchAgent、XDG autostart、處理程序偵測，以及簽署與位置檢查）是 Remnifold 實作的移植，甚至還沒有在 Windows 上確認過是否能編譯（僅在 CI 中確認）。
 - 在 Windows 上，登入時的 Run 值不會繼承 `SCRIPTURA_HOME`（macOS 的 LaunchAgent 與 Linux 的 autostart 項目則會）。
 - 在 worker 執行中被中斷的維護，會在確認 worker 已結束後才恢復（Windows 用 PowerShell 7，沒有則用 Windows PowerShell 5.1；其他平台用 `ps`）。只有無法確認時（例如沒有 `ps` 或執行失敗）才會略過。非 Windows 的路徑尚未在實機上驗證。
-- 透過分支 + PR 發布的功能預計於日後提供。自訂種類僅限於固定路徑（glob 與子目錄掃描之後才會支援），而各種類對 model 與 effort 的覆寫、各儲存庫的種類設定（`[repository.kinds]`）、強制套用範本，以及從 CLI 編輯設定（`set`），也都預計於日後提供。
+- 透過分支 + PR 發布的功能預計於日後提供。自訂種類僅限於固定路徑（glob 與子目錄掃描之後才會支援），而各種類對 model 與 effort 的覆寫、依監看資料夾的種類設定、強制套用範本，以及從 CLI 編輯設定（`set`），也都預計於日後提供。
 - 管理介面的常駐（`ui --tray`）僅支援 Windows 與 macOS（不支援 Linux）。圖示為暫定設計（Windows 上是執行時繪製的圖案，macOS 上是系統符號）。在 macOS 上，已在實機確認啟動以及以 Ctrl+C 結束，但選單列圖示的顯示、點擊與選單尚未以目視確認。登入時常駐，以及套用更新後啟動常駐介面（Setup 版），尚未在實際安裝中驗證。
 
 ## 驗證

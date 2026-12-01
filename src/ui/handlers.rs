@@ -34,8 +34,8 @@ use crate::{
     app,
     config::{
         self, Backfill, ChangelogFormat, ChangelogSettings, Config, Document, KindSettings,
-        LegacyNotice, Loaded, OnRelease, Permission, Policy, Repository, Revision, Store,
-        TIMEOUT_RANGE, Timing, UpdateError, When, normalize_remote,
+        LegacyNotice, Loaded, OnRelease, Permission, Revision, Store, TIMEOUT_RANGE, Timing,
+        UpdateError, When, normalize_root,
     },
     doctor, kinds,
     ops::{self, RunNow},
@@ -250,56 +250,105 @@ fn parse_documents(values: Vec<&str>) -> Result<Vec<Document>, String> {
     Ok(out)
 }
 
-fn names(docs: &[Document]) -> String {
-    docs.iter()
-        .map(Document::name)
-        .collect::<Vec<_>>()
-        .join(", ")
+/// 既知のリポジトリ（状態 DB にある）の、監視範囲での状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// 監視フォルダーの配下で、除外されていない。
+    Watched,
+    /// 監視フォルダーの配下だが、除外されている（一時停止の代わり）。
+    Excluded,
 }
 
-/// 登録 1 件の要約。remote は正規化した host/owner/repo だけを出す（資格情報入りの URL を写さない）。
-fn repo_row(config: &Config, index: usize, repo: &Repository) -> RepoRow {
-    let migrated = repo.migrated_from.is_some();
-    let (status_label, status_class) = if migrated {
-        (crate::t!("ui.status.migrated"), "warning")
-    } else if repo.paused {
-        (crate::t!("ui.status.paused"), "")
+/// 状態 DB にあり、監視範囲内（除外を含む）のリポジトリ。ルートは DB のキーのまま持つ（再解決しない）。
+/// 読み取りだけ（状態 DB が無ければ空）。監視フォルダーが空なら DB も開かない。
+fn known_in_range(config: &Config) -> Vec<(String, Scope)> {
+    if config.watch.folders.is_empty() {
+        return Vec::new();
+    }
+    let roots = crate::maintenance::known_roots();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let canonical = config.with_canonical_watch();
+    // 範囲内かどうかだけを見るので、ブランチは実効の先頭を渡す（`DocsOverview.watched` と同じ）。
+    let branch = canonical
+        .watch
+        .effective_branches()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    roots
+        .into_iter()
+        .filter_map(|root| {
+            let scope = match config::resolve(&canonical, &root, &branch).skip_reason {
+                Some(config::SkipReason::NotWatched) => return None,
+                Some(config::SkipReason::Excluded) => Scope::Excluded,
+                _ => Scope::Watched,
+            };
+            Some((root.to_string_lossy().into_owned(), scope))
+        })
+        .collect()
+}
+
+/// フォームや URL の値から既知のリポジトリを引く（照合にだけ使い、以降は DB のキーを使う）。
+fn find_known<'a>(known: &'a [(String, Scope)], raw: &str) -> Option<&'a (String, Scope)> {
+    let wanted = normalize_root(raw.trim(), cfg!(windows));
+    known
+        .iter()
+        .find(|(root, _)| normalize_root(root, cfg!(windows)) == wanted)
+}
+
+/// リポジトリの詳細（`/repos/view?root=…`）の URL。root は URL エンコードする。
+fn view_href(root: &str) -> String {
+    format!(
+        "/repos/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("root", root)
+            .finish()
+    )
+}
+
+/// 保守の記録・待ち列の root（キー、または実体パス）に対する詳細へのリンク。既知で範囲内のときだけ。
+fn known_href(known: &[(String, Scope)], raw: &str) -> Option<String> {
+    find_known(known, raw)
+        .or_else(|| {
+            crate::timing::repo_key(FsPath::new(raw)).and_then(|key| find_known(known, &key))
+        })
+        .map(|(root, _)| view_href(root))
+}
+
+/// 既知のリポジトリ 1 件の要約。`with_last` なら最近の保守 1 件も添える。
+fn repo_row(known: &[(String, Scope)], entry: &(String, Scope), with_last: bool) -> RepoRow {
+    let (root, scope) = entry;
+    let excluded = *scope == Scope::Excluded;
+    let (status_label, status_class) = if excluded {
+        (crate::t!("ui.status.excluded"), "")
     } else {
         (crate::t!("ui.status.active"), "published")
     };
+    let last = if with_last {
+        run_views_with(known, &crate::runlog::load(Some(root), None, 1))
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
     RepoRow {
-        index,
-        root: repo.root.clone(),
-        name: views::folder_name(&repo.root),
+        root: root.clone(),
+        name: views::folder_name(root),
+        href: view_href(root),
+        excluded,
         status_label: status_label.to_string(),
         status_class,
-        paused: repo.paused,
-        migrated,
-        documents: names(
-            repo.documents
-                .as_deref()
-                .unwrap_or(&config.defaults.documents),
-        ),
-        branches: if repo.branches.is_empty() {
-            crate::t!("cli.branches.any").into()
-        } else {
-            repo.branches.join(", ")
-        },
-        remote: repo
-            .remote
-            .as_deref()
-            .and_then(normalize_remote)
-            .unwrap_or_default(),
+        last,
     }
 }
 
-/// 登録済みのリポジトリの root（設定に書かれた値）と位置。フォームの値は照合にだけ使う。
-fn registered(config: &Config, raw: Option<&str>) -> Option<(usize, String)> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    ops::find_repo(config, raw).map(|i| (i, config.repository[i].root.clone()))
+fn repo_rows(known: &[(String, Scope)], with_last: bool) -> Vec<RepoRow> {
+    known
+        .iter()
+        .map(|entry| repo_row(known, entry, with_last))
+        .collect()
 }
 
 /// 設定を変える POST の共通処理（冒頭のコメント参照）。
@@ -513,27 +562,14 @@ pub async fn shutdown(State(state): State<AppState>) -> Response {
 // 概要
 // ---------------------------------------------------------------------------
 
-/// 注意すべき設定（概要に出す）。旧形式・移行由来の停止は、設定を保存し直したあとも残る停止だけを示す。
+/// 注意すべき設定（概要に出す）。旧形式は、設定を保存し直すまで残る変換だけを示す。
 fn warnings(c: &Config, legacy: Option<&LegacyNotice>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(l) = legacy {
         out.push(crate::t!("ui.warn.legacy", stopped = l.stopped));
     }
-    let migrated = c
-        .repository
-        .iter()
-        .filter(|r| r.migrated_from.is_some())
-        .count();
-    if migrated > 0 {
-        out.push(crate::t!("ui.warn.migrated", count = migrated));
-    }
     if c.worker.permission == Permission::Bypass {
         out.push(crate::t!("ui.warn.bypass").into());
-    }
-    match c.enrollment.policy {
-        Policy::All => out.push(crate::t!("ui.warn.policy_all").into()),
-        Policy::RemoteOwner => out.push(crate::t!("ui.warn.policy_owner").into()),
-        Policy::Explicit => {}
     }
     out
 }
@@ -546,24 +582,14 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
     let s = state.clone();
     let built = blocking(move || {
         let cur = current(&s);
-        let repos: Vec<RepoRow> = cur
-            .config
-            .repository
-            .iter()
-            .enumerate()
-            .map(|(i, r)| repo_row(&cur.config, i, r))
-            .collect();
-        let active = cur
-            .config
-            .repository
-            .iter()
-            .filter(|r| r.is_active())
-            .count();
-        let active_note = if active > 0 {
-            crate::t!("ui.warn.push_count", count = active)
+        let repos = repo_rows(&known_in_range(&cur.config), false);
+        let folders = cur.config.watch.folders.len();
+        let active_note = if folders > 0 {
+            crate::t!("ui.warn.push_count", count = folders)
         } else {
             String::new()
         };
+        let watch_empty = cur.broken.is_none() && folders == 0;
         let warnings = if cur.broken.is_some() {
             Vec::new()
         } else {
@@ -574,6 +600,7 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         (
             cur.broken,
             repos,
+            watch_empty,
             warnings,
             active_note,
             recent_runs,
@@ -581,7 +608,8 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         )
     })
     .await;
-    let Ok((broken, repos, warnings, active_note, recent_runs, activity)) = built else {
+    let Ok((broken, repos, watch_empty, warnings, active_note, recent_runs, activity)) = built
+    else {
         return internal(&state, "/");
     };
     html(OverviewPage {
@@ -593,6 +621,7 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
             broken,
         ),
         repos,
+        watch_empty,
         warnings,
         active_note,
         recent_runs,
@@ -617,28 +646,21 @@ fn activity_phase_label(phase: &str, fixup: u32) -> String {
 fn activity_view(config: &Config) -> ActivityView {
     let now = crate::timing::now_secs() as u64;
     let records = crate::activity::list();
-    // 登録リポジトリの実体パスの解決は、記録があるときだけ行う（ポーリングのたびに全件を引かない）。
-    let keys: Vec<Option<String>> = if records.is_empty() {
+    let waiting = crate::queue::load();
+    // 既知のリポジトリの解決（DB の読み取りとパスの正規化）は、記録か待ちがあるときだけ行う
+    // （2 秒ごとのポーリングで毎回引かない）。
+    let known = if records.is_empty() && waiting.is_empty() {
         Vec::new()
     } else {
-        config
-            .repository
-            .iter()
-            .map(|r| crate::timing::repo_key(FsPath::new(&r.root)))
-            .collect()
+        known_in_range(config)
     };
     let items = records
         .iter()
         .map(|a| {
-            let key = crate::timing::repo_key(FsPath::new(&a.repo_root));
-            let index = keys
-                .iter()
-                .position(|k| k.is_some() && *k == key)
-                .or_else(|| config.repository.iter().position(|r| r.root == a.repo_root));
             ActivityItem {
                 repo_name: views::folder_name(&a.repo_root),
                 repo_root: a.repo_root.clone(),
-                repo_index: index,
+                repo_href: known_href(&known, &a.repo_root),
                 origin: match a.origin.as_str() {
                     "hook" => crate::t!("ui.runs.origin.hook").into(),
                     "run_now" => crate::t!("ui.runs.origin.run_now").into(),
@@ -674,16 +696,12 @@ fn activity_view(config: &Config) -> ActivityView {
         ),
         Err(_) => (Vec::new(), true),
     };
-    let queue = crate::queue::load()
+    let queue = waiting
         .iter()
         .map(|e| QueueItem {
             repo_name: views::folder_name(&e.repo_root),
             repo_root: e.repo_root.clone(),
-            repo_index: config.repository.iter().position(|r| {
-                r.root == e.repo_root
-                    || crate::timing::repo_key(FsPath::new(&r.root)).as_deref()
-                        == Some(e.repo_root.as_str())
-            }),
+            repo_href: known_href(&known, &e.repo_root),
             enqueued: read::unix_text(e.enqueued_at),
             waiter_alive: matches!(
                 (e.waiter_pid, e.waiter_started),
@@ -1105,117 +1123,220 @@ pub async fn update_settings(
 // リポジトリ
 // ---------------------------------------------------------------------------
 
+/// 監視の範囲の編集と、状態 DB にある既知のリポジトリの一覧。
 pub async fn repos(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
     let s = state.clone();
-    let Ok((cur, rows)) = blocking(move || {
+    let Ok((cur, repos)) = blocking(move || {
         let cur = current(&s);
-        let rows: Vec<RepoRow> = cur
-            .config
-            .repository
-            .iter()
-            .enumerate()
-            .map(|(i, r)| repo_row(&cur.config, i, r))
-            .collect();
-        (cur, rows)
+        let repos = repo_rows(&known_in_range(&cur.config), true);
+        (cur, repos)
     })
     .await
     else {
         return internal(&state, "/");
     };
+    let watch = &cur.config.watch;
     html(ReposPage {
         layout: layout(
             &state,
             crate::t!("ui.nav.repos"),
             "repos",
             q.msg.as_deref(),
-            cur.broken,
+            cur.broken.clone(),
         ),
         revision: cur.revision.to_string(),
-        repos: rows,
-        documents: document_choices(&cur.config, &[]),
-        policies: policy_choices(cur.config.enrollment.policy),
-        owners: cur.config.enrollment.owners.join("\n"),
+        folders: watch
+            .folders
+            .iter()
+            .map(|path| WatchFolder {
+                path: path.clone(),
+                missing: !FsPath::new(path).is_dir(),
+            })
+            .collect(),
+        exclude: watch.exclude.clone(),
+        branches: watch.branches.join(", "),
+        effective_branches: watch.effective_branches().join(", "),
+        repos,
     })
 }
 
-/// 自動登録の方針の選択肢（設定の値の名前は設定ファイルと同じ）。
-fn policy_choices(current: Policy) -> Vec<Choice> {
-    vec![
-        Choice::new(
-            "explicit",
-            crate::t!("ui.repos.policy_explicit"),
-            current == Policy::Explicit,
-        ),
-        Choice::new(
-            "remote-owner",
-            crate::t!("ui.repos.policy_owner"),
-            current == Policy::RemoteOwner,
-        ),
-        Choice::new(
-            "all",
-            crate::t!("ui.repos.policy_all"),
-            current == Policy::All,
-        ),
-    ]
+/// 監視の範囲への操作の種類。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchOp {
+    AddFolder,
+    RemoveFolder,
+    Exclude,
+    Include,
+    Branches,
 }
 
-/// 自動登録（方針と owner）だけを書き換える。文書の共通設定など、ほかの項目には触れない。
-fn apply_enrollment(c: &mut Config, policy: Policy, owners: Vec<String>) -> Result<(), String> {
-    c.enrollment.policy = policy;
-    c.enrollment.owners = owners;
+/// 対象外・監視フォルダーの一覧から、`path` と同じ場所の項目を取り除く（ops と同じ照合: 入力そのものと
+/// `watch_path` で正規化した後の両方）。
+fn without_path(list: &mut Vec<String>, path: &str) {
+    let mut keys = vec![normalize_root(path, cfg!(windows))];
+    if let Ok(stored) = ops::watch_path(path) {
+        keys.push(normalize_root(&stored, cfg!(windows)));
+    }
+    list.retain(|p| !keys.contains(&normalize_root(p, cfg!(windows))));
+}
+
+/// 確認の判定のため、操作を設定の写しへ当てる。範囲が狭まる操作は何も変えない（確認が要らないため）。
+/// 範囲が広がる操作は、ops と同じ結果になるよう同じ照合で当てる（当てないと確認が素通りする）。
+fn preview_watch(
+    c: &mut Config,
+    op: WatchOp,
+    path: &str,
+    branches: &[String],
+) -> Result<(), String> {
+    match op {
+        WatchOp::AddFolder => {
+            let stored = ops::watch_path(path)?;
+            if !FsPath::new(&stored).is_dir() {
+                return Err(crate::t!("ops.watch_missing_folder", path = stored));
+            }
+            let key = normalize_root(&stored, cfg!(windows));
+            if !c
+                .watch
+                .folders
+                .iter()
+                .any(|p| normalize_root(p, cfg!(windows)) == key)
+            {
+                c.watch.folders.push(stored);
+            }
+        }
+        WatchOp::Include => without_path(&mut c.watch.exclude, path),
+        WatchOp::Branches => {
+            let mut list: Vec<String> = Vec::new();
+            for branch in branches.iter().map(|b| b.trim().to_string()) {
+                if !list.contains(&branch) {
+                    list.push(branch);
+                }
+            }
+            c.watch.branches = list;
+        }
+        WatchOp::RemoveFolder | WatchOp::Exclude => {}
+    }
     Ok(())
 }
 
-/// 自動登録の保存（版の照合・変更履歴・危険な変更の二段階確認は他の設定と同じ `apply_change` を通る）。
-pub async fn repos_enrollment_save(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let back = "/repos";
-    let policy = match form.get("policy") {
-        Some("explicit") => Policy::Explicit,
-        Some("remote-owner") => Policy::RemoteOwner,
-        Some("all") => Policy::All,
-        _ => {
+/// 監視の範囲の変更 POST の共通処理。版の照合・変更履歴・保存は他の設定と同じ `apply_change` と ops を通り、
+/// 範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加）だけが二段階確認を挟む。
+async fn watch_change(state: AppState, form: FormData, action: &'static str, op: WatchOp) -> Response {
+    let from_view = form.get("from") == Some("view");
+    let path = if op == WatchOp::Branches {
+        String::new()
+    } else {
+        let Some(path) = form.text("path") else {
             return error_page(
                 &state,
                 StatusCode::BAD_REQUEST,
-                crate::t!("ui.error.policy"),
-                back,
+                crate::t!("ui.error.watch_path"),
+                "/repos",
             );
-        }
+        };
+        path
     };
-    let owners = lines_of(form.get("owners"));
-    let preview = owners.clone();
+    let branches = comma_list(form.get("branches"));
+    // 詳細の画面から押した操作は、その詳細へ戻す（無ければ一覧）。
+    let back = if from_view {
+        view_href(&path)
+    } else {
+        "/repos".to_string()
+    };
+    let (preview_path, preview_branches) = (path.clone(), branches.clone());
+    let done_back = back.clone();
     apply_change(
         &state,
-        "/repos/enrollment",
+        action,
         &form,
-        back,
+        &back,
         Vec::new(),
-        |c| apply_enrollment(c, policy, preview),
+        move |c| preview_watch(c, op, &preview_path, &preview_branches),
         move |s, rev| {
-            let done = ops::edit(&s.store, Some(rev), |c| apply_enrollment(c, policy, owners))?;
-            Ok(format!(
-                "/repos?msg={}",
-                if done.saved { "saved" } else { "unchanged" }
-            ))
+            let done = match op {
+                WatchOp::AddFolder => ops::watch_add(&s.store, &path, Some(rev)),
+                WatchOp::RemoveFolder => ops::watch_remove(&s.store, &path, Some(rev)),
+                WatchOp::Exclude => ops::set_excluded(&s.store, &path, true, Some(rev)),
+                // 詳細画面の「再開」だけ、親の除外の配下なら断る。一覧の除外の解除は、その項目を外すだけ。
+                WatchOp::Include if from_view => ops::resume(&s.store, &path, Some(rev)),
+                WatchOp::Include => ops::set_excluded(&s.store, &path, false, Some(rev)),
+                WatchOp::Branches => ops::set_branches(&s.store, branches, Some(rev)),
+            }?;
+            let msg = if done.changed { "saved" } else { "unchanged" };
+            let sep = if done_back.contains('?') { '&' } else { '?' };
+            Ok(format!("{done_back}{sep}msg={msg}"))
         },
     )
     .await
 }
 
-pub async fn repo_detail(
+pub async fn repos_watch_add(
     State(state): State<AppState>,
-    Path(n): Path<usize>,
-    Query(q): Query<Msg>,
+    Extension(form): Extension<FormData>,
 ) -> Response {
+    watch_change(state, form, "/repos/watch/add", WatchOp::AddFolder).await
+}
+
+pub async fn repos_watch_remove(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    watch_change(state, form, "/repos/watch/remove", WatchOp::RemoveFolder).await
+}
+
+pub async fn repos_exclude_add(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    watch_change(state, form, "/repos/exclude/add", WatchOp::Exclude).await
+}
+
+pub async fn repos_exclude_remove(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    watch_change(state, form, "/repos/exclude/remove", WatchOp::Include).await
+}
+
+pub async fn repos_branches(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    watch_change(state, form, "/repos/branches", WatchOp::Branches).await
+}
+
+/// 旧 `POST /repos/{enable,enrollment,pause,resume,documents,disable}`。リポジトリの登録は廃止したので、
+/// 古い画面からの送信は何も変えず断る。
+pub async fn repos_stale(State(state): State<AppState>) -> Response {
+    error_page(
+        &state,
+        StatusCode::BAD_REQUEST,
+        crate::t!("ui.error.repos_stale"),
+        "/repos",
+    )
+}
+
+/// 旧 `GET /repos/{n}`（番号によるリポジトリの詳細）。一覧へ転送する。
+pub async fn repo_moved() -> Response {
+    Redirect::to("/repos").into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct ViewQuery {
+    root: Option<String>,
+    msg: Option<String>,
+}
+
+/// リポジトリの詳細。状態 DB にあるルートで、監視範囲内のときだけ表示する（それ以外は 404）。
+pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuery>) -> Response {
     let s = state.clone();
+    let raw = q.root.clone().unwrap_or_default();
     let Ok(built) = blocking(move || {
         let cur = current(&s);
-        let repo = cur.config.repository.get(n)?.clone();
-        let row = repo_row(&cur.config, n, &repo);
-        let root = FsPath::new(&repo.root);
+        let known = known_in_range(&cur.config);
+        let entry = find_known(&known, &raw)?.clone();
+        let row = repo_row(&known, &entry, false);
+        let root = FsPath::new(&entry.0);
         let (kinds, kinds_error) = match ops::docs_overview(&s.store, root) {
             Ok(o) => (
                 o.kinds
@@ -1292,15 +1413,25 @@ pub async fn repo_detail(
             ),
             None => (None, Vec::new()),
         };
-        let docs = repo.documents.clone();
         Some((
             cur.revision.to_string(),
             cur.broken.clone(),
             RepoPageData {
-                uses_default_documents: docs.is_none(),
-                documents: document_choices(
-                    &cur.config,
-                    docs.as_deref().unwrap_or(&cur.config.defaults.documents),
+                effective_branches: cur.config.watch.effective_branches().join(", "),
+                excluded_by: if row.excluded {
+                    ops::excluded_by_parent(&cur.config.watch, &entry.0).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                runs_href: format!(
+                    "/history?{}",
+                    url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("repo", &entry.0)
+                        .finish()
+                ),
+                recent_runs: run_views_with(
+                    &known,
+                    &crate::runlog::load(Some(&entry.0), None, 5),
                 ),
                 row,
                 kinds,
@@ -1308,14 +1439,6 @@ pub async fn repo_detail(
                 cursors,
                 publication,
                 events,
-                recent_runs: run_views(
-                    &cur.config,
-                    &crate::runlog::load(
-                        crate::timing::repo_key(root).as_deref().or(Some("\0")),
-                        None,
-                        5,
-                    ),
-                ),
             },
         ))
     })
@@ -1327,7 +1450,7 @@ pub async fn repo_detail(
         return error_page(
             &state,
             StatusCode::NOT_FOUND,
-            crate::t!("ui.error.repo_index"),
+            crate::t!("ui.error.repo_unknown"),
             "/repos",
         );
     };
@@ -1341,8 +1464,8 @@ pub async fn repo_detail(
         ),
         revision,
         repo: d.row,
-        uses_default_documents: d.uses_default_documents,
-        documents: d.documents,
+        effective_branches: d.effective_branches,
+        excluded_by: d.excluded_by,
         kinds: d.kinds,
         kinds_error: d.kinds_error,
         internal_open: d.cursors.iter().any(|c| !c.error.is_empty())
@@ -1354,14 +1477,16 @@ pub async fn repo_detail(
         publication: d.publication,
         events: d.events,
         recent_runs: d.recent_runs,
-        runs_href: format!("/history?repo={n}"),
+        runs_href: d.runs_href,
     })
 }
 
 struct RepoPageData {
     recent_runs: Vec<RunView>,
-    uses_default_documents: bool,
-    documents: Vec<Choice>,
+    effective_branches: String,
+    /// 親フォルダーの除外で対象外になっているときの、その除外のパス（無ければ空）。
+    excluded_by: String,
+    runs_href: String,
     row: RepoRow,
     kinds: Vec<KindStatus>,
     kinds_error: String,
@@ -1370,190 +1495,22 @@ struct RepoPageData {
     events: Vec<EventRow>,
 }
 
-/// 有効化（新規登録・登録し直し・移行で止めた登録の再有効化）。remote・ブランチ・upstream を確認する ops::enable が唯一の経路。
-pub async fn repo_enable(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let back = "/repos";
-    let Some(repo) = form.text("repo") else {
-        return error_page(
-            &state,
-            StatusCode::BAD_REQUEST,
-            crate::t!("ui.error.repo_path"),
-            back,
-        );
-    };
-    let branches = Some(comma_list(form.get("branches"))).filter(|b| !b.is_empty());
-    let documents = match parse_documents(form.all("documents")) {
-        Ok(d) if d.is_empty() => None,
-        Ok(d) => Some(d),
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-    };
-    // 有効化すると push のたびに worker が動き、commit と push が自動で行われるので、常に確認を挟む。
-    let extra = vec![crate::t!("ui.danger.enable_push", repo = repo)];
-    let request = ops::EnableRequest {
-        repo,
-        branches,
-        documents,
-    };
-    // 有効化は Git の状態から登録内容を決めるので、事前の写しへの適用はしない（検証は ops::enable が行う）。
-    apply_change(
-        &state,
-        "/repos/enable",
-        &form,
-        back,
-        extra,
-        |_| Ok(()),
-        move |s, rev| {
-            ops::enable(&s.store, &request, Some(rev))
-                .map(|e| format!("/repos/{}?msg=enabled", e.index))
-        },
-    )
-    .await
-}
-
-/// フォームの root から登録を引く。無ければ 404 の応答。
-fn require_repo(state: &AppState, form: &FormData) -> Result<(usize, String), Response> {
+/// フォームの root から、状態 DB にあり監視範囲内のリポジトリを引く（DB のキーと詳細へのリンクを返す）。
+/// 無ければ 404 の応答。フォームの値は照合にだけ使う。
+fn require_repo(state: &AppState, form: &FormData) -> Result<(String, String), Response> {
     let cur = current(state);
-    registered(&cur.config, form.get("root")).ok_or_else(|| {
-        error_page(
-            state,
-            StatusCode::NOT_FOUND,
-            crate::t!("ui.error.not_registered"),
-            "/repos",
-        )
-    })
-}
-
-async fn pause_or_resume(state: AppState, form: FormData, paused: bool) -> Response {
-    let (index, root) = match require_repo(&state, &form) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let back = format!("/repos/{index}");
-    let action = if paused {
-        "/repos/pause"
-    } else {
-        "/repos/resume"
-    };
-    let target = root.clone();
-    apply_change(
-        &state,
-        action,
-        &form,
-        &back,
-        Vec::new(),
-        |c| {
-            let i = ops::find_repo(c, &target).ok_or(crate::t!("ui.error.not_registered_short"))?;
-            c.repository[i].paused = paused;
-            Ok(())
-        },
-        move |s, rev| {
-            let done = ops::set_paused(&s.store, &root, paused, Some(rev))?;
-            let msg = match (done.changed, paused) {
-                (false, _) => "unchanged",
-                (true, true) => "paused",
-                (true, false) => "resumed",
-            };
-            Ok(format!("/repos/{index}?msg={msg}"))
-        },
-    )
-    .await
-}
-
-pub async fn repo_pause(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    pause_or_resume(state, form, true).await
-}
-
-pub async fn repo_resume(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    pause_or_resume(state, form, false).await
-}
-
-/// リポジトリごとの対象文書（既定に従う、または選んだ種類）。
-pub async fn repo_documents(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let (index, root) = match require_repo(&state, &form) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let back = format!("/repos/{index}");
-    let documents = if form.checked("use_default") {
-        None
-    } else {
-        match parse_documents(form.all("documents")) {
-            Ok(d) if d.is_empty() => {
-                return error_page(
-                    &state,
-                    StatusCode::BAD_REQUEST,
-                    crate::t!("ui.error.documents"),
-                    back,
-                );
-            }
-            Ok(d) => Some(d),
-            Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-        }
-    };
-    let change = move |c: &mut Config, root: &str, docs: Option<Vec<Document>>| {
-        let i = ops::find_repo(c, root).ok_or(crate::t!("ui.error.not_registered_short"))?;
-        c.repository[i].documents = docs;
-        Ok::<(), String>(())
-    };
-    let (preview_root, preview_docs) = (root.clone(), documents.clone());
-    apply_change(
-        &state,
-        "/repos/documents",
-        &form,
-        &back,
-        Vec::new(),
-        |c| change(c, &preview_root, preview_docs),
-        move |s, rev| {
-            let done = ops::edit(&s.store, Some(rev), |c| change(c, &root, documents))?;
-            Ok(format!(
-                "/repos/{index}?msg={}",
-                if done.saved { "saved" } else { "unchanged" }
-            ))
-        },
-    )
-    .await
-}
-
-/// 登録の解除（危険な変更として二段階確認）。
-pub async fn repo_disable(
-    State(state): State<AppState>,
-    Extension(form): Extension<FormData>,
-) -> Response {
-    let (index, root) = match require_repo(&state, &form) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let back = format!("/repos/{index}");
-    let target = root.clone();
-    apply_change(
-        &state,
-        "/repos/disable",
-        &form,
-        &back,
-        Vec::new(),
-        |c| {
-            let i = ops::find_repo(c, &target).ok_or(crate::t!("ui.error.not_registered_short"))?;
-            c.repository.remove(i);
-            Ok(())
-        },
-        move |s, rev| {
-            ops::disable(&s.store, &root, Some(rev))?;
-            Ok("/repos?msg=disabled".into())
-        },
-    )
-    .await
+    let known = known_in_range(&cur.config);
+    form.get("root")
+        .and_then(|raw| find_known(&known, raw))
+        .map(|(root, _)| (root.clone(), view_href(root)))
+        .ok_or_else(|| {
+            error_page(
+                state,
+                StatusCode::NOT_FOUND,
+                crate::t!("ui.error.repo_unknown"),
+                "/repos",
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1563,7 +1520,8 @@ pub async fn repo_disable(
 /// run-now のジョブ 1 件。
 pub struct Job {
     root: String,
-    index: usize,
+    /// 戻り先（リポジトリの詳細）。
+    back: String,
     started: String,
     result: Option<JobResult>,
 }
@@ -1634,11 +1592,11 @@ pub async fn repo_run_now(
     State(state): State<AppState>,
     Extension(form): Extension<FormData>,
 ) -> Response {
-    let (index, root) = match require_repo(&state, &form) {
+    let (root, back) = match require_repo(&state, &form) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    let back = format!("/repos/{index}");
+    let job_back = back.clone();
     let extra = vec![crate::t!("ui.danger.run_now_push", repo = root)];
     apply_change(
         &state,
@@ -1680,7 +1638,7 @@ pub async fn repo_run_now(
                     id,
                     Job {
                         root: root.clone(),
-                        index,
+                        back: job_back,
                         started: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                         result: None,
@@ -1716,7 +1674,7 @@ pub async fn job(State(state): State<AppState>, Path(id): Path<u64>) -> Response
             layout: layout(&state, crate::t!("ui.repo.run_now"), "repos", None, None),
             id,
             root: j.root.clone(),
-            index: j.index,
+            back: j.back.clone(),
             started: j.started.clone(),
             running: j.result.is_none(),
             ok: j.result.as_ref().is_some_and(|r| r.ok),
@@ -3122,21 +3080,25 @@ pub async fn doctor(State(state): State<AppState>) -> Response {
     })
 }
 
-/// 保守履歴の表示用の行。登録中のリポジトリは状態 DB のキー（`crate::timing::repo_key`）で突き合わせる。
+/// 保守履歴の表示用の行。リンクは、状態 DB にあり監視範囲内のリポジトリ（記録のキーと同じルート）にだけ付ける。
 fn run_views(config: &Config, page: &crate::runlog::Page) -> Vec<RunView> {
-    let keys: Vec<Option<String>> = config
-        .repository
-        .iter()
-        .map(|r| crate::timing::repo_key(FsPath::new(&r.root)))
-        .collect();
+    // 既知のリポジトリの解決は、行があるときだけ行う。
+    let known = if page.rows.is_empty() {
+        Vec::new()
+    } else {
+        known_in_range(config)
+    };
+    run_views_with(&known, page)
+}
+
+/// `run_views` の本体（既知のリポジトリを呼び出し側が渡す）。
+fn run_views_with(known: &[(String, Scope)], page: &crate::runlog::Page) -> Vec<RunView> {
     let short = views::short_sha;
     page.rows
         .iter()
         .map(|row| {
             let run = &row.run;
-            let index = keys
-                .iter()
-                .position(|k| k.as_deref() == Some(run.repo_root.as_str()));
+            let href = find_known(known, &run.repo_root).map(|(root, _)| view_href(root));
             // 旧版が残した行（proposed）も表示する。未知の結果は失敗扱いにせず、元の文字列を中立色で示す。
             let (outcome, outcome_class): (String, &'static str) = match run.outcome.as_str() {
                 "committed" => (crate::t!("ui.runs.outcome.committed").into(), "published"),
@@ -3164,7 +3126,7 @@ fn run_views(config: &Config, page: &crate::runlog::Page) -> Vec<RunView> {
                 attempts: row.attempts,
                 repo_label: run.repo_root.clone(),
                 repo_name: views::folder_name(&run.repo_root),
-                repo_index: index,
+                repo_href: href,
                 origin: if run.origin == "run_now" {
                     crate::t!("ui.runs.origin.run_now").to_string()
                 } else {
@@ -3209,13 +3171,8 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
             "/history",
         )
     };
-    let repo_filter = match q.repo.as_deref().filter(|v| !v.is_empty()) {
-        None => None,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => Some(n),
-            Err(_) => return invalid(),
-        },
-    };
+    // 絞り込みは、状態 DB にあり監視範囲内のリポジトリのルート（添字ではない）。
+    let repo_filter = q.repo.clone().filter(|v| !v.is_empty());
     let before = match q.before.as_deref().filter(|v| !v.is_empty()) {
         None => None,
         Some(v) => match v.parse::<i64>() {
@@ -3227,37 +3184,35 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
     let Ok(built) =
         blocking(move || {
             let cur = current(&s);
-            if repo_filter.is_some_and(|n| n >= cur.config.repository.len()) {
-                return None;
-            }
-            let page = match repo_filter {
-                // 解決できない（消えた）リポジトリは該当なし（絞り込まない全件を出さない）。
-                Some(n) => crate::runlog::load(
-                    crate::timing::repo_key(FsPath::new(&cur.config.repository[n].root))
-                        .as_deref()
-                        .or(Some("\0")),
-                    before,
-                    RUNS_PAGE_SIZE,
-                ),
-                None => crate::runlog::load(None, before, RUNS_PAGE_SIZE),
+            let known = known_in_range(&cur.config);
+            // 既知でない・範囲外のルートは 400（絞り込まない全件を出さない）。
+            let selected = match repo_filter.as_deref() {
+                None => None,
+                Some(raw) => Some(find_known(&known, raw)?.0.clone()),
             };
-            let repos =
-                std::iter::once(Choice::new(
-                    "",
-                    crate::t!("ui.runs.all_repos"),
-                    repo_filter.is_none(),
-                ))
-                .chain(cur.config.repository.iter().enumerate().map(|(i, r)| {
-                    Choice::new(i.to_string(), r.root.clone(), repo_filter == Some(i))
-                }))
-                .collect();
-            let next_href = page.next_before.map(|id| match repo_filter {
-                Some(n) => format!("/history?repo={n}&before={id}"),
+            let page = crate::runlog::load(selected.as_deref(), before, RUNS_PAGE_SIZE);
+            let repos = std::iter::once(Choice::new(
+                "",
+                crate::t!("ui.runs.all_repos"),
+                selected.is_none(),
+            ))
+            .chain(known.iter().map(|(root, _)| {
+                Choice::new(root.clone(), root.clone(), selected.as_ref() == Some(root))
+            }))
+            .collect();
+            let next_href = page.next_before.map(|id| match &selected {
+                Some(root) => format!(
+                    "/history?{}",
+                    url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("repo", root)
+                        .append_pair("before", &id.to_string())
+                        .finish()
+                ),
                 None => format!("/history?before={id}"),
             });
             Some((
                 cur.broken.clone(),
-                run_views(&cur.config, &page),
+                run_views_with(&known, &page),
                 repos,
                 next_href,
             ))
@@ -3406,11 +3361,6 @@ pub async fn history_restore(
         &back,
         Vec::new(),
         |c| {
-            // push モードになる登録が増える・変わる復元は ops::restore が拒否する。確認画面を出す前に同じ
-            // 判定で止める（push は有効化の画面だけが経路）。
-            if let Some(message) = ops::restore_refusal(c, &restored) {
-                return Err(message);
-            }
             *c = restored;
             Ok(())
         },
