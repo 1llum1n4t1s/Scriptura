@@ -159,7 +159,7 @@ pub struct Field {
     pub value: String,
 }
 
-/// 差分 1 行（`class` は CSS のクラス名: add / del / hunk / meta / same）。
+/// 差分 1 行（`class` は CSS のクラス名: add / del / same）。
 #[derive(Clone, Debug)]
 pub struct DiffLine {
     pub class: &'static str,

@@ -709,7 +709,7 @@
   "ui.repo.enabled": "Enabled",
   "ui.repo.errors": "Errors and warnings",
   "ui.repo.excluded_note": "This repository is excluded (paused). Resume it to include it in maintenance again.",
-  "ui.repo.excluded_by_parent": "This repository is excluded because its parent folder is excluded. Resuming cannot lift it; remove the exclusion of this folder instead:",
+  "ui.repo.excluded_by_parent": "This repository is excluded because its parent folder is excluded. Resuming cannot lift it; remove the exclusion of the following folder instead:",
   "ui.repo.file_chars": "{path} ({count} characters)",
   "ui.repo.file_exists": "{path} (exists)",
   "ui.repo.file_missing": "{path} (missing)",
