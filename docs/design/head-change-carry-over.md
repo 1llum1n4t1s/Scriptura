@@ -2,7 +2,7 @@
 
 - worker の実行中に HEAD かブランチが動いていたら、ハード違反でも出力を破棄せず `maint.head_changed_uncommitted` で止める（ready・held・位置は進めない）。`head_changed_checking`（確認中に HEAD が動いた）も `head_changed` の印を立てる。
 - 公開の確認でリモートだけが進んでいた場合は印を付けず、同じ保守の中で追いつくか退避する（[remote-catch-up.md](remote-catch-up.md)）。commit 後の push 拒否は保守の commit を載せ直す（[own-commit-rebase.md](own-commit-rebase.md)）。
-- この記録（`head_changed` の印か、error が 9 言語いずれかの `maint.head_changed_uncommitted`）と、restricted で対象外の変更による違反の記録（`concurrent_suspect` の印）は、HEAD が進んだ次の保守で `discard_outputs` を呼ばず記録だけを捨てる（`maint.stale_head_changed_left`）。`after` には実行中の利用者の編集も入り、戻すと消えるため。
+- この記録（`head_changed` の印か、error が 9 言語いずれかの `maint.head_changed_uncommitted`）と、対象外の変更があった記録（restricted の違反、および bypass で同時作業として触れずに残した記録。どちらも `concurrent_suspect` の印が付く）は、HEAD が進んだ次の保守で `discard_outputs` を呼ばず記録だけを捨てる（`maint.stale_head_changed_left`）。`after` には実行中の利用者の編集も入り、戻すと消えるため。
 
 ## 引き継ぎ（`carry_plan`）
 

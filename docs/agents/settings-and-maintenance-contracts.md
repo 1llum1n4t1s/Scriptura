@@ -1,12 +1,12 @@
 # 設定と保守の契約
-- 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。保守は commit と push だけ（例外: リモートだけが進んだときの追いつき・stash への退避・保守の commit の載せ直し。[remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
+- 未登録・停止中・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」。壊れた設定は書き換えない。保守は commit と push だけ（例外: リモートだけが進んだときの追いつき・stash への退避（bypass の同時編集の疑いも同じ退避）・保守の commit の載せ直し。[remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。`enable` は remote・ブランチ・upstream を必須にする。廃止した `worker.max_budget_usd` は拒否する。
 - **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・版（`Revision`）照合・変更前内容の退避（`config-history/`、50 件）・アトミック保存）。`config::save` / `save_to` を外から呼ばない。変更関数はロック中に呼ぶので純粋・短時間にする。
 - **schema は 3 で保存する**。1/2/省略は旧形式で、読み込み時に変換する（同意ありの push 登録以外は `paused` + `migrated_from` になり、`enable` でだけ再開する）。`consent` / `mode` を持つ schema 3 は不正。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - 設定ファイルが無い状態から `update_in` で作るときは `Config::initial()`（agents・design に `max_chars = NEW_KIND_MAX_CHARS`（3000））を使う。移行・復元では書き足さず、キーが無い種類は上限なし。
 - `enable` は保存前に `maintenance::baseline` で起点を記録し、有効化前の push を処理しない。`STATE_SCHEMA_VERSION` は 1 のまま、新しい状態は `CREATE TABLE IF NOT EXISTS` で足す（`poll_queue` もこの形。[poll-queue.md](../design/poll-queue.md)）。
 - 契約の正本は同名のテスト（`tests/{maintenance,config,kinds,timing,changelog,ops,ui,cli,plugin_layout}.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/`（改行変換しない）で固定する。
 - 状態と導入先は `src/paths.rs` が決める。テストは必ず `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
-- worker の事後検査: 作業ツリーの全体比較（無視ファイルは外す）は権限モードに関係なく行う。対象外の変更は `restricted` なら違反、`bypass` なら同時作業として保留する（[troubleshooting.md](troubleshooting.md)）。対象文書だけの同時変更は区別できない。許可パスの照合は `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
+- worker の事後検査: 作業ツリーの全体比較（無視ファイルは外す）は権限モードに関係なく行う。対象外の変更は `restricted` なら違反、`bypass` なら同時作業として触れずに残し、文書の出力だけをパスを限定して commit・push する（公開前に文書が記録と違えば stash へ退避。[troubleshooting.md](troubleshooting.md)）。実行中だけの対象文書への同時変更は区別できない。許可パスの照合は `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
 - 文書の種類は組み込み 4 種と `[kinds.<id>]` のカスタム種類（最大 20、固定パス・ASCII・文書拡張子のみ。id `new` は予約語）。**`CHANGELOG.md` とカスタム種類はオプトイン**（`documents` に挙げたときだけ動く）。組み込みの `paths` / `guidance` は拒否する。カスタムのパスは、組み込みの対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・種類間の重複を拒否する。
 - **種類の検査は権限モードに関係なく Rust が行う**。上限・`required_headings`・分割先のファイルへの案内と統合し残し（[split-dir-contract.md](split-dir-contract.md)）の違反は、違反だけを直す再実行のあと、ソフト（警告つき公開）とハード（出力を破棄）に分ける（[limit-violation-handling.md](../design/limit-violation-handling.md)）。上限は利用者設定の `max_chars` / `max_bytes` だけ（AGENTS の隠れた上限は無い）。AGENTS は構造（`agents_layout_error` / `agents_tree_layout_error`）だけ検査する。
 - **commit 前の `diff --check`** は、HEAD の版の行末がすべて CRLF のパスだけ `core.whitespace` に `cr-at-eol` を足して行う（LF・混在の文書の CR と行末の空白は違反のまま）。

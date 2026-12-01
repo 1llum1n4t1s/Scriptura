@@ -187,6 +187,8 @@ details.panel[open] > summary { margin-bottom: 16px; }
 /* ---- 各画面の中の配置 ---- */
 /* 読みやすい幅: フォームの列は 760px までにとどめ、表（.table-wrap）は全幅に広げる。 */
 form.stack, .panel > .stack, details.panel > .stack { max-width: 760px; }
+/* 文書の種類の表は器いっぱいに広げる（狭い画面では .table-wrap の横スクロールに落ちる）。 */
+form.stack.kinds-form { max-width: none; }
 .panel, .heading > *, .overview-grid > *, .pair > * { min-width: 0; }
 .heading { flex-wrap: wrap; }
 .heading .actions { margin-top: 0; }

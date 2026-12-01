@@ -294,6 +294,16 @@ fn main() {
         {
             std::process::exit(1)
         }
+        // `HOOK_GIT_WRITE_ON_LS_REMOTE`（JSON の {パス: 内容}）: ls-remote のたびにそのファイルを書く
+        // （worker の終了後、公開の確認の前に利用者が文書を編集した状況を作る）。
+        if args.iter().any(|a| a == "ls-remote")
+            && let Ok(spec) = env::var("HOOK_GIT_WRITE_ON_LS_REMOTE")
+        {
+            let writes: Value = serde_json::from_str(&spec).unwrap();
+            for (path, value) in writes.as_object().unwrap() {
+                fs::write(path, value.as_str().unwrap()).unwrap();
+            }
+        }
         let status = Command::new(env::var_os("HOOK_REAL_GIT").unwrap())
             .args(&args)
             .stdin(Stdio::inherit())

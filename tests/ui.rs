@@ -5192,6 +5192,7 @@ fn stylesheet_keeps_layout_rules() {
     let css = include_str!("../assets/ui/app.css");
     for needle in [
         "max-width: 760px",
+        "form.stack.kinds-form { max-width: none; }",
         "details.panel > summary:focus-visible",
         ".overview-grid",
         "@media (max-width: 640px)",

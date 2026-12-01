@@ -33,7 +33,7 @@
 {% else %}
 <section class="panel" id="kinds">
   <div class="heading"><h2>{{ crate::locale::tr("ui.documents.kinds_heading") }}</h2></div>
-  <form method="post" action="/settings/document-kinds" class="stack">
+  <form method="post" action="/settings/document-kinds" class="stack kinds-form">
     <input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}">
     <div class="table-wrap"><table class="kinds-table">
       <thead><tr><th>{{ crate::locale::tr("ui.kinds.kind") }}</th><th>{{ crate::locale::tr("ui.kind.summary_limits") }}</th><th>{{ crate::locale::tr("ui.kind.summary_timing") }}</th><th>{{ crate::locale::tr("ui.kinds.splitting") }}</th><th>{{ crate::locale::tr("ui.kind.summary_template") }}</th></tr></thead>
