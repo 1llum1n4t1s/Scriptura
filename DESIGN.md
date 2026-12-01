@@ -22,6 +22,7 @@ worker の期限切れ・中断時の復元と再試行、実行中に HEAD が�
 - 保守待ちの列: [docs/design/poll-queue.md](docs/design/poll-queue.md)
 - 公開の途中で止まった記録の復旧: [docs/design/publication-recovery.md](docs/design/publication-recovery.md)
 - 更新適用中の印: [docs/design/update-applying-marker.md](docs/design/update-applying-marker.md)
+- 許可文書以外の同時変更（bypass）: [docs/design/concurrent-bypass-changes.md](docs/design/concurrent-bypass-changes.md)
 
 ## 重要な不変条件
 
