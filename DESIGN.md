@@ -17,6 +17,8 @@ hook の起動から、期限判定、worker、保守後検査、commit と push
 worker の期限切れ・中断時の復元と再試行、実行中に HEAD が動いたときの扱いは [docs/design/workflow.md](docs/design/workflow.md) を参照してください。
 
 - HEAD 変更と出力の引き継ぎ: [docs/design/head-change-carry-over.md](docs/design/head-change-carry-over.md)
+- 自分の保守コミットの rebase: [docs/design/own-commit-rebase.md](docs/design/own-commit-rebase.md)
+- リモートへの追い付き: [docs/design/remote-catch-up.md](docs/design/remote-catch-up.md)
 - 保守待ちの列: [docs/design/poll-queue.md](docs/design/poll-queue.md)
 - 公開の途中で止まった記録の復旧: [docs/design/publication-recovery.md](docs/design/publication-recovery.md)
 - 更新適用中の印: [docs/design/update-applying-marker.md](docs/design/update-applying-marker.md)
