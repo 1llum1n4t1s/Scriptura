@@ -931,11 +931,20 @@ fn dangers_cover_the_listed_changes() {
     check(&|c| c.watch.folders.push("D:/w2".into()), "D:/w2");
     check(&|c| c.watch.exclude.clear(), "D:/w1/skip");
     check(&|c| c.watch.branches = vec!["release".into()], "release");
-    // 書き方の違い（区切り・大文字小文字・末尾の区切り）だけなら同じフォルダーなので、確認は要らない。
+    // 書き方の違いだけなら同じフォルダーなので、確認は要らない。Windows は区切り・大文字小文字・末尾の区切りを同一視し、
+    // それ以外の OS は大文字小文字と `\` を区別するため、末尾の区切りだけが違う書き方を使う。
+    let spelled = if cfg!(windows) { "d:\\w1\\" } else { "D:/w1/" };
     let mut same = before.clone();
-    same.watch.folders = vec!["d:\\w1\\".into()];
+    same.watch.folders = vec![spelled.into()];
     assert!(ui::dangers(&before, &same).is_empty());
     assert!(!scriptura::ops::watch_expands(&before.watch, &same.watch));
+    // Windows 以外では大文字小文字が違えば別フォルダーなので、確認を挟む。
+    #[cfg(not(windows))]
+    {
+        let mut other = before.clone();
+        other.watch.folders = vec!["d:/w1".into()];
+        assert!(!ui::dangers(&before, &other).is_empty());
+    }
     // 範囲が狭まる変更（フォルダーを外す・除外を足す・ブランチを減らす）は危険ではない。
     let mut wide = before.clone();
     wide.watch.branches = vec!["main".into(), "master".into(), "release".into()];

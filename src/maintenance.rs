@@ -6597,7 +6597,8 @@ mod catch_up_tests {
         fs::write(dir.join("B1.md"), "b").unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-m", "one"]);
-        dir
+        // 本番の root と同じく正規化済みの経路を返す（TEMP が短縮名・シンボリックリンク経由でも実ファイルの経路と一致させる）。
+        std::path::PathBuf::from(super::path_string(&fs::canonicalize(&dir).unwrap()))
     }
 
     #[test]
