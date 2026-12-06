@@ -2,7 +2,7 @@
   <h3>{{ crate::locale::tr("ui.activity.maintenance") }}</h3>
   {% if activity.items.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.none") }}</p>
   {% else %}<ul class="activity-list">{% for a in activity.items %}<li class="activity-item">
-    <div class="activity-head"><span class="live-dot" aria-hidden="true"></span>{% if let Some(h) = a.repo_href %}<a class="button small" href="{{ h }}" title="{{ a.repo_root }}">{{ a.repo_name }}</a>{% else %}<span title="{{ a.repo_root }}">{{ a.repo_name }}</span>{% endif %} <span class="badge">{{ a.phase }}</span></div>
+    <div class="activity-head"><span class="live-dot" aria-hidden="true"></span>{% let link_href = a.repo_href %}{% let link_title = a.repo_root %}{% let link_name = a.repo_name %}{% include "ui/repo_link.html" %} <span class="badge">{{ a.phase }}</span></div>
     <dl class="activity-meta">
       <div><dt>{{ crate::locale::tr("ui.activity.origin") }}</dt><dd>{{ a.origin }}</dd></div>
       <div><dt>{{ crate::locale::tr("ui.activity.elapsed") }}</dt><dd><time data-since="{{ a.started_at }}">{{ a.elapsed }}</time></dd></div>
@@ -15,7 +15,7 @@
   <h3>{{ crate::locale::tr("ui.activity.queue.title") }}</h3>
   {% if activity.queue.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.queue.none") }}</p>
   {% else %}<ul class="activity-list" data-activity-queue>{% for q in activity.queue %}<li class="activity-item">
-    <div class="activity-head">{% if let Some(h) = q.repo_href %}<a class="button small" href="{{ h }}" title="{{ q.repo_root }}">{{ q.repo_name }}</a>{% else %}<span title="{{ q.repo_root }}">{{ q.repo_name }}</span>{% endif %}</div>
+    <div class="activity-head">{% let link_href = q.repo_href %}{% let link_title = q.repo_root %}{% let link_name = q.repo_name %}{% include "ui/repo_link.html" %}</div>
     <dl class="activity-meta">
       <div><dt>{{ crate::locale::tr("ui.activity.queue.repo") }}</dt><dd>{{ q.repo_root }}</dd></div>
       <div><dt>{{ crate::locale::tr("ui.activity.queue.enqueued_at") }}</dt><dd>{% let t = q.enqueued %}{% include "ui/time_secs.html" %}</dd></div>

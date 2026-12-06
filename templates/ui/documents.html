@@ -73,7 +73,7 @@
             {% if let Some(t) = k.editor %}<div class="wide kind-template">
               <h3 id="template-title-{{ k.id }}">{{ crate::locale::tr1("ui.kind.template_content", "name", t.name) }}</h3>
               <p class="note"><code>{{ t.path }}</code>{% if !t.exists %}{{ crate::locale::tr("ui.kind.template_not_yet") }}{% endif %} {{ crate::locale::tr1("ui.kind.template_rules", "max", template_max) }} <code>&lt;&lt;&lt;</code></p>
-              {% if !t.problem.is_empty() %}<p class="notice warning">{{ t.problem }}</p>{% else %}
+              {% if !t.problem.is_empty() %}<p class="notice status-warn">{{ t.problem }}</p>{% else %}
               <textarea class="code-editor" name="content" form="kind-template_{{ k.id }}" rows="16" aria-labelledby="template-title-{{ k.id }}" data-max-bytes="{{ template_max }}">{{ t.content }}</textarea>
               <p class="note">{{ crate::locale::tr("ui.kinds.separate_note") }}</p>
               <div class="actions"><button type="submit" form="kind-template_{{ k.id }}">{{ crate::locale::tr("ui.kind.template_save") }}</button></div>

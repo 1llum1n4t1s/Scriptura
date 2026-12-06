@@ -3,7 +3,7 @@
 <a class="back button small" href="/repos">← {{ crate::locale::tr("ui.repo.back") }}</a>
 <div class="heading repo-head">
   <div class="repo-title">
-    <h1 data-vt-target="repo-title">{{ repo.name }} <span class="badge{% if !repo.status_class.is_empty() %} {{ repo.status_class }}{% endif %}">{{ repo.status_label }}</span></h1>
+    <h1 data-vt-target="repo-title">{{ repo.name }} {% let badge_class = repo.status_class %}{% let badge_label = repo.status_label %}{% include "ui/status_badge.html" %}</h1>
     <div class="path">{{ repo.root }}</div>
   </div>
   <div class="actions wrap">
@@ -16,7 +16,7 @@
   </div>
 </div>
 {% if !repo.excluded %}<p class="note run-now-note" id="run-now-note">{{ crate::locale::tr("ui.repo.run_now_note") }}</p>{% endif %}
-{% if repo.excluded %}<p class="notice warning">{% if excluded_by.is_empty() %}{{ crate::locale::tr("ui.repo.excluded_note") }}{% else %}{{ crate::locale::tr("ui.repo.excluded_by_parent") }} <code>{{ excluded_by }}</code>{% endif %}</p>{% endif %}
+{% if repo.excluded %}<p class="notice status-warn">{% if excluded_by.is_empty() %}{{ crate::locale::tr("ui.repo.excluded_note") }}{% else %}{{ crate::locale::tr("ui.repo.excluded_by_parent") }} <code>{{ excluded_by }}</code>{% endif %}</p>{% endif %}
 <section class="panel">
   <h2>{{ crate::locale::tr("ui.repo.basics") }}</h2>
   <dl class="facts">
@@ -28,14 +28,14 @@
   {% if recent_runs.is_empty() %}<p class="note">{{ crate::locale::tr("ui.runs.none") }}</p>{% else %}
   <div class="table-wrap"><table class="runs-table no-repo">
     <thead><tr><th>{{ crate::locale::tr("ui.runs.time") }}</th><th>{{ crate::locale::tr("ui.runs.outcome") }}</th><th>{{ crate::locale::tr("ui.runs.documents") }}</th></tr></thead>
-    <tbody>{% for r in recent_runs %}<tr><td class="nowrap">{% let t = r.time %}{% include "ui/time_secs.html" %}{% if r.attempts > 1 %} <span class="badge">&times;{{ r.attempts }}</span>{% endif %}</td><td><span class="badge{% if !r.outcome_class.is_empty() %} {{ r.outcome_class }}{% endif %}">{{ r.outcome }}</span>{% if !r.message.is_empty() %}<div class="error-text">{{ r.message }}</div>{% endif %}</td><td>{% for d in r.documents %}<div class="path">{{ d }}</div>{% endfor %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for r in recent_runs %}{% let show_repo = false %}{% include "ui/run_row.html" %}{% endfor %}</tbody>
   </table></div>
   {% endif %}
   <p><a class="button small" href="{{ runs_href }}">{{ crate::locale::tr("ui.runs.all_for_repo") }}</a></p>
 </section>
 <section class="panel" id="repo-documents">
   <h2>{{ crate::locale::tr("ui.repo.kinds_heading") }}</h2>
-  {% if !kinds_error.is_empty() %}<p class="error-text">{{ kinds_error }}</p>{% endif %}
+  {% if !kinds_error.is_empty() %}<p class="notice status-fail">{{ kinds_error }}</p>{% endif %}
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.kinds.kind") }}</th><th>{{ crate::locale::tr("ui.repo.enabled") }}</th><th>{{ crate::locale::tr("ui.repo.files") }}</th><th>{{ crate::locale::tr("ui.kind.summary_template") }}</th><th>{{ crate::locale::tr("ui.repo.last_done") }}</th></tr></thead>
     <tbody>
@@ -50,15 +50,15 @@
   {% if cursors.is_empty() %}<p class="note">{{ crate::locale::tr("ui.repo.no_cursors") }}</p>{% else %}
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.repo.upstream") }}</th><th>{{ crate::locale::tr("ui.repo.updated") }}</th><th>{{ crate::locale::tr("ui.repo.pushed") }}</th><th>{{ crate::locale::tr("ui.title.error") }}</th></tr></thead>
-    <tbody>{% for c in cursors %}<tr><td><code>{{ c.upstream }}</code></td><td>{% let t = c.updated_at %}{% include "ui/time_secs.html" %}</td><td><code>{{ c.pushed_commit }}</code></td><td>{% if !c.error.is_empty() %}<span class="error-text">{{ c.error }}</span>{% endif %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for c in cursors %}<tr><td><code>{{ c.upstream }}</code></td><td>{% let t = c.updated_at %}{% include "ui/time_secs.html" %}</td><td><code>{{ c.pushed_commit }}</code></td><td>{% if !c.error.is_empty() %}{% let badge_label = c.error %}{% include "ui/error_badge.html" %}{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   <h3>{{ crate::locale::tr("ui.repo.publication") }}</h3>
   {% if let Some(p) = publication %}
-  <p>{{ crate::locale::tr("ui.repo.publication_current") }} <strong>{{ p.phase }}</strong> ({% let t = p.at %}{% include "ui/time_secs.html" %}){% if !p.error.is_empty() %} <span class="error-text">{{ p.error }}</span>{% endif %}{% if !p.warning.is_empty() %} <span class="badge warning">{{ p.warning }}</span>{% endif %}</p>
+  <p>{{ crate::locale::tr("ui.repo.publication_current") }} <strong>{{ p.phase }}</strong> ({% let t = p.at %}{% include "ui/time_secs.html" %}){% if !p.error.is_empty() %} {% let badge_label = p.error %}{% include "ui/error_badge.html" %}{% endif %}{% if !p.warning.is_empty() %} <span class="badge status-warn">{{ p.warning }}</span>{% endif %}</p>
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.repo.time") }}</th><th>{{ crate::locale::tr("ui.repo.phase") }}</th><th>{{ crate::locale::tr("ui.repo.errors") }}</th></tr></thead>
-    <tbody>{% for e in events %}<tr><td>{% let t = e.at %}{% include "ui/time_secs.html" %}</td><td>{{ e.phase }}</td><td>{% if !e.error.is_empty() %}<span class="error-text">{{ e.error }}</span>{% endif %}{% if !e.warning.is_empty() %}<span class="badge warning">{{ e.warning }}</span>{% endif %}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for e in events %}<tr><td>{% let t = e.at %}{% include "ui/time_secs.html" %}</td><td>{{ e.phase }}</td><td>{% if !e.error.is_empty() %}{% let badge_label = e.error %}{% include "ui/error_badge.html" %}{% endif %}{% if !e.warning.is_empty() %}<span class="badge status-warn">{{ e.warning }}</span>{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% else %}<p class="note">{{ crate::locale::tr("ui.repo.no_publication") }}</p>{% endif %}
 </details>

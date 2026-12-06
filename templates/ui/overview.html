@@ -1,9 +1,9 @@
 {% extends "ui/base.html" %}
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.nav.overview") }}</h1>{% if watch_empty %}<a class="button primary" href="/repos">{{ crate::locale::tr("ui.overview.register") }}</a>{% endif %}</div>
-{% for w in warnings %}<p class="notice warning">{{ w }}</p>
+{% for w in warnings %}<p class="notice status-warn">{{ w }}</p>
 {% endfor %}
-{% if watch_empty %}<p class="notice warning" id="watch-empty">{{ crate::locale::tr("ui.overview.watch_empty") }}</p>{% endif %}
+{% if watch_empty %}<p class="notice status-warn" id="watch-empty">{{ crate::locale::tr("ui.overview.watch_empty") }}</p>{% endif %}
 <section class="panel activity-panel" id="overview-activity" data-activity data-stale="{{ crate::locale::tr("ui.activity.stale") }}" data-expired="{{ crate::locale::tr("ui.activity.expired") }}" data-reload="{{ crate::locale::tr("ui.activity.reload") }}">
   <h2>{{ crate::locale::tr("ui.activity.title") }}</h2>
   {% include "ui/activity_body.html" %}
@@ -18,9 +18,9 @@
   {% else %}
   <ul class="repo-list">
   {% for r in repos %}<li>
-    <div class="repo-name"><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a> <span class="badge{% if !r.status_class.is_empty() %} {{ r.status_class }}{% endif %}">{{ r.status_label }}</span></div>
+    <div class="repo-name"><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a> {% let badge_class = r.status_class %}{% let badge_label = r.status_label %}{% include "ui/status_badge.html" %}</div>
     <div class="path">{{ r.root }}</div>
-    <div class="repo-last">{% if let Some(l) = r.last %}<span class="badge{% if !l.outcome_class.is_empty() %} {{ l.outcome_class }}{% endif %}">{{ l.outcome }}</span> <span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span>{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</div>
+    <div class="repo-last">{% if let Some(l) = r.last %}{% let badge_class = l.outcome_class %}{% let badge_label = l.outcome %}{% include "ui/status_badge.html" %} <span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span>{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</div>
   </li>
   {% endfor %}
   </ul>

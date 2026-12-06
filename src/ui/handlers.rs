@@ -324,7 +324,7 @@ fn repo_row(known: &[(String, Scope)], entry: &(String, Scope), with_last: bool)
     let (status_label, status_class) = if excluded {
         (crate::t!("ui.status.excluded"), "")
     } else {
-        (crate::t!("ui.status.active"), "published")
+        (crate::t!("ui.status.active"), "status-ok")
     };
     let last = if with_last {
         run_views_with(known, &crate::runlog::load(Some(root), None, 1))
@@ -3270,6 +3270,8 @@ pub async fn doctor(State(state): State<AppState>) -> Response {
         "ok" => 2,
         _ => 3,
     });
+    let ok = result["ok"].as_bool().unwrap_or(false);
+    let overall = doctor_overall(&rows, ok);
     let (problems, passed): (Vec<DoctorRow>, Vec<DoctorRow>) = rows
         .into_iter()
         .partition(|r| matches!(r.status.as_str(), "fail" | "warn"));
@@ -3282,10 +3284,25 @@ pub async fn doctor(State(state): State<AppState>) -> Response {
             None,
             cur.broken,
         ),
-        ok: result["ok"].as_bool().unwrap_or(false),
+        ok,
+        overall,
         problems,
         passed,
     })
+}
+
+/// 診断全体の見出しの状態クラス。失敗が 1 つでもあれば status-fail、警告だけなら status-warn。
+/// 項目に失敗・警告が無いのに ok でないときは、失敗として扱う。
+fn doctor_overall(rows: &[DoctorRow], ok: bool) -> &'static str {
+    if rows.iter().any(|r| r.status == "fail") {
+        "status-fail"
+    } else if rows.iter().any(|r| r.status == "warn") {
+        "status-warn"
+    } else if ok {
+        "status-ok"
+    } else {
+        "status-fail"
+    }
 }
 
 /// 保守履歴の表示用の行。リンクは、状態 DB にあり監視範囲内のリポジトリ（記録のキーと同じルート）にだけ付ける。
@@ -3309,11 +3326,11 @@ fn run_views_with(known: &[(String, Scope)], page: &crate::runlog::Page) -> Vec<
             let href = find_known(known, &run.repo_root).map(|(root, _)| view_href(root));
             // 旧版が残した行（proposed）も表示する。未知の結果は失敗扱いにせず、元の文字列を中立色で示す。
             let (outcome, outcome_class): (String, &'static str) = match run.outcome.as_str() {
-                "committed" => (crate::t!("ui.runs.outcome.committed").into(), "published"),
-                "proposed" => (crate::t!("ui.runs.outcome.proposed").into(), "published"),
+                "committed" => (crate::t!("ui.runs.outcome.committed").into(), "status-ok"),
+                "proposed" => (crate::t!("ui.runs.outcome.proposed").into(), "status-ok"),
                 "unchanged" => (crate::t!("ui.runs.outcome.unchanged").into(), ""),
-                "rejected" => (crate::t!("ui.runs.outcome.rejected").into(), "warning"),
-                "held" => (crate::t!("ui.runs.outcome.held").into(), "warning"),
+                "rejected" => (crate::t!("ui.runs.outcome.rejected").into(), "status-warn"),
+                "held" => (crate::t!("ui.runs.outcome.held").into(), "status-warn"),
                 "unknown" => (crate::t!("ui.runs.outcome.unknown").into(), "status-fail"),
                 "failed" => (crate::t!("ui.runs.outcome.failed").into(), "status-fail"),
                 other => (views::redact(other), ""),

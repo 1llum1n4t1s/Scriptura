@@ -675,6 +675,8 @@ pub struct DoctorRow {
 pub struct DoctorPage {
     pub layout: Layout,
     pub ok: bool,
+    /// 見出しの状態クラス（status-ok / status-warn / status-fail）。
+    pub overall: &'static str,
     /// 失敗 → 警告の順の項目。
     pub problems: Vec<DoctorRow>,
     /// 正常な項目（折りたたむ）。

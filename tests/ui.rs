@@ -4501,6 +4501,18 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
     assert!(r.body.contains("AGENTS.md +3 \u{2212}1"), "{}", r.body);
     // 旧版が残した行（proposed）も読める。更新案はもう無いのでリンクにしない。モードの列も無い。
     assert!(r.body.contains("更新案を作成"));
+    // 状態のクラスは status-ok / status-warn / status-fail の 1 系統だけ（旧 published / warning は使わない）。
+    assert!(
+        r.body.contains(r#"class="badge status-ok">更新案を作成"#),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains(r#"class="badge status-fail">失敗"#),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("badge published") && !r.body.contains("badge warning"));
     assert!(!r.body.contains("/proposals"));
     assert!(!r.body.contains("<th>モード</th>"));
     assert!(r.body.contains("失敗"));
@@ -5241,8 +5253,15 @@ fn stylesheet_keeps_layout_rules() {
         "details.panel > summary:focus-visible",
         ".overview-grid",
         "@media (max-width: 640px)",
+        "--radius-panel:",
+        ".notice.lead",
+        ".badge.status-ok, .badge.status-warn, .badge.status-fail",
     ] {
         assert!(css.contains(needle), "{needle}");
+    }
+    // 状態は status-ok / status-warn / status-fail の 1 系統だけ。旧い名前のセレクターを戻さない。
+    for old in [".badge.published", ".badge.warning", ".notice.warning", ".notice.job-"] {
+        assert!(!css.contains(old), "{old}");
     }
 }
 

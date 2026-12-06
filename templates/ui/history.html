@@ -2,7 +2,7 @@
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.title.history") }}</h1></div>
 <section class="panel">
-  {% if !error.is_empty() %}<p class="error-text">{{ error }}</p>{% endif %}
+  {% if !error.is_empty() %}<p class="notice status-fail">{{ error }}</p>{% endif %}
   {% if rows.is_empty() %}<p class="note">{{ crate::locale::tr("ui.history.none") }}</p>{% else %}
   <div class="table-wrap"><table>
     <thead><tr><th>{{ crate::locale::tr("ui.history.saved_at") }}</th><th>{{ crate::locale::tr("ui.history.revision") }}</th><th>{{ crate::locale::tr("ui.history.size") }}</th></tr></thead>

@@ -4,10 +4,10 @@
 <section class="panel" id="watch-folders">
   <h2>{{ crate::locale::tr("ui.repos.folders_heading") }} <span class="count">{{ folders.len() }}</span></h2>
   <p class="note">{{ crate::locale::tr("ui.repos.folders_note") }}</p>
-  {% if folders.is_empty() %}<p class="notice warning">{{ crate::locale::tr("ui.repos.folders_none") }}</p>{% else %}
+  {% if folders.is_empty() %}<p class="notice status-warn">{{ crate::locale::tr("ui.repos.folders_none") }}</p>{% else %}
   <ul class="repo-list">
   {% for f in folders %}<li>
-    <div class="repo-name"><code>{{ f.path }}</code>{% if f.missing %} <span class="badge warning">{{ crate::locale::tr("ui.repos.folder_missing") }}</span>{% endif %}</div>
+    <div class="repo-name"><code>{{ f.path }}</code>{% if f.missing %} <span class="badge status-warn">{{ crate::locale::tr("ui.repos.folder_missing") }}</span>{% endif %}</div>
     <form method="post" action="/repos/watch/remove" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ f.path }}"><button class="small destructive" type="submit">{{ crate::locale::tr("ui.repos.folder_remove") }}</button></form>
   </li>
   {% endfor %}
@@ -59,8 +59,8 @@
     <tbody>
     {% for r in repos %}<tr>
       <td><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a><div class="path">{{ r.root }}</div></td>
-      <td><span class="badge{% if !r.status_class.is_empty() %} {{ r.status_class }}{% endif %}">{{ r.status_label }}</span></td>
-      <td>{% if let Some(l) = r.last %}<span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span> <span class="badge{% if !l.outcome_class.is_empty() %} {{ l.outcome_class }}{% endif %}">{{ l.outcome }}</span>{% if !l.message.is_empty() %}<div class="error-text">{{ l.message }}</div>{% endif %}{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</td>
+      <td>{% let badge_class = r.status_class %}{% let badge_label = r.status_label %}{% include "ui/status_badge.html" %}</td>
+      <td>{% if let Some(l) = r.last %}<span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span> {% let badge_class = l.outcome_class %}{% let badge_label = l.outcome %}{% include "ui/status_badge.html" %}{% if !l.message.is_empty() %}<div class="error-text">{{ l.message }}</div>{% endif %}{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</td>
     </tr>{% endfor %}
     </tbody>
   </table></div>

@@ -3,7 +3,7 @@
 <div class="heading"><h1>{{ crate::locale::tr("ui.confirm.title") }}</h1></div>
 <section class="panel confirm-panel" data-vt-target="confirm-panel">
   <p class="confirm-lead">{{ crate::locale::tr("ui.confirm.lead") }}</p>
-  <ul class="dangers">
+  <ul class="notice status-warn lead dangers">
   {% for d in dangers %}<li><strong>{% for p in d.lead %}{{ p }}<wbr>{% endfor %}</strong>{{ d.note }}</li>{% endfor %}
   </ul>
   <form method="post" action="{{ action }}">

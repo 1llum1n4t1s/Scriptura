@@ -423,6 +423,7 @@
       actions.className = "confirmation-actions";
       const cancel = document.createElement("button");
       cancel.type = "button";
+      cancel.className = "confirm-cancel";
       cancel.textContent = text("confirmCancel");
       cancel.autofocus = true;
       const accept = document.createElement("button");

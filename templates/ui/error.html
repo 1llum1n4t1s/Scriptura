@@ -2,7 +2,7 @@
 {% block content %}
 <section class="panel error-page">
   <h1>{{ crate::locale::tr1("ui.error.heading", "status", status) }}</h1>
-  <p class="error-text">{{ message }}</p>
+  <p class="notice status-fail">{{ message }}</p>
   <p><a class="button" href="{{ back }}">{{ crate::locale::tr("ui.error.back") }}</a></p>
 </section>
 {% endblock %}

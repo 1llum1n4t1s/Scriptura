@@ -16,7 +16,7 @@
 {% if layout.in_settings() %}{% include "ui/settings_nav.html" %}
 {% endif %}
 {% if let Some(text) = layout.flash %}<p class="notice" role="status">{{ text }}</p>{% endif %}
-{% if let Some(reason) = layout.broken %}<p class="notice warning" role="alert">{{ crate::locale::tr1("ui.base.broken", "reason", reason) }}</p>{% endif %}
+{% if let Some(reason) = layout.broken %}<p class="notice status-warn" role="alert">{{ crate::locale::tr1("ui.base.broken", "reason", reason) }}</p>{% endif %}
 {% block content %}{% endblock %}
 </main>
 <footer>
