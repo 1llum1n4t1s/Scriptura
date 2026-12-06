@@ -8,6 +8,6 @@
     {% if let Some(at) = status.stage_at %}<div><dt>{{ crate::locale::tr("ui.job.stage_elapsed") }}</dt><dd><time data-since="{{ at }}">{{ status.stage_elapsed }}</time></dd></div>{% endif %}
   </dl>
   {% if status.running %}<p class="notice">{{ crate::locale::tr("ui.job.running") }}</p>
-  {% else %}<p class="notice{% if !status.ok %} warning{% endif %}">{{ status.message }}</p>
+  {% else %}<p class="notice {% if status.ok %}job-done{% else %}job-failed{% endif %}">{{ status.message }}</p>
   {% endif %}
 </div>

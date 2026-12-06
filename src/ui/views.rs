@@ -197,10 +197,39 @@ pub struct ErrorPage {
 pub struct ConfirmPage {
     pub layout: Layout,
     pub action: String,
-    pub dangers: Vec<String>,
+    pub dangers: Vec<DangerLine>,
     pub fields: Vec<Field>,
     pub nonce: String,
     pub back: String,
+}
+
+/// 確認画面の危険 1 行。括弧より前（操作と対象のパス）を強調し、括弧の補足は通常の太さにする。
+/// 文言は変えず、先頭側を `\` と `/` の後で折り返せる断片に分けるだけ（長いパスが語の途中で折れないように）。
+pub struct DangerLine {
+    pub lead: Vec<String>,
+    pub note: String,
+}
+
+impl DangerLine {
+    pub fn new(text: &str) -> Self {
+        let cut = text.find(['（', '(']).unwrap_or(text.len());
+        let (lead, note) = text.split_at(cut);
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        for c in lead.chars() {
+            cur.push(c);
+            if c == '\\' || c == '/' {
+                parts.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            parts.push(cur);
+        }
+        Self {
+            lead: parts,
+            note: note.to_string(),
+        }
+    }
 }
 
 #[derive(Template)]

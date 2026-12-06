@@ -452,7 +452,7 @@ fn gate(
     Some(html(ConfirmPage {
         layout: layout(state, crate::t!("ui.title.confirm"), "", None, None),
         action: action.to_string(),
-        dangers: list.to_vec(),
+        dangers: list.iter().map(|d| views::DangerLine::new(d)).collect(),
         fields: carried
             .into_iter()
             .map(|(name, value)| Field { name, value })

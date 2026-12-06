@@ -10,7 +10,7 @@
     <a href="/history" aria-current="{% if layout.nav == "history" %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.runs") }}</a>
     <a href="/settings/documents" aria-current="{% if layout.in_settings() %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.settings") }}</a>
   </nav>
-  {% if !layout.resident %}<form method="post" action="/shutdown" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="small destructive" type="submit">{{ crate::locale::tr("ui.base.exit") }}</button></form>{% endif %}
+  {% if !layout.resident %}<form method="post" action="/shutdown" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="small" type="submit">{{ crate::locale::tr("ui.base.exit") }}</button></form>{% endif %}
 </header>
 <main id="main">
 {% if layout.in_settings() %}{% include "ui/settings_nav.html" %}
