@@ -34,6 +34,7 @@
 - **戻る**: `class="back button small"` のボタン型。
 - **確認ダイアログ・確認画面**: 取り消しは `.confirm-cancel`（アクセント色の枠）、確定は `.primary` か警告色の `.confirm-run`（hover は塗りが一段濃くなる）。
 - **表の行ごとの詳細**: `.run-detail-row` / `.kind-detail-row` と `.run-details` / `.kind-details` は同じ作り（CSS は 1 つの規則にまとめている）。
+- **表（`table.cards`）**: 640px 以下では 1 行を 1 枚のカードに縦積みする。見出し行は隠し、各 `<td>` の `data-label`（辞書の見出し）をセルの上に出す。結果・状態の列には `class="cell-outcome"`（ラベルなし・先頭に出す）。入力欄を含む `.kinds-table`（文書の設定）だけはカードにせず、最小幅 760px で `.table-wrap` を横スクロールにする。
 - **フォーカス**: 輪郭は 1 つの規則（`outline: 2px solid var(--accent)`、offset 3px）に集約する。
 - **動き**: アニメーションは `prefers-reduced-motion` で止める。
 

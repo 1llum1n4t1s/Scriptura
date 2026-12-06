@@ -4,18 +4,18 @@
 <p class="notice {{ overall }}">{% if ok %}{{ crate::locale::tr("ui.doctor.ok") }}{% else %}{{ crate::locale::tr("ui.doctor.failed") }}{% endif %}</p>
 {% if !problems.is_empty() %}
 <section class="panel">
-  <div class="table-wrap"><table>
+  <div class="table-wrap"><table class="cards">
     <thead><tr><th>{{ crate::locale::tr("ui.doctor.result") }}</th><th>{{ crate::locale::tr("ui.doctor.item") }}</th><th>{{ crate::locale::tr("ui.doctor.detail") }}</th></tr></thead>
-    <tbody>{% for i in problems %}<tr><td><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td><code>{{ i.id }}</code></td><td>{{ i.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for i in problems %}<tr><td class="cell-outcome"><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
 </section>
 {% endif %}
 {% if !passed.is_empty() %}
 <details class="fold" id="doctor-passed">
   <summary>{{ crate::locale::tr1("ui.doctor.passed", "count", passed.len()) }}</summary>
-  <div class="table-wrap"><table>
+  <div class="table-wrap"><table class="cards">
     <thead><tr><th>{{ crate::locale::tr("ui.doctor.result") }}</th><th>{{ crate::locale::tr("ui.doctor.item") }}</th><th>{{ crate::locale::tr("ui.doctor.detail") }}</th></tr></thead>
-    <tbody>{% for i in passed %}<tr><td><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td><code>{{ i.id }}</code></td><td>{{ i.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for i in passed %}<tr><td class="cell-outcome"><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
 </details>
 {% endif %}

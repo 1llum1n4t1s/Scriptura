@@ -54,13 +54,13 @@
   <h2>{{ crate::locale::tr("ui.repos.known") }} <span class="count">{{ repos.len() }}</span></h2>
   <p class="note">{{ crate::locale::tr("ui.repos.known_note") }}</p>
   {% if repos.is_empty() %}<p class="note">{{ crate::locale::tr("ui.repos.known_none") }}</p>{% else %}
-  <div class="table-wrap"><table>
+  <div class="table-wrap"><table class="cards">
     <thead><tr><th>{{ crate::locale::tr("ui.common.repository") }}</th><th>{{ crate::locale::tr("ui.repos.status") }}</th><th>{{ crate::locale::tr("ui.repos.last_run") }}</th></tr></thead>
     <tbody>
     {% for r in repos %}<tr>
-      <td><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a><div class="path">{{ r.root }}</div></td>
-      <td>{% let badge_class = r.status_class %}{% let badge_label = r.status_label %}{% include "ui/status_badge.html" %}</td>
-      <td>{% if let Some(l) = r.last %}<span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span> {% let badge_class = l.outcome_class %}{% let badge_label = l.outcome %}{% include "ui/status_badge.html" %}{% if !l.message.is_empty() %}<div class="error-text">{{ l.message }}</div>{% endif %}{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</td>
+      <td class="cell-outcome"><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a><div class="path">{{ r.root }}</div></td>
+      <td class="cell-outcome">{% let badge_class = r.status_class %}{% let badge_label = r.status_label %}{% include "ui/status_badge.html" %}</td>
+      <td class="cell-outcome" data-label="{{ crate::locale::tr("ui.repos.last_run") }}">{% if let Some(l) = r.last %}<span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span> {% let badge_class = l.outcome_class %}{% let badge_label = l.outcome %}{% include "ui/status_badge.html" %}{% if !l.message.is_empty() %}<div class="error-text">{{ l.message }}</div>{% endif %}{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</td>
     </tr>{% endfor %}
     </tbody>
   </table></div>

@@ -251,6 +251,8 @@ td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 .filter-form select { width: min(360px, 100%); }
 /* 詳細は文書の列に入れると潰れるため、行の下に全幅の行を足して、本体の行とは線を引かずにつなげる。 */
 /* 保守履歴の表: 列幅を固定する（自動の列幅だと、長い理由や詳細の行に押されて「文書」の列が 1 文字幅まで潰れる）。 */
+/* 640px 以下は表をカードに切り替える（末尾の .cards）ので、固定幅は 641px 以上だけ。 */
+@media (min-width: 641px) {
 .runs-table { table-layout: fixed; min-width: 720px; }
 .runs-table th:nth-child(1) { width: 170px; }
 .runs-table th:nth-child(2) { width: 18%; }
@@ -260,6 +262,7 @@ td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 /* 概要の「最近の保守」: 520px 未満の器でだけ .table-wrap 内で横スクロールにする（時刻 150px・リポジトリ 20%・結果 30%・残りが文書）。 */
 .runs-table.runs-overview { min-width: 520px; }
 .runs-table.runs-overview th:nth-child(1) { width: 150px; }
+}
 .runs-table td { overflow-wrap: anywhere; }
 .runs-table td .badge { max-width: 100%; white-space: normal; }
 /* 概要の「実行中」パネル: 表ではなくカードと折り返す行で並べ、狭い画面でも横にあふれさせない。 */
@@ -372,3 +375,36 @@ details.fold[open] > summary { margin-bottom: 12px; }
 .kinds-table .new-kind-id input { width: 100%; }
 .kinds-table .new-kind-id .note { margin: 4px 0 0; font-size: 11px; }
 @media (max-width: 768px) { .kind-detail .kind-template textarea { min-height: 220px; } }
+.mark-card { display: none; }
+/* 狭い幅（640px 以下）: .cards の表は 1 行を 1 枚のカードに縦積みする。結果・状態（.cell-outcome）を先頭に出し、
+   見出し行は隠して、各セルの data-label（辞書の見出し）をセルの上に出す。入力欄を含む .kinds-table はカードにせず、
+   文字が 1 文字ずつ折れないよう最小幅を取って .table-wrap の横スクロールにする。 */
+@media (max-width: 640px) {
+  .table-wrap:has(> table.cards) { overflow: visible; border: 0; background: none; border-radius: 0; }
+  table.cards, .cards > tbody { display: block; }
+  .cards > thead { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .cards > tbody > tr { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-field); background: var(--paper); }
+  .cards > tbody > tr > td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+  .cards > tbody > tr > td:empty { display: none; }
+  .cards > tbody > tr > td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
+  .cards > tbody > tr > td.cell-outcome { order: -1; }
+  .cards .badge.badge-text { min-width: 0; }
+  /* 詳細の行は、直前のカードの下に続けて 1 枚に見せる。 */
+  .cards > tbody > tr:has(+ .run-detail-row) { margin-bottom: 0; padding-bottom: 4px; border-bottom: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+  .cards > tbody > tr.run-detail-row { margin-top: 0; padding-top: 0; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
+  .cards .run-details > summary { padding: 10px 0; }
+  .cards > tbody > tr > td.cell-state { order: -2; }
+  .cards .mark-wide { display: none; }
+  .cards .mark-card { display: inline; }
+  /* 横スクロールの表: 端に隠れた列があるとき、その側に影を出す（local は内容と一緒に動き、端に着くと影を覆う）。 */
+  .table-wrap:has(> .kinds-table) {
+    background:
+      linear-gradient(to right, var(--paper) 30%, transparent) left center / 40px 100% no-repeat local,
+      linear-gradient(to left, var(--paper) 30%, transparent) right center / 40px 100% no-repeat local,
+      radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--ink) 30%, transparent), transparent) left center / 14px 100% no-repeat scroll,
+      radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--ink) 30%, transparent), transparent) right center / 14px 100% no-repeat scroll,
+      var(--paper);
+  }
+  .kinds-table { min-width: 760px; }
+  .kinds-table td:first-child { min-width: 9em; }
+}
