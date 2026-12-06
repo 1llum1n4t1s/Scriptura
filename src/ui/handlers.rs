@@ -582,7 +582,7 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
     let s = state.clone();
     let built = blocking(move || {
         let cur = current(&s);
-        let repos = repo_rows(&known_in_range(&cur.config), false);
+        let repos = repo_rows(&known_in_range(&cur.config), true);
         let folders = cur.config.watch.folders.len();
         let active_note = if folders > 0 {
             crate::t!("ui.warn.push_count", count = folders)
@@ -1523,7 +1523,157 @@ pub struct Job {
     /// 戻り先（リポジトリの詳細）。
     back: String,
     started: String,
+    /// 開始（UNIX 秒）。
+    started_at: u64,
+    /// 完了（UNIX 秒）。完了後の所要時間の固定に使う。
+    finished_at: Option<u64>,
+    /// 画面の更新で最後に見えた段階（`JOB_STEPS` の添字）。失敗した段階の表示に使う。
+    reached: Option<usize>,
+    /// 完了した保守の記録の結果（`runlog` の outcome）。記録が無ければ None。
+    /// commit・push に届いたかは `committed` のときだけ数える。
+    outcome: Option<String>,
     result: Option<JobResult>,
+}
+
+/// 実行状況の段階（`activity` の段階 id のうち、追い修正は worker にまとめる）。
+const JOB_STEPS: [&str; 5] = ["preparing", "worker", "checking", "committing", "pushing"];
+
+fn job_step_index(phase: &str) -> Option<usize> {
+    match phase {
+        "preparing" => Some(0),
+        "worker" | "fixup" => Some(1),
+        "checking" => Some(2),
+        "committing" => Some(3),
+        "pushing" => Some(4),
+        _ => None,
+    }
+}
+
+fn job_step_label(index: usize) -> String {
+    match index {
+        0 => crate::t!("ui.job.step.preparing").into(),
+        1 => crate::t!("ui.job.step.worker").into(),
+        2 => crate::t!("ui.job.step.checking").into(),
+        3 => crate::t!("ui.job.step.committing").into(),
+        _ => crate::t!("ui.job.step.pushing").into(),
+    }
+}
+
+/// 段階 `i` の状態（`done` / `current` / `pending` / `failed` / `none`）。
+/// `published` は成功かつ保守の記録が `committed`（commit・push まで届いた）のとき。
+fn job_step_state(
+    i: usize,
+    running: bool,
+    ok: bool,
+    published: bool,
+    reached: Option<usize>,
+) -> &'static str {
+    use std::cmp::Ordering;
+    if running {
+        return match i.cmp(&reached.unwrap_or(0)) {
+            Ordering::Less => "done",
+            Ordering::Equal => "current",
+            Ordering::Greater => "pending",
+        };
+    }
+    if published {
+        return "done";
+    }
+    if ok {
+        // 届かなかった段階は「なし」。見えた段階（検査まで）だけを済みにする。
+        return if i <= reached.unwrap_or(0).min(2) {
+            "done"
+        } else {
+            "none"
+        };
+    }
+    match reached.map(|r| i.cmp(&r)) {
+        Some(Ordering::Less) => "done",
+        Some(Ordering::Equal) => "failed",
+        _ => "pending",
+    }
+}
+
+/// ジョブの表示用の状態。`record` は実行中の保守の記録（無ければ直前に見えた段階を使う）。
+fn job_status(job: &mut Job, record: Option<&crate::activity::Activity>, now: u64) -> JobStatus {
+    let running = job.result.is_none();
+    if let Some(i) = record.and_then(|a| job_step_index(&a.phase)) {
+        job.reached = Some(i);
+    }
+    let current = job.reached.unwrap_or(0);
+    let ok = job.result.as_ref().is_some_and(|r| r.ok);
+    // 成功でも commit・push まで届いたとは限らない（変更なし・却下・再開など）。
+    let published = ok && job.outcome.as_deref() == Some("committed");
+    let steps = (0..JOB_STEPS.len())
+        .map(|i| {
+            let state = job_step_state(i, running, ok, published, job.reached);
+            JobStep {
+                label: job_step_label(i),
+                state,
+                state_label: match state {
+                    "done" => crate::t!("ui.job.state.done").into(),
+                    "current" => crate::t!("ui.job.state.current").into(),
+                    "failed" => crate::t!("ui.job.state.failed").into(),
+                    "none" => crate::t!("ui.job.state.none").into(),
+                    _ => crate::t!("ui.job.state.pending").into(),
+                },
+                pushed: published && i == JOB_STEPS.len() - 1 && job.reached == Some(i),
+            }
+        })
+        .collect();
+    let end = job.finished_at.unwrap_or(now);
+    let stage_at = record.filter(|_| running).map(|a| a.phase_at);
+    let (stage_key, announce) = if running {
+        let label = record.map_or_else(
+            || job_step_label(current),
+            |a| activity_phase_label(&a.phase, a.fixup),
+        );
+        (
+            record.map_or_else(
+                || JOB_STEPS[current].to_string(),
+                |a| format!("{}:{}", a.phase, a.fixup),
+            ),
+            crate::t!("ui.job.stage", phase = label),
+        )
+    } else {
+        (
+            if ok { "done" } else { "failed" }.to_string(),
+            job.result
+                .as_ref()
+                .map(|r| r.message.clone())
+                .unwrap_or_default(),
+        )
+    };
+    JobStatus {
+        running,
+        ok,
+        message: job
+            .result
+            .as_ref()
+            .map(|r| r.message.clone())
+            .unwrap_or_default(),
+        now,
+        started_at: job.started_at,
+        stage_at,
+        elapsed: views::clock(end.saturating_sub(job.started_at)),
+        stage_elapsed: stage_at
+            .map(|at| views::clock(now.saturating_sub(at)))
+            .unwrap_or_default(),
+        stage_key,
+        announce,
+        steps,
+    }
+}
+
+/// 実行中の保守の記録のうち、このジョブのもの（root の表記ゆれは大文字小文字だけ吸収する）。
+fn job_record(job: &Job) -> Option<crate::activity::Activity> {
+    if job.result.is_some() {
+        return None;
+    }
+    let want = crate::maintenance::normcase(&job.root);
+    crate::activity::list()
+        .into_iter()
+        .find(|a| a.origin == "run_now" && crate::maintenance::normcase(&a.repo_root) == want)
 }
 
 struct JobResult {
@@ -1615,6 +1765,7 @@ pub async fn repo_run_now(
                     actual: now,
                 });
             }
+            let started_at = crate::timing::now_secs() as u64;
             let id = {
                 let mut jobs = s.jobs.lock().unwrap_or_else(|p| p.into_inner());
                 // 更新のインストール中（適用後の再起動待ちを含む）は始めない。
@@ -1641,6 +1792,10 @@ pub async fn repo_run_now(
                         back: job_back,
                         started: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        started_at,
+                        finished_at: None,
+                        reached: None,
+                        outcome: None,
                         result: None,
                     },
                 );
@@ -1655,8 +1810,18 @@ pub async fn repo_run_now(
                 crate::locale::scoped(language, || {
                     let result = ops::run_now_for(&worker.store, FsPath::new(&root), None);
                     let done = run_now_result(result);
+                    // この実行の記録（開始以降に終わった run_now のもの）だけを結果として使う。
+                    let started = started_at as f64 - 1.0;
+                    let outcome = crate::runlog::load(Some(&root), None, 1)
+                        .rows
+                        .into_iter()
+                        .next()
+                        .filter(|r| r.run.origin == "run_now" && r.run.finished_at >= started)
+                        .map(|r| r.run.outcome);
                     let mut jobs = worker.jobs.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(job) = jobs.list.get_mut(&id) {
+                        job.finished_at = Some(crate::timing::now_secs() as u64);
+                        job.outcome = outcome;
                         job.result = Some(done);
                     }
                 })
@@ -1667,26 +1832,69 @@ pub async fn repo_run_now(
     .await
 }
 
-pub async fn job(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
-    let page = {
+/// ジョブの表示用の状態を作る（保守の記録の読み取りはロックの外）。無いジョブは None。
+fn job_snapshot(state: &AppState, id: u64) -> Option<(Job, JobStatus)> {
+    let snapshot = {
         let jobs = state.jobs.lock().unwrap_or_else(|p| p.into_inner());
-        jobs.list.get(&id).map(|j| JobPage {
-            layout: layout(&state, crate::t!("ui.repo.run_now"), "repos", None, None),
-            id,
+        jobs.list.get(&id).map(|j| Job {
             root: j.root.clone(),
             back: j.back.clone(),
             started: j.started.clone(),
-            running: j.result.is_none(),
-            ok: j.result.as_ref().is_some_and(|r| r.ok),
-            message: j
-                .result
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_default(),
+            started_at: j.started_at,
+            finished_at: j.finished_at,
+            reached: j.reached,
+            outcome: j.outcome.clone(),
+            result: j.result.as_ref().map(|r| JobResult {
+                ok: r.ok,
+                message: r.message.clone(),
+            }),
         })
     };
-    match page {
-        Some(p) => html(p),
+    let mut copy = snapshot?;
+    let record = job_record(&copy);
+    let status = job_status(&mut copy, record.as_ref(), crate::timing::now_secs() as u64);
+    // 見えた段階を覚える（失敗したときに、どの段階で止まったかを出すため）。
+    // 同じロックの中で新しいときだけ上書きし、並行した更新で段階が戻らないようにする。
+    let mut jobs = state.jobs.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(j) = jobs.list.get_mut(&id)
+        && j.result.is_none()
+        && copy.reached > j.reached
+    {
+        j.reached = copy.reached;
+    }
+    Some((copy, status))
+}
+
+pub async fn job(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    let s = state.clone();
+    let snapshot = blocking(move || job_snapshot(&s, id)).await.ok().flatten();
+    match snapshot {
+        Some((j, status)) => html(JobPage {
+            layout: layout(&state, crate::t!("ui.repo.run_now"), "repos", None, None),
+            id,
+            root: j.root,
+            back: j.back,
+            started: j.started,
+            status,
+        }),
+        None => error_page(
+            &state,
+            StatusCode::NOT_FOUND,
+            crate::t!("ui.error.job_missing"),
+            "/repos",
+        ),
+    }
+}
+
+/// 実行状況の更新される部分の断片。ポーリング用で、無操作の自動終了の時間を延ばさない（guard.rs）。
+pub async fn job_status_fragment(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Response {
+    let s = state.clone();
+    let snapshot = blocking(move || job_snapshot(&s, id)).await.ok().flatten();
+    match snapshot {
+        Some((_, status)) => html(JobFragment { status }),
         None => error_page(
             &state,
             StatusCode::NOT_FOUND,
@@ -3373,4 +3581,55 @@ pub async fn history_restore(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod job_step_tests {
+    use super::job_step_state;
+
+    /// `(running, ok, outcome が committed か, reached)` ごとの 5 段階の状態。
+    fn states(
+        running: bool,
+        ok: bool,
+        published: bool,
+        reached: Option<usize>,
+    ) -> Vec<&'static str> {
+        (0..5)
+            .map(|i| job_step_state(i, running, ok, published, reached))
+            .collect()
+    }
+
+    /// 変更なし（unchanged）・出力破棄（rejected）は成功でも committed ではないので、
+    /// commit・push は「なし」になる（push の強調は `published` のときだけ出す）。
+    #[test]
+    fn steps_follow_the_outcome_of_the_run() {
+        // committed: 全段階が済み。
+        assert_eq!(states(false, true, true, Some(4)), ["done"; 5]);
+        // unchanged / rejected: 検査まで済み、commit・push は「なし」。
+        let reached_checking = ["done", "done", "done", "none", "none"];
+        assert_eq!(states(false, true, false, Some(2)), reached_checking);
+        // 検査の段階が見えなかった（更新の間隔より短い）ときも、見えた所までだけ済み。
+        assert_eq!(
+            states(false, true, false, Some(1)),
+            ["done", "done", "none", "none", "none"]
+        );
+        // 再開の経路（AI 編集に届かない）は、準備だけが済み。
+        assert_eq!(
+            states(false, true, false, None),
+            ["done", "none", "none", "none", "none"]
+        );
+        // push の段階を見ていても、committed でなければ commit・push は済みにしない。
+        assert_eq!(states(false, true, false, Some(4)), reached_checking);
+        // 失敗: 止まった段階が failed、その前が済み、後ろは待機のまま。
+        assert_eq!(
+            states(false, false, false, Some(2)),
+            ["done", "done", "failed", "pending", "pending"]
+        );
+        assert_eq!(states(false, false, false, None), ["pending"; 5]);
+        // 実行中。
+        assert_eq!(
+            states(true, false, false, Some(1)),
+            ["done", "current", "pending", "pending", "pending"]
+        );
+    }
 }

@@ -471,9 +471,46 @@ pub struct JobPage {
     /// 戻り先（リポジトリの詳細）。
     pub back: String,
     pub started: String,
+    pub status: JobStatus,
+}
+
+/// 実行状況の段階の 1 つ（横並びのタイムラインの 1 項目）。
+#[derive(Clone, Debug)]
+pub struct JobStep {
+    pub label: String,
+    /// `done` / `current` / `pending` / `failed`。
+    pub state: &'static str,
+    /// 状態の読み上げ用の文言。
+    pub state_label: String,
+    /// push まで進んだ（完了時だけ短く強調する）。
+    pub pushed: bool,
+}
+
+/// 実行状況の更新される部分（ページに埋め込み、`GET /jobs/{id}/status` の断片でも返す）。
+#[derive(Clone, Debug)]
+pub struct JobStatus {
     pub running: bool,
     pub ok: bool,
     pub message: String,
+    /// サーバーの現在時刻（UNIX 秒。JS が経過の補正に使う）。
+    pub now: u64,
+    pub started_at: u64,
+    /// 現在の段階に入った時刻（実行中で記録が見つかったときだけ）。
+    pub stage_at: Option<u64>,
+    /// 実行中は取得時点の経過、完了後は所要時間（`H:MM:SS` / `M:SS`）。
+    pub elapsed: String,
+    pub stage_elapsed: String,
+    /// 段階が変わったかを JS が見分ける印（`worker` など。完了は `done` / `failed`）。
+    pub stage_key: String,
+    /// 段階の変化として読み上げる文言。
+    pub announce: String,
+    pub steps: Vec<JobStep>,
+}
+
+#[derive(Template)]
+#[template(path = "ui/job_body.html")]
+pub struct JobFragment {
+    pub status: JobStatus,
 }
 
 #[derive(Clone, Debug)]

@@ -467,6 +467,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/disable", post(handlers::repos_stale))
         .route("/repos/{n}", get(handlers::repo_moved))
         .route("/jobs/{id}", get(handlers::job))
+        .route("/jobs/{id}/status", get(handlers::job_status_fragment))
         .route(
             "/settings/documents",
             get(handlers::documents).post(handlers::documents_save),

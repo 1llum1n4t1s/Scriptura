@@ -113,6 +113,16 @@ fn deny(status: StatusCode, title: &str, message: &str) -> Response {
     (status, views::bare_page(title, message)).into_response()
 }
 
+/// 自動更新（ポーリング）の GET か。`/activity` の完全一致と `/jobs/{数字}/status` だけ。
+/// 操作ではないので無操作の時間を延ばさず、Cookie も付け直さない。
+pub(crate) fn is_poll_path(path: &str) -> bool {
+    path == "/activity"
+        || path
+            .strip_prefix("/jobs/")
+            .and_then(|rest| rest.strip_suffix("/status"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// 保護のミドルウェア本体。
 pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     // 1. Host。
@@ -181,7 +191,8 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
         }
         // 概要の「実行中」の自動更新（GET /activity の完全一致だけ）は操作ではない。数えると、開いたままの
         // タブが 60 分無操作の自動終了を妨げる。
-        if !(req.method() == Method::GET && path == "/activity") {
+        // 実行状況の自動更新（GET /jobs/{数字}/status）も同じ。
+        if !(req.method() == Method::GET && is_poll_path(&path)) {
             state.touch();
         }
     }
@@ -191,7 +202,7 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
         .map_or_else(|| state.csrf(), |l| l.csrf.clone());
     // Cookie の期限の延長: 認証済みの GET（`/activity` の自動更新を除く）の応答へ、同じトークンを付け直す。
     let authed = login.is_some();
-    let renew = (req.method() == Method::GET && path != "/activity")
+    let renew = (req.method() == Method::GET && !is_poll_path(&path))
         .then(|| login.and_then(|l| l.token))
         .flatten();
     // 4. CSRF（全 POST）。本文を上限つきで読み、解析結果を extensions へ渡す。

@@ -1260,6 +1260,32 @@ async fn run_now_always_confirms_and_runs_as_a_background_job() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!body.contains("実行中です"), "{body}");
+    // 実行状況は、全体の再読み込み（meta refresh）ではなく断片の差し替えで更新する。完了後は段階を描く。
+    assert!(
+        body.contains("data-job=") && !body.contains(r#"http-equiv="refresh""#),
+        "{body}"
+    );
+    let status = fx.get(&format!("{job}/status")).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert!(
+        status.body.contains(r#"data-running="false""#)
+            && status.body.matches(r#"<li class="job-step "#).count() == 5,
+        "{}",
+        status.body
+    );
+    // 成功でも commit・push に届かなかった段階は「なし」になる。強調（pushed）は全段階が済みのときだけ。
+    let done = status.body.matches(r#"<li class="job-step done"#).count();
+    let none = status.body.matches(r#"<li class="job-step none"#).count();
+    assert_eq!(done + none, 5, "{}", status.body);
+    assert!(
+        !status.body.contains(" pushed") || none == 0,
+        "{}",
+        status.body
+    );
+    assert_eq!(
+        fx.get("/jobs/9999/status").await.status,
+        StatusCode::NOT_FOUND
+    );
     // 更新案へのリンクは無い。
     assert!(!body.contains("/proposals"), "{body}");
     // 見出しは利用者向けの言葉（内部の呼び名 run-now を出さない）。
@@ -4985,6 +5011,19 @@ async fn repo_detail_orders_status_runs_documents_and_internals() {
             .unwrap()
             .is_match(b)
     );
+    // 今すぐ保守の近くに、利用料金と自動 commit・push の告知を置き、ボタンから参照する。
+    assert!(
+        b.contains(r#"aria-describedby="run-now-note""#)
+            && b.contains(r#"id="run-now-note""#)
+            && b.contains("利用料金が発生します")
+            && b.contains("自動で commit して push"),
+        "{b}"
+    );
+    // 一覧から詳細・ボタンから確認画面への View Transitions の対応づけ（名前は JS が遷移の間だけ付ける）。
+    assert!(
+        b.contains(r#"data-vt-target="repo-title""#) && b.contains(r#"data-vt="confirm-panel""#),
+        "{b}"
+    );
     // 内部情報（cursor と publication）は 1 つの折りたたみで、問題が無ければ閉じている。
     let internal = Regex::new(r#"<details class="panel" id="repo-internal"([^>]*)>"#).unwrap();
     assert!(!internal.captures(b).unwrap()[1].contains("open"), "{b}");
@@ -5336,9 +5375,25 @@ async fn unknown_origin_is_generic_and_activity_polling_keeps_the_idle_clock() {
     state.set_idle_for_tests(old);
     assert!(state.idle_for() >= old);
     for path in ["/activity", "/activity?runs=1"] {
-        assert_eq!(fx.get(path).await.status, StatusCode::OK);
+        let r = fx.get(path).await;
+        assert_eq!(r.status, StatusCode::OK);
         assert!(state.idle_for() >= old, "{path} が操作として数えられた");
+        assert!(!r.headers.contains_key(header::SET_COOKIE), "{path}");
     }
+    // 実行状況の自動更新（/jobs/{数字}/status、クエリ付きを含む）も同じ。存在しない job でも 404 のまま数えない。
+    for path in ["/jobs/1/status", "/jobs/1/status?x=1"] {
+        let r = fx.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(state.idle_for() >= old, "{path} が操作として数えられた");
+        assert!(!r.headers.contains_key(header::SET_COOKIE), "{path}");
+    }
+    // 除外は完全一致だけ。ページ本体・末尾のスラッシュ・エンコードされた数字は操作として数える。
+    for path in ["/jobs/1", "/jobs/1/status/", "/jobs/%31/status"] {
+        state.set_idle_for_tests(old);
+        let _ = fx.get(path).await;
+        assert!(state.idle_for() < touched, "{path} は操作として数える");
+    }
+    state.set_idle_for_tests(old);
     // Cookie なしの要求は操作ではない（従来どおり）。
     assert_eq!(
         fx.raw(get("/activity")).await.status,

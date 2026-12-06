@@ -240,6 +240,40 @@ td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 .live-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: live-pulse 1.6s ease-in-out infinite; }
 @keyframes live-pulse { 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .live-dot { animation: none; } }
+/* 実行状況: 段階の横並びのタイムライン（完了は塗りとチェック、現在は輪と点、失敗は線。色だけに頼らない）。 */
+.job-steps { list-style: none; margin: 0 0 16px; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 12px 0; }
+.job-step { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; padding-right: 8px; color: var(--muted); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.job-step::before { content: ""; position: absolute; top: 8px; left: 26px; right: 6px; height: 2px; background: var(--line); }
+.job-step:last-child::before { display: none; }
+.job-step.done::before { background: var(--accent); }
+.job-mark { position: relative; z-index: 1; flex: none; width: 18px; height: 18px; box-sizing: border-box; border: 2px solid var(--line); border-radius: 50%; background: var(--paper); }
+.job-step.done .job-mark { border-color: var(--accent); background: var(--accent); }
+.job-step.done .job-mark::after { content: ""; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px; border: solid var(--on-accent); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.job-step.current { color: var(--ink); }
+.job-step.current .job-mark { border-color: var(--accent); background: var(--soft); }
+.job-step.current .job-mark::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); animation: live-pulse 1.6s ease-in-out infinite; }
+.job-step.failed { color: var(--danger); }
+.job-step.failed .job-mark { border-color: var(--danger); background: var(--danger-bg); }
+.job-step.failed .job-mark::after { content: ""; position: absolute; left: 3px; right: 3px; top: 6px; height: 2px; background: var(--danger); }
+.job-step.none .job-mark { border-style: dashed; }
+.job-step.pushed { color: var(--published); }
+.job-step.pushed .job-mark { border-color: var(--published); background: var(--published); animation: job-pushed .9s cubic-bezier(.16, 1, .3, 1) 1; }
+@keyframes job-pushed { from { outline: 2px solid var(--published); outline-offset: 1px; } to { outline: 2px solid transparent; outline-offset: 9px; } }
+.job-meta { margin: 0 0 16px; }
+.run-now-note { max-width: 70ch; margin: 0 0 16px; }
+.repo-last { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; font-size: 12px; }
+@media (max-width: 640px) {
+  .job-steps { grid-template-columns: minmax(0, 1fr); }
+  .job-step { flex-direction: row; align-items: center; }
+  .job-step::before { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .job-step.current .job-mark::after, .job-step.pushed .job-mark { animation: none; } }
+/* ページ間の View Transitions（対応するブラウザーだけ。名前は assets/ui/app.js が遷移の間だけ 1 要素に付ける）。 */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .16s; }
+  ::view-transition-group(*) { animation-duration: .3s; animation-timing-function: cubic-bezier(.16, 1, .3, 1); }
+}
 tr:has(+ .run-detail-row) > td { border-bottom: 0; padding-bottom: 4px; }
 .run-detail-row > td { padding-top: 0; }
 .run-details > summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }

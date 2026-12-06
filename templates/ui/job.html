@@ -1,13 +1,12 @@
 {% extends "ui/base.html" %}
-{% block head %}{% if running %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block head %}{% if status.running %}<noscript><meta http-equiv="refresh" content="3"></noscript>{% endif %}{% endblock %}
 {% block content %}
 <a class="back button small" href="{{ back }}">← {{ crate::locale::tr("ui.job.back") }}</a>
 <div class="heading"><h1>{{ crate::locale::tr1("ui.job.heading", "id", id) }}</h1></div>
-<section class="panel">
+<section class="panel job-panel" data-job="{{ id }}" data-stale="{{ crate::locale::tr("ui.activity.stale") }}" data-expired="{{ crate::locale::tr("ui.activity.expired") }}">
   <dl class="facts"><dt>{{ crate::locale::tr("ui.common.repository") }}</dt><dd><code>{{ root }}</code></dd><dt>{{ crate::locale::tr("ui.job.started") }}</dt><dd>{% let t = started %}{% include "ui/time_secs.html" %}</dd></dl>
-  {% if running %}<p class="notice">{{ crate::locale::tr("ui.job.running") }}</p>
-  {% else %}
-  <p class="notice{% if !ok %} warning{% endif %}">{{ message }}</p>
-  {% endif %}
+  <p class="visually-hidden" role="status" aria-live="polite" data-job-live></p>
+  {% include "ui/job_body.html" %}
+  <p class="note" role="status" data-job-stale hidden></p>
 </section>
 {% endblock %}

@@ -3,18 +3,19 @@
 <a class="back button small" href="/repos">← {{ crate::locale::tr("ui.repo.back") }}</a>
 <div class="heading repo-head">
   <div class="repo-title">
-    <h1>{{ repo.name }} <span class="badge{% if !repo.status_class.is_empty() %} {{ repo.status_class }}{% endif %}">{{ repo.status_label }}</span></h1>
+    <h1 data-vt-target="repo-title">{{ repo.name }} <span class="badge{% if !repo.status_class.is_empty() %} {{ repo.status_class }}{% endif %}">{{ repo.status_label }}</span></h1>
     <div class="path">{{ repo.root }}</div>
   </div>
   <div class="actions wrap">
     {% if !repo.excluded %}
-    <form method="post" action="/repos/run-now"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button class="primary" type="submit">{{ crate::locale::tr("ui.repo.run_now") }}</button></form>
+    <form method="post" action="/repos/run-now" data-vt="confirm-panel"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="root" value="{{ repo.root }}"><button class="primary" type="submit" aria-describedby="run-now-note">{{ crate::locale::tr("ui.repo.run_now") }}</button></form>
     <form method="post" action="/repos/exclude/add"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ repo.root }}"><input type="hidden" name="from" value="view"><button type="submit">{{ crate::locale::tr("ui.repo.pause") }}</button></form>
     {% else if excluded_by.is_empty() %}
     <form method="post" action="/repos/exclude/remove"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ repo.root }}"><input type="hidden" name="from" value="view"><button class="primary" type="submit">{{ crate::locale::tr("ui.repo.resume") }}</button></form>
     {% endif %}
   </div>
 </div>
+{% if !repo.excluded %}<p class="note run-now-note" id="run-now-note">{{ crate::locale::tr("ui.repo.run_now_note") }}</p>{% endif %}
 {% if repo.excluded %}<p class="notice warning">{% if excluded_by.is_empty() %}{{ crate::locale::tr("ui.repo.excluded_note") }}{% else %}{{ crate::locale::tr("ui.repo.excluded_by_parent") }} <code>{{ excluded_by }}</code>{% endif %}</p>{% endif %}
 <section class="panel">
   <h2>{{ crate::locale::tr("ui.repo.basics") }}</h2>

@@ -117,6 +117,7 @@ fn page_of(req: &Request) -> Option<String> {
     if ["/auth", "/activity", "/assets/"]
         .iter()
         .any(|p| path.starts_with(p))
+        || super::guard::is_poll_path(path)
     {
         return None;
     }

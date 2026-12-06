@@ -58,7 +58,7 @@
     <thead><tr><th>{{ crate::locale::tr("ui.common.repository") }}</th><th>{{ crate::locale::tr("ui.repos.status") }}</th><th>{{ crate::locale::tr("ui.repos.last_run") }}</th></tr></thead>
     <tbody>
     {% for r in repos %}<tr>
-      <td><a class="button small" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a><div class="path">{{ r.root }}</div></td>
+      <td><a class="button small" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a><div class="path">{{ r.root }}</div></td>
       <td><span class="badge{% if !r.status_class.is_empty() %} {{ r.status_class }}{% endif %}">{{ r.status_label }}</span></td>
       <td>{% if let Some(l) = r.last %}<span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span> <span class="badge{% if !l.outcome_class.is_empty() %} {{ l.outcome_class }}{% endif %}">{{ l.outcome }}</span>{% if !l.message.is_empty() %}<div class="error-text">{{ l.message }}</div>{% endif %}{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</td>
     </tr>{% endfor %}

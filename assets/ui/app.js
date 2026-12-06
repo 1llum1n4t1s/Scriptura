@@ -1,11 +1,19 @@
 "use strict";
 // Scriptura 管理画面の少量の JS（CSP で同一オリジンのファイルだけを許可。インライン script は使わない）。
-// 役割は文字数カウンター・選択欄とチェックボックスの自動送信・「アプリ」画面の「アプリの更新」パネルの操作・概要の「実行中」パネルの自動更新だけ。送信内容の検査はすべてサーバー側で行う（ここでの表示は目安）。
+// 役割は文字数カウンター・選択欄とチェックボックスの自動送信・「アプリ」画面の「アプリの更新」パネルの操作・概要の「実行中」パネルと実行状況の自動更新・ページ遷移の View Transitions の名前付けだけ。送信内容の検査はすべてサーバー側で行う（ここでの表示は目安）。
 // 単位の文言は表示言語に合わせてサーバーが body の data 属性に入れる（CSP のためインライン script は使わない）。
 (() => {
   const encoder = new TextEncoder();
   // 改行は保存時に LF へ揃えるので、数えるときも CRLF を 1 文字として扱う。
   const normalize = text => text.replace(/\r\n?/g, "\n");
+  const pad = n => String(n).padStart(2, "0");
+  // サーバーの `views::clock` と同じ形（1 時間以上は H:MM:SS、未満は M:SS）。
+  const clock = total => {
+    const s = Math.max(0, Math.floor(total));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return h > 0 ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
+  };
   const units = () => ({
     chars: document.body.dataset.unitChars || "",
     bytes: document.body.dataset.unitBytes || "",
@@ -43,6 +51,44 @@
     if (panel) setupUpdates(panel);
     const activity = document.querySelector("[data-activity]");
     if (activity) setupActivity(activity);
+    const job = document.querySelector("[data-job]");
+    if (job) setupJob(job);
+  });
+
+  // ページ間の View Transitions（CSS の `@view-transition` が有効にする）。名前は同じページで 1 つの要素にだけ付ける:
+  // 離れるページでは直前に押した `[data-vt]` の要素（リンク、またはフォームのボタン）、着いたページでは同じ値の
+  // `[data-vt-target]`。付けるのは遷移の間だけ。未対応のブラウザー・動きを減らす設定では何もしない。
+  const reduceMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let vtTrigger = null;
+  document.addEventListener("click", event => {
+    const origin = event.target instanceof Element ? event.target.closest("a[data-vt], form[data-vt] button") : null;
+    vtTrigger = origin;
+  }, true);
+  const VT_KEY = "scriptura-vt";
+  window.addEventListener("pageswap", event => {
+    const trigger = vtTrigger;
+    vtTrigger = null;
+    try { sessionStorage.removeItem(VT_KEY); } catch (_) { /* 保存できなくても遷移は普通に進む */ }
+    if (!event.viewTransition || reduceMotion() || !trigger || !trigger.isConnected) return;
+    if (event.activation && event.activation.navigationType !== "push") return;
+    const holder = trigger.closest("[data-vt]");
+    if (!holder) return;
+    trigger.style.viewTransitionName = holder.dataset.vt;
+    try { sessionStorage.setItem(VT_KEY, holder.dataset.vt); } catch (_) { /* 同上 */ }
+  });
+  // bfcache から戻ったとき、離れる直前に付けた名前が残らないようにする。
+  window.addEventListener("pageshow", event => {
+    if (!event.persisted) return;
+    for (const el of document.querySelectorAll("[data-vt], [data-vt] button, a[data-vt]")) el.style.viewTransitionName = "";
+  });
+  window.addEventListener("pagereveal", event => {
+    let name = null;
+    try { name = sessionStorage.getItem(VT_KEY); sessionStorage.removeItem(VT_KEY); } catch (_) { /* 同上 */ }
+    if (!name || !event.viewTransition || reduceMotion()) return;
+    const target = Array.from(document.querySelectorAll("[data-vt-target]")).find(el => el.dataset.vtTarget === name);
+    if (!target) return;
+    target.style.viewTransitionName = name;
+    event.viewTransition.finished.finally(() => { target.style.viewTransitionName = ""; });
   });
 
   // 概要の「実行中」パネル。2 秒ごとに GET /activity（サーバーが作る HTML の断片）を取り、パネルの中身だけを置き換える。
@@ -54,14 +100,6 @@
     const body = () => panel.querySelector("[data-activity-body]");
     let skew = 0; // サーバー時刻 - ブラウザー時刻（ミリ秒）
     let inflight = false;
-    const pad = n => String(n).padStart(2, "0");
-    // サーバーの `views::clock` と同じ形（1 時間以上は H:MM:SS、未満は M:SS）。
-    const clock = total => {
-      const s = Math.max(0, Math.floor(total));
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      return h > 0 ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
-    };
     const tick = () => {
       const now = Math.floor((Date.now() + skew) / 1000);
       for (const el of panel.querySelectorAll("[data-since]")) {
@@ -208,6 +246,87 @@
     setInterval(() => { if (!document.hidden && !held) tick(); }, 1000);
     setInterval(poll, POLL_MS);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); poll(); } });
+  }
+
+  // 実行状況（/jobs/{id}）。実行中だけ 2 秒ごとに GET /jobs/{id}/status（サーバーが作る HTML の断片）を取り、
+  // 段階の部分だけを置き換える（ページ全体は再読み込みしない）。読み上げ（aria-live）は段階が変わったときと
+  // 完了したときだけ。経過の秒は取得の間も 1 秒ごとにここで進める。JS が無い環境では <noscript> の meta refresh が働く。
+  function setupJob(panel) {
+    const live = panel.querySelector("[data-job-live]");
+    const note = panel.querySelector("[data-job-stale]");
+    const body = () => panel.querySelector("[data-job-body]");
+    const text = name => panel.dataset[name] || "";
+    let skew = 0; // サーバー時刻 - ブラウザー時刻（ミリ秒）
+    let inflight = false;
+    let wasUnauthorized = false;
+    let timers = [];
+    let stage = body() ? body().dataset.stage : "";
+    const tick = () => {
+      const now = Math.floor((Date.now() + skew) / 1000);
+      for (const el of panel.querySelectorAll("[data-since]")) {
+        const next = clock(now - Number(el.dataset.since));
+        if (el.textContent !== next) el.textContent = next;
+      }
+    };
+    const signature = element => {
+      const copy = element.cloneNode(true);
+      copy.removeAttribute("data-now");
+      for (const el of copy.querySelectorAll("[data-since]")) el.textContent = "";
+      return copy.outerHTML;
+    };
+    const showNote = message => {
+      if (!note) return;
+      note.textContent = message || "";
+      note.hidden = !message;
+    };
+    const stop = () => { for (const t of timers) clearInterval(t); timers = []; };
+    const apply = doc => {
+      const next = doc.querySelector("[data-job-body]");
+      const current = body();
+      if (!next || !current) throw new Error("fragment");
+      skew = Number(next.dataset.now) * 1000 - Date.now();
+      if (signature(next) !== signature(current)) current.replaceWith(document.importNode(next, true));
+      if (next.dataset.stage !== stage) {
+        stage = next.dataset.stage;
+        if (live) live.textContent = next.dataset.announce || "";
+      }
+      tick();
+      if (next.dataset.running !== "true") stop();
+    };
+    const poll = async () => {
+      if (inflight || document.hidden) return;
+      inflight = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(`/jobs/${encodeURIComponent(panel.dataset.job)}/status`, {
+          cache: "no-store",
+          credentials: "same-origin",
+          headers: { "Accept": "text/html" },
+          signal: controller.signal,
+        });
+        // ジョブが無くなった（再起動・履歴からの追い出し）。取得を止め、画面を読み直して「見つからない」を出す。
+        if (response.status === 404) { stop(); location.reload(); return; }
+        if (response.status === 401) { const error = new Error("401"); error.unauthorized = true; throw error; }
+        if (!response.ok) throw new Error(String(response.status));
+        apply(new DOMParser().parseFromString(await response.text(), "text/html"));
+        // ログインが戻ったときは、埋め込まれている CSRF トークンが古い可能性があるので読み直す（入力欄は無い画面）。
+        if (wasUnauthorized) { wasUnauthorized = false; location.reload(); return; }
+        showNote("");
+      } catch (error) {
+        if (error && error.unauthorized) wasUnauthorized = true;
+        showNote(error && error.unauthorized ? text("expired") : text("stale"));
+      } finally {
+        clearTimeout(timeout);
+        inflight = false;
+      }
+    };
+    const initial = body();
+    if (!initial || initial.dataset.running !== "true") return;
+    skew = Number(initial.dataset.now) * 1000 - Date.now();
+    tick();
+    timers = [setInterval(() => { if (!document.hidden) tick(); }, 1000), setInterval(poll, 2000)];
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && timers.length) { tick(); poll(); } });
   }
 
   // 「アプリの更新」パネル。サーバーは Accept: application/json の POST に JSON（status・message）で答える。

@@ -1,0 +1,13 @@
+<div data-job-body data-running="{{ status.running }}" data-now="{{ status.now }}" data-stage="{{ status.stage_key }}" data-announce="{{ status.announce }}">
+  <ol class="job-steps" aria-label="{{ crate::locale::tr("ui.job.steps_label") }}">
+    {% for s in status.steps %}<li class="job-step {{ s.state }}{% if s.pushed %} pushed{% endif %}"{% if s.state == "current" %} aria-current="step"{% endif %}><span class="job-mark" aria-hidden="true"></span><span class="job-label">{{ s.label }}</span><span class="visually-hidden"> ({{ s.state_label }})</span></li>
+    {% endfor %}
+  </ol>
+  <dl class="activity-meta job-meta">
+    <div><dt>{{ crate::locale::tr("ui.activity.elapsed") }}</dt><dd>{% if status.running %}<time data-since="{{ status.started_at }}">{{ status.elapsed }}</time>{% else %}{{ status.elapsed }}{% endif %}</dd></div>
+    {% if let Some(at) = status.stage_at %}<div><dt>{{ crate::locale::tr("ui.job.stage_elapsed") }}</dt><dd><time data-since="{{ at }}">{{ status.stage_elapsed }}</time></dd></div>{% endif %}
+  </dl>
+  {% if status.running %}<p class="notice">{{ crate::locale::tr("ui.job.running") }}</p>
+  {% else %}<p class="notice{% if !status.ok %} warning{% endif %}">{{ status.message }}</p>
+  {% endif %}
+</div>
