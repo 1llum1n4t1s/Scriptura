@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-12-07
+
+### Added
+
+- Web サイトに指定したリポジトリには `CHANGELOG.md` を作らず、ルート直下の追跡済みのものは次の保守で削除して commit・push するようにした（`[kinds.changelog.changelog]` の `skip_sites`。キーが無ければ ON）。働くのは、CHANGELOG の保守が有効で、リポジトリを指定していて、監視範囲内（サブモジュールを除く）のときだけ。未コミット・stage 済みの変更があるものと、ignore されていない未追跡のものは消さずに通知し、ignore されたものはそのまま残す。削除する回は、有効な AGENTS・README・DESIGN（`when = manual` を除く）もタイミングに関係なく保守する。
+- サイトは自動判定せず、管理画面のリポジトリの詳細のボタン「Web サイトとして扱う」（解除は「Web サイトの扱いをやめる」）か、`config.toml` の `sites` で指定する。削除が起きる指定・設定の変更・履歴の復元は、管理画面で確認を求める。
+
+### Changed
+
+- Web サイトに指定したリポジトリでは、`docs list` と管理画面が CHANGELOG を作らないことを示し（`--json` は `site` を返す）、`run-now --documents changelog` は断り、`doctor` は CHANGELOG とリリース作業の併用の注意を出さないようにした。
+- `skip_sites` か `sites` を書いた `config.toml` は、1.2.5 以前では読めない。
+
 ## [1.2.5] - 2026-12-06
 
 ### Changed
