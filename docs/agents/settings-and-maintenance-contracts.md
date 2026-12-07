@@ -1,5 +1,5 @@
 # 設定と保守の契約
-- 監視範囲外・サブモジュール・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」（壊れた設定は書き換えない）。保守は commit と push だけ（例外は [remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。登録は無く、廃止した `worker.max_budget_usd` は拒否する。
+- 監視範囲外・サブモジュール・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」（壊れた設定は書き換えない）。保守は commit と push だけ（例外は [remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。登録は無く（例外は CHANGELOG を作らない Web サイトの指定 `sites`）、廃止した `worker.max_budget_usd` は拒否する。
 - **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・`Revision` 照合・`config-history/` への退避（50 件）・アトミック保存）。変更関数は純粋・短時間にする。
 - **schema は 4 で保存する**。旧形式（1〜3）の変換と `[watch]` の検査・範囲の拡大の記録（`maint.busy` を含む）は [watch-folders.md](../design/watch-folders.md)。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - 設定ファイルが無いときは `Config::initial()`（agents・design に `max_chars = 3000`）で作る。移行・復元では書き足さない。`ops::restore` も範囲が広がるなら拡大を記録する。
@@ -7,8 +7,9 @@
 - 契約の正本は同名のテスト（`tests/*.rs`）。`tests/compat_golden.rs` は従来 3 種のプロンプトと起動引数を `tests/golden/` で固定する。テストは `SCRIPTURA_DB` / `SCRIPTURA_CONFIG` か `SCRIPTURA_HOME`（CLI テストは加えて `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA`）で隔離する。
 - worker の事後検査: 作業ツリーの全体比較は常に行い、対象外の変更は `restricted` なら違反、`bypass` なら残して文書の出力だけを公開する（[concurrent-bypass-changes.md](../design/concurrent-bypass-changes.md)）。許可パスは `maintenance::is_allowed_path`。`normcase` は状態 DB のキーなので変えない。
 - 種類は組み込み 4 種とカスタム（最大 20、固定パス・ASCII・文書拡張子。id `new` は予約）。**CHANGELOG とカスタムはオプトイン**。組み込みの `paths` / `guidance`、カスタムの組み込み対象・`AGENTS.override.md`・`.gitignore`・機密パターン・`exclude`・重複のパスは拒否する。
+- **Web サイトの指定**（`[kinds.changelog.changelog]`）: `skip_sites`（キー無し＝ON）と `sites`（リポジトリのルートの絶対パス、上限 64 件。`watch.folders` の真の祖先は不可で、同じパスは可）。schema は 4 のままで、新しいキーがある設定は旧版が拒否する。削除が起きる指定、`skip_sites` の OFF から ON、CHANGELOG 種類を保守対象へ戻す保存、`sites` が増える復元と CHANGELOG・`skip_sites` を再び有効にする復元は、管理画面で二段階確認する。
 - **種類の検査は権限モードに関係なく Rust が行う**。上限（`max_chars` / `max_bytes` だけ）・`required_headings`・分割の違反は、違反だけを直す再実行の後にソフトとハードに分ける（[limit-violation-handling.md](../design/limit-violation-handling.md)）。AGENTS は構造だけ検査する。
 - **commit 前の `diff --check`** は、HEAD の版が全行 CRLF のパスだけ `cr-at-eol` を足す。
 - **分割**は種類ごとの許可制（省略時は README だけ OFF、CHANGELOG は不可）。OFF の種類は分割ファイルを統合する。詳細と `split_hint_percent` は [split-dir-contract.md](split-dir-contract.md)。
-- **CHANGELOG** は `Unreleased` 節だけ編集できる（[changelog-contract.md](changelog-contract.md)）。
+- **CHANGELOG** は `Unreleased` 節だけ編集できる。指定した Web サイトでは作らず、追跡済みのものを削除する（[changelog-contract.md](changelog-contract.md)）。
 - **保守履歴**は worker を起動した回と失敗した回だけを `maintenance_runs` へ 1 回書く（`runlog::record`、ベストエフォート）。

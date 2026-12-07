@@ -2025,6 +2025,39 @@ fn run_now_commits_with_a_warning_when_the_limits_are_still_violated_after_rerun
 }
 
 #[test]
+fn a_website_repository_is_shown_in_docs_and_left_out_of_the_changelog_note() {
+    let fx = Fx::new();
+    fx.set_documents(vec![config::Document::Changelog]);
+    assert_eq!(fx.watch_add(&fx.base).code, 0);
+    assert_eq!(fx.hook(&[]).code, 0);
+    let notes = |fx: &Fx| {
+        fx.run(&["doctor", "--json"]).json()["items"]
+            .to_string()
+            .contains("kindsChangelog")
+    };
+    assert!(notes(&fx));
+    let store = config::Store::new(fx.config_path(), fx.base.join("site-state"));
+    scriptura::ops::set_site(&store, &fx.repo.to_string_lossy(), true, None).unwrap();
+    assert!(!notes(&fx));
+    let docs = |args: &[&str]| fx.exec(args, &[], None, Some(&fx.repo));
+    let v = docs(&["docs", "list", "--json"]).json();
+    assert_eq!(kind_of(&v, "changelog")["site"], true);
+    assert_eq!(kind_of(&v, "changelog")["enabled"], false);
+    assert_eq!(kind_of(&v, "readme")["site"], false);
+    let out = docs(&["docs", "show", "changelog"]);
+    assert!(out.stdout.contains("Web サイトのため作らない"), "{}", out.stdout);
+    // サイトの CHANGELOG は絞り込みで指定できない（worker を起動する前に断る）。
+    let out = docs(&["run-now", "--documents", "changelog", "--json"]);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.json()["error"].as_str().unwrap().contains("Web サイト"),
+        "{}",
+        out.stdout
+    );
+    assert!(!fx.base.join("prompt.json").exists());
+}
+
+#[test]
 fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
     let fx = Fx::new();
     // 既定の設定（種類の定義なし）: kinds 項目は ok で、カスタム 0 種。

@@ -1942,6 +1942,7 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
                 backfill: Some(config::Backfill::Off),
                 backfill_max_releases: Some(5),
                 backfill_max_commits: Some(100),
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -2260,6 +2261,7 @@ fn kind_rows_full_config() -> Config {
                 backfill: Some(config::Backfill::Off),
                 backfill_max_releases: Some(5),
                 backfill_max_commits: Some(50),
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -4928,6 +4930,144 @@ async fn changelog_limits_survive_saving_from_the_screen() {
     let r = save_kind_fields(&fx, &[]).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert_eq!(fx.config().kinds["changelog"].max_chars, Some(9000));
+}
+
+fn changelog_settings(fx: &Fx) -> config::ChangelogSettings {
+    fx.config()
+        .kinds
+        .get("changelog")
+        .and_then(|k| k.changelog.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn site_designation_and_its_removals_are_confirmed_and_kept() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let view = format!(
+        "/repos/view?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("root", &root)
+            .finish()
+    );
+    let page = fx.get(&view).await.body;
+    assert!(page.contains(r#"action="/repos/site/add""#), "{page}");
+    assert!(page.contains(">Web サイトとして扱う</button>"), "{page}");
+    // 版が無い送信は何もしない。
+    let r = fx.post("/repos/site/add", &[("path", root.as_str())]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // CHANGELOG が対象でなければ何も削除されないので、確認は挟まない。
+    for action in ["/repos/site/add", "/repos/site/remove"] {
+        let rev = fx.revision();
+        let r = fx
+            .post(action, &[("revision", rev.as_str()), ("path", root.as_str())])
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    }
+    assert!(changelog_settings(&fx).sites.is_empty());
+    scriptura::ops::edit(&fx.store, None, |c| {
+        c.defaults.documents.push(config::Document::Changelog);
+        Ok(())
+    })
+    .unwrap();
+
+    // 指定は削除を伴うので二段階確認。
+    let rev = fx.revision();
+    let pairs = [("revision", rev.as_str()), ("path", root.as_str())];
+    let first = fx.post("/repos/site/add", &pairs).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("CHANGELOG.md"), "{}", first.body);
+    assert!(changelog_settings(&fx).sites.is_empty());
+    let r = fx
+        .post_exact("/repos/site/add", &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(r.location().starts_with("/repos/view?root="));
+    assert_eq!(changelog_settings(&fx).sites.len(), 1);
+    let page = fx.get(&view).await.body;
+    assert!(page.contains(r#"action="/repos/site/remove""#), "{page}");
+    assert!(page.contains(">Web サイトの扱いをやめる</button>"), "{page}");
+    assert!(page.contains("Web サイトのため作りません"), "{page}");
+
+    // OFF にする保存はそのまま。種類の表を保存しても sites は消えない。
+    let r = save_kind_fields(&fx, &[("k.changelog.cl_skip_sites", "false")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(changelog_settings(&fx).skip_sites, Some(false));
+    assert_eq!(changelog_settings(&fx).sites.len(), 1);
+    // OFF から ON は確認する。
+    let first = save_kind_fields(&fx, &[("k.changelog.cl_skip_sites", "true")]).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("確認してください"), "{}", first.body);
+    assert_eq!(changelog_settings(&fx).skip_sites, Some(false));
+    let r = fx
+        .post_exact(KINDS_ACTION, &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(changelog_settings(&fx).skip_sites, None);
+    assert_eq!(changelog_settings(&fx).sites.len(), 1);
+
+    // 解除はそのまま。指定がある版への復元は確認する。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/site/remove",
+            &[("revision", rev.as_str()), ("path", root.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(changelog_settings(&fx).sites.is_empty());
+    let id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
+    let rev = fx.revision();
+    let r = fx
+        .post_confirmed(
+            "/settings/history/restore",
+            &[("revision", rev.as_str()), ("id", id.as_str())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(changelog_settings(&fx).sites.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_changelog_to_documents_with_sites_is_confirmed() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    // CHANGELOG が対象外のうちに指定しておく。
+    scriptura::ops::set_site(&fx.store, &root, true, None).unwrap();
+    assert!(!fx
+        .config()
+        .defaults
+        .documents
+        .contains(&config::Document::Changelog));
+
+    let rev = fx.revision();
+    let first = fx
+        .post(
+            "/settings/documents",
+            &[
+                ("revision", rev.as_str()),
+                ("documents", "AGENTS.md"),
+                ("documents", "CHANGELOG.md"),
+            ],
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.body.contains("確認してください"), "{}", first.body);
+    assert!(
+        first.body.contains("Web サイトの指定が適用されます"),
+        "{}",
+        first.body
+    );
+    assert_eq!(fx.revision(), rev);
+    let r = fx
+        .post_exact("/settings/documents", &hidden_fields(&first.body))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(fx
+        .config()
+        .defaults
+        .documents
+        .contains(&config::Document::Changelog));
 }
 
 // ---------------------------------------------------------------------------

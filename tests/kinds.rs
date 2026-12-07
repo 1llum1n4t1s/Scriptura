@@ -360,6 +360,8 @@ fn language_headings_and_timing_ranges() {
         ("format", "\"markdown\""),
         ("on_release", "\"always\""),
         ("backfill", "\"all\""),
+        ("skip_sites", "\"no\""),
+        ("sites", "\"D:/Dev/site\""),
     ] {
         assert!(matches!(
             parse(&format!("[kinds.changelog.changelog]\n{key} = {value}\n")),

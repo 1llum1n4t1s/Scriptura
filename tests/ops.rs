@@ -645,6 +645,127 @@ fn resume_is_refused_under_a_parent_exclusion_and_names_the_parent() {
     assert_eq!(current(&s), both, "断るときは何も書かない");
 }
 
+// ---------------------------------------------------------------------------
+// Web サイトの指定（CHANGELOG を持たないリポジトリ）
+// ---------------------------------------------------------------------------
+
+/// Git リポジトリにした作業フォルダー（置き場がこのリポジトリの中なので、init しないと親が返る）。
+fn repo(store: &Store, name: &str) -> String {
+    let dir = folder(store, name);
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    dir
+}
+
+fn loaded(store: &Store) -> Config {
+    match config::load_from(&store.config_file) {
+        Loaded::Ok(c) => c,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn sites(c: &Config) -> Vec<String> {
+    c.kinds
+        .get("changelog")
+        .and_then(|k| k.changelog.as_ref())
+        .map_or_else(Vec::new, |c| c.sites.iter().map(|s| same_text(s)).collect())
+}
+
+#[test]
+fn set_site_adds_and_removes_through_the_revision_checked_update() {
+    let s = store();
+    seed(&s);
+    let site = repo(&s, "site");
+    let stale = Revision::of(Some(b"other"));
+    assert!(matches!(
+        ops::set_site(&s, &site, true, Some(&stale)),
+        Err(UpdateError::Conflict { .. })
+    ));
+    let before = current(&s);
+    // 未指定の解除は何も書かない（空の表も作らない）。
+    assert!(!ops::set_site(&s, &site, false, None).unwrap().changed);
+    assert_eq!(current(&s), before);
+    assert!(history_ids(&s).is_empty());
+    // 下の階層を指しても、リポジトリのルートを保存する。
+    let sub = Path::new(&site).join("src");
+    fs::create_dir_all(&sub).unwrap();
+    let done = ops::set_site(&s, &sub.to_string_lossy(), true, Some(&before)).unwrap();
+    assert!(done.changed);
+    assert_eq!(done.revision, current(&s));
+    assert_eq!(sites(&loaded(&s)).len(), 1);
+    assert!(sites(&loaded(&s))[0].ends_with("/work/site"));
+    assert!(!ops::set_site(&s, &site, true, None).unwrap().changed);
+    assert_eq!(history_ids(&s).len(), 1);
+    // 消えたフォルダーの指定も外せる。
+    fs::remove_dir_all(&site).unwrap();
+    assert!(ops::set_site(&s, &site, false, None).unwrap().changed);
+    assert!(sites(&loaded(&s)).is_empty());
+    // 設定が無いときの解除はファイルを作らない。
+    let s = store();
+    let done = ops::set_site(&s, &folder(&s, "x"), false, None).unwrap();
+    assert!(!done.changed && done.revision.is_missing());
+    assert!(!s.config_file.exists());
+}
+
+#[test]
+fn set_site_rejections_write_nothing() {
+    let s = store();
+    let watched = repo(&s, "one");
+    seed(&s);
+    let before = current(&s);
+    assert!(matches!(
+        ops::set_site(&s, "relative/dir", true, None),
+        Err(UpdateError::Rejected(_))
+    ));
+    let missing = Path::new(&watched).with_file_name("absent");
+    assert!(matches!(
+        ops::set_site(&s, &missing.to_string_lossy(), true, None),
+        Err(UpdateError::Rejected(_))
+    ));
+    // 監視フォルダーの親は指定できない。
+    let ancestor = repo(&s, "");
+    assert!(matches!(
+        ops::set_site(&s, &ancestor, true, None),
+        Err(UpdateError::Invalid(_))
+    ));
+    assert_eq!(current(&s), before);
+    assert!(!s.state_dir.exists(), "拒否はロックを取る前");
+}
+
+#[test]
+fn added_site_removals_compares_the_effective_sets() {
+    let s = store();
+    let site = repo(&s, "site");
+    let mut off = Config::default();
+    ops::apply_site(&mut off, &site, true);
+    // CHANGELOG が対象の文書に無ければ、指定しても削除は起きない。
+    assert!(ops::added_site_removals(&Config::default(), &off).is_empty());
+    let mut on = off.clone();
+    on.defaults.documents.push(Document::Changelog);
+    let mut enabled = Config::default();
+    enabled.defaults.documents.push(Document::Changelog);
+    assert_eq!(ops::added_site_removals(&enabled, &on).len(), 1);
+    assert!(ops::added_site_removals(&on, &on).is_empty());
+    assert!(ops::added_site_removals(&on, &enabled).is_empty());
+    // 対象の文書へ CHANGELOG を戻す・skip_sites を ON に戻すと、指定済みのサイトが削除対象になる。
+    assert_eq!(ops::added_site_removals(&off, &on).len(), 1);
+    let mut kept = on.clone();
+    kept.kinds
+        .get_mut("changelog")
+        .unwrap()
+        .changelog
+        .as_mut()
+        .unwrap()
+        .skip_sites = Some(false);
+    assert!(ops::added_site_removals(&enabled, &kept).is_empty());
+    assert_eq!(ops::added_site_removals(&kept, &on).len(), 1);
+}
+
 /// 区切りと大文字小文字の差を除いた比較用の表記。
 fn same_text(text: &str) -> String {
     text.chars()

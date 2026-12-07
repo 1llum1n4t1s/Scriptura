@@ -228,6 +228,12 @@ pub struct ChangelogSettings {
     /// 1..=1000（既定 300）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backfill_max_commits: Option<u32>,
+    /// `sites` のリポジトリでは CHANGELOG を持たない（作らず、あれば消す）。キー無しは ON。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_sites: Option<bool>,
+    /// Web サイトのリポジトリのルート（絶対パス）。自動判定はせず、この一覧との完全一致だけを見る。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<String>,
 }
 
 /// `[kinds.<id>]`。文書の種類ごとの設定。全項目省略可（組み込みは `kinds.rs` の既定で補う）。
@@ -481,12 +487,33 @@ impl Config {
         config
     }
 
-    /// `watch` の `folders` / `exclude` を実在のパスへ正規化した設定（I/O あり）。`resolve` へ渡す前に呼ぶ。
+    /// `watch` の `folders` / `exclude` と CHANGELOG の `sites` を実在のパスへ正規化した設定
+    /// （I/O あり）。`resolve` へ渡す前に呼ぶ。正規化できない `sites` は落とす（消さない側）。
     pub fn with_canonical_watch(&self) -> Self {
-        Self {
+        let mut config = Self {
             watch: self.watch.canonicalized(),
             ..self.clone()
+        };
+        if let Some(c) = config
+            .kinds
+            .get_mut(Document::Changelog.id())
+            .and_then(|k| k.changelog.as_mut())
+        {
+            c.sites = c
+                .sites
+                .iter()
+                .filter_map(|p| fs::canonicalize(p).ok())
+                .map(|p| crate::maintenance::path_string(&p))
+                .collect();
         }
+        config
+    }
+
+    /// CHANGELOG の詳細設定（`[kinds.changelog.changelog]`）。
+    fn changelog_settings(&self) -> Option<&ChangelogSettings> {
+        self.kinds
+            .get(Document::Changelog.id())
+            .and_then(|k| k.changelog.as_ref())
     }
 
     /// 値の範囲検証。読み込み時と保存前の両方で使う。
@@ -537,6 +564,9 @@ impl Config {
         }
         validate_watch_paths("watch.folders", &self.watch.folders)?;
         validate_watch_paths("watch.exclude", &self.watch.exclude)?;
+        if let Some(c) = self.changelog_settings() {
+            validate_sites(&c.sites, &self.watch.folders)?;
+        }
         if self.watch.branches.iter().any(|b| b.trim().is_empty()) {
             return Err(crate::t!("config.branch_empty_name", field = "watch.branches"));
         }
@@ -582,6 +612,27 @@ fn validate_watch_paths(field: &str, list: &[String]) -> Result<(), String> {
                 "config.watch_duplicate",
                 field = field,
                 value = path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// CHANGELOG の `sites` の検証。監視フォルダーの規則に加え、監視フォルダーの祖先は拒否する
+/// （監視フォルダー自体は、リポジトリを直接監視する利用者が指定するので許す）。
+fn validate_sites(sites: &[String], folders: &[String]) -> Result<(), String> {
+    const FIELD: &str = "kinds.changelog.changelog.sites";
+    validate_watch_paths(FIELD, sites)?;
+    for site in sites {
+        let base = normalize_root(site, cfg!(windows));
+        if folders.iter().any(|f| {
+            let folder = normalize_root(f, cfg!(windows));
+            folder != base && is_within(&folder, &base)
+        }) {
+            return Err(crate::t!(
+                "config.site_covers_watch",
+                field = FIELD,
+                value = site
             ));
         }
     }
@@ -1395,6 +1446,9 @@ pub struct Decision {
     /// `documents` の各種類を「組み込み既定 → `[kinds.<id>]`」の順で解決した実効値（`documents` と同順）。
     pub kinds: Vec<ResolvedKind>,
     pub skip_reason: Option<SkipReason>,
+    /// このリポジトリは CHANGELOG を持たないサイト（CHANGELOG 種類が有効・`skip_sites` が ON・
+    /// ルートが `sites` と一致）。`kinds` には CHANGELOG が残る。`skip_reason` があれば false。
+    pub changelog_site: bool,
 }
 
 /// 既定の機密パターンに利用者の exclude を加算した一覧（順序保持・重複除去）。
@@ -1437,7 +1491,17 @@ pub fn resolve(config: &Config, root: &Path, branch: &str) -> Decision {
 pub fn resolve_for_os(config: &Config, root: &Path, branch: &str, windows: bool) -> Decision {
     let skip_reason = config.watch.skip_reason(root, branch, windows);
     let documents = config.defaults.documents.clone();
+    let root_key = normalize_root(&root.to_string_lossy(), windows);
+    let changelog_site = skip_reason.is_none()
+        && documents.contains(&Document::Changelog)
+        && config.changelog_settings().is_some_and(|c| {
+            c.skip_sites.unwrap_or(true)
+                && c.sites
+                    .iter()
+                    .any(|s| normalize_root(s, windows) == root_key)
+        });
     Decision {
+        changelog_site,
         kinds: kinds::resolve_kinds(config, &documents),
         documents,
         exclude: effective_exclude(&[&config.defaults.exclude]),

@@ -31,6 +31,9 @@ pub struct MaintenanceOptions {
     pub kinds: Vec<ResolvedKind>,
     /// hook が強制終了される時刻。None は期限なし（run-now・管理画面）。
     pub deadline: Option<std::time::Instant>,
+    /// CHANGELOG を持たないサイト（`Decision::changelog_site`）。CHANGELOG 種類が今回の対象にあるときだけ
+    /// 効き、追跡済みの CHANGELOG を消す。
+    pub changelog_site: bool,
 }
 
 impl MaintenanceOptions {
@@ -58,6 +61,7 @@ impl Default for MaintenanceOptions {
             },
             kinds: Vec::new(),
             deadline: None,
+            changelog_site: false,
         }
     }
 }
@@ -70,6 +74,7 @@ impl From<&Decision> for MaintenanceOptions {
             worker: d.worker.clone(),
             kinds: d.kinds.clone(),
             deadline: None,
+            changelog_site: d.changelog_site,
         }
     }
 }
@@ -2077,6 +2082,18 @@ fn poll_repository_inner(
             state = json!({});
         }
     }
+    // サイトとして扱うのは、CHANGELOG 種類が今回の対象にあり、新しい保守か、削除を記録した未完了の保守の
+    // 再開のときだけ。扱う回は CHANGELOG 種類を期限判定より前に外す（backfill・release・不変検査も走らない）。
+    let mut effective = run.clone();
+    effective.changelog_site = run.changelog_site
+        && crate::changelog::changelog_kind(&run.resolved_kinds()).is_some()
+        && (["", "complete"].contains(&s(&state, "phase").as_str()) || state["remove"].is_string());
+    if effective.changelog_site {
+        effective.kinds = run.resolved_kinds();
+        effective.kinds.retain(|k| k.document != Document::Changelog);
+        effective.documents.retain(|d| *d != Document::Changelog);
+    }
+    let run = &effective;
     if s(&state, "phase") == "push_pending"
         && !s(&state, "commit").is_empty()
         && head == pushed
@@ -2247,7 +2264,7 @@ fn poll_repository_inner(
     //   または run-now で再開する）。
     let repo_key = s(&snapshot, "repo_root");
     let idle = ["", "complete"].contains(&s(&state, "phase").as_str());
-    let due = due_kinds_for(
+    let mut due = due_kinds_for(
         &db,
         &repo_key,
         root,
@@ -2257,7 +2274,28 @@ fn poll_repository_inner(
         opts.force,
         || Some(changed_paths.clone()),
     )?;
-    if due.is_empty() {
+    // CHANGELOG を消す回は、有効な AGENTS・README・DESIGN を期限に関係なく対象にする。
+    let removal = run.changelog_site && (!idle || removable_changelog(root).is_some());
+    if removal {
+        due = run
+            .resolved_kinds()
+            .into_iter()
+            .filter(|k| {
+                matches!(
+                    k.document,
+                    Document::Agents | Document::Design | Document::Readme
+                ) && k.timing.when != crate::config::When::Manual
+                    || due.contains(k)
+            })
+            .collect();
+    } else if run.changelog_site
+        && let Some(name) = uncommitted_changelog(root)
+    {
+        notes.borrow_mut().push(site_kept_note(&name));
+    }
+    // 削除を記録した未完了の保守は、期限前でも進める（作業ツリーに削除を残さない）。
+    let pending_removal = removal || !idle && state["remove"].is_string();
+    if due.is_empty() && !pending_removal {
         if idle {
             save_cursor(&db, &snapshot, &fingerprint, None, &pushed)?;
         }
@@ -2339,7 +2377,7 @@ fn poll_repository_inner(
     // 処理する文書が 1 つも無い（有効な種類が無い）新しい保守は、worker を起動せず位置だけ進める。
     // 種類別の最終完了（kind_runs）は記録しない（何も保守していないため）。未完了の保守の再開は
     // 記録済みの `before` で進むので、ここでは止めない。
-    if idle && docs.is_empty() {
+    if idle && docs.is_empty() && !removal {
         save_cursor(&db, &snapshot, &fingerprint, None, &pushed)?;
         return Ok(None);
     }
@@ -4027,6 +4065,155 @@ fn merge_parents<'a>(
         })
         .collect()
 }
+/// サイトで消せるルート直下の CHANGELOG の、Git 上の綴り。HEAD で追跡済みで、作業ツリーと index が HEAD と
+/// 同じ通常ファイルのときだけ。判定できないときは None（消さない）。
+fn removable_changelog(root: &Path) -> Option<String> {
+    use crate::changelog::{CHANGELOG_PATH, RevPath, lookup_in_rev};
+    let RevPath::Found(name) = lookup_in_rev(root, "HEAD", CHANGELOG_PATH) else {
+        return None;
+    };
+    if !fs::symlink_metadata(root.join(&name)).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let status = run_git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            &name,
+        ],
+    )?;
+    if !status.is_empty() {
+        return None;
+    }
+    // assume-unchanged・skip-worktree の変更は status に出ないので、内容も比べる。
+    let head = gt(root, &["rev-parse", &format!("HEAD:{name}")]).ok()?;
+    let now = gt(root, &["hash-object", &format!("--path={name}"), "--", &name]).ok()?;
+    (head == now).then_some(name)
+}
+/// ルート直下の CHANGELOG（綴りは問わない）で、追跡済みで変更がある（作業ツリーの削除を含む）か、
+/// ignored でない未追跡のもの。
+fn uncommitted_changelog(root: &Path) -> Option<String> {
+    let spec = format!(":(top,icase){}", crate::changelog::CHANGELOG_PATH);
+    let status = run_git(
+        root,
+        &["status", "--porcelain", "-z", "--untracked-files=all", "--", &spec],
+    )?;
+    let entry = status.split(|b| *b == 0).next()?;
+    String::from_utf8(entry.get(3..)?.to_vec()).ok()
+}
+fn site_kept_note(name: &str) -> String {
+    crate::t!("maint.site_changelog_kept", path = name).to_string()
+}
+/// 利用者の設定を読み直し、このリポジトリが今もサイトか。読めなければ偽（消さない）。
+fn still_site(root: &Path, branch: &str) -> bool {
+    match crate::config::load() {
+        crate::config::Loaded::Ok(config) => {
+            crate::config::resolve(&config.with_canonical_watch(), root, branch).changelog_site
+        }
+        _ => false,
+    }
+}
+/// 記録（`remove`）の削除をやめる。記録から外し、通知を残す。
+fn drop_removal(state: &mut Value, name: &str) {
+    for key in ["before", "after"] {
+        if let Some(m) = state[key].as_object_mut() {
+            m.remove(name);
+        }
+    }
+    if let Some(m) = state.as_object_mut() {
+        m.remove("remove");
+    }
+}
+/// 正常に終わった回に CHANGELOG を消す。実行中に変わっていたら消さない。中断しても HEAD から戻せるよう、
+/// 記録（`after` が null）を先に保存する。
+fn remove_site_changelog(path: &Path, state: &mut Value, root: &Path, name: &str) -> Result<()> {
+    let before = state["before"][name].clone();
+    if removable_changelog(root).as_deref() != Some(name)
+        || !document_hash(root, name).is_ok_and(|v| json!(v) == before)
+    {
+        drop_removal(state, name);
+        push_note(state, site_kept_note(name));
+        return Ok(());
+    }
+    state["after"][name] = Value::Null;
+    save_publication(path, state)?;
+    if fs::remove_file(root.join(name)).is_err() {
+        drop_removal(state, name);
+        push_note(state, site_kept_note(name));
+    }
+    Ok(())
+}
+/// 記録の上で消した CHANGELOG を HEAD から戻し、記録（`after`）も変更前に揃える。
+/// 利用者が作り直した・stage したものには触れない。
+fn restore_removal(root: &Path, state: &mut Value) {
+    let Some(name) = state["remove"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let before = state["before"][name.as_str()].clone();
+    if before.is_null()
+        || !state["after"][name.as_str()].is_null()
+        || fs::symlink_metadata(root.join(&name)).is_ok()
+        || run_git(
+            root,
+            &["--literal-pathspecs", "diff", "--cached", "--name-only", "--", &name],
+        ) != Some(vec![])
+    {
+        return;
+    }
+    if run_git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "restore",
+            "--worktree",
+            "--source=HEAD",
+            "--",
+            &name,
+        ],
+    )
+    .is_some()
+    {
+        state["after"][name.as_str()] = before;
+    }
+}
+/// 今回はサイトとして扱わないのに、commit 前の記録に削除が残っている: 削除をやめて HEAD から戻す。
+fn cancel_removal(path: &Path, state: &mut Value, root: &Path, head: &str) -> Result<()> {
+    let Some(name) = state["remove"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    let phase = s(state, "phase");
+    if !s(state, "commit").is_empty()
+        || !["worker_pending", "worker_failed", "ready", "staged"].contains(&phase.as_str())
+    {
+        return Ok(());
+    }
+    if phase == "staged" {
+        // HEAD が動いた staged の記録は、index に触れない（呼び出し側が記録を破棄する）。
+        let changed = changed_paths(state);
+        // 記録どおりなら unstage する。利用者が unstage 済みならそのまま続ける。
+        let unstaged = head == s(state, "head")
+            && if index_matches_record(root, &s(state, "index"), &changed) {
+                unstage_paths(root, &changed)
+            } else {
+                staged_paths_clear(root, &changed)
+            };
+        if !unstaged {
+            return Ok(());
+        }
+        state["phase"] = json!("ready");
+        if let Some(m) = state.as_object_mut() {
+            m.remove("index");
+        }
+    }
+    restore_removal(root, state);
+    drop_removal(state, &name);
+    save_publication(path, state)
+}
 /// 通常ファイルで、中身が空白だけ（先頭の BOM 1 つは許す。`kinds::is_blank`）か。読めない・UTF-8 でないときは偽。
 fn blank_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
@@ -5101,9 +5288,11 @@ fn hard_violation(
     // CHANGELOG のリリース済みエントリ不変の検査（権限モードに関係なく通る）。
     // 編集前の内容は保守開始時の HEAD（`state.head`）の CHANGELOG.md。記録のハッシュが null なら新規作成で、
     // 上限と必須見出しの検査だけになる。CHANGELOG の種類が無い・編集を許していないときは git を呼ばない。
+    // サイトで消す CHANGELOG（`remove`）は worker の編集対象ではないので、不変検査の対象にしない。
     if hard.is_none()
         && let Some(kind) = crate::changelog::changelog_kind(&resolved)
         && let Some(rel) = crate::changelog::find_changelog_path(editable)
+        && state["remove"].as_str() != Some(rel.as_str())
     {
         let existed = !state["before"][rel.as_str()].is_null();
         hard = crate::changelog::check_released_entries(
@@ -5151,6 +5340,9 @@ pub fn publish_locked_with(
     };
     let destination = hash(url);
     let mut state = read_state(path)?;
+    if !options.changelog_site {
+        cancel_removal(path, &mut state, root, &head)?;
+    }
     let mut size_dirs = Vec::new();
     if s(&state, "phase") != "complete" {
         for item in state["validation_dirs"].as_array().into_iter().flatten() {
@@ -5346,6 +5538,10 @@ pub fn publish_locked_with(
             || crate::locale::Language::ALL.iter().any(|language| {
                 crate::locale::tr_in(*language, "maint.head_changed_uncommitted") == recorded_error
             });
+        // 消した CHANGELOG は引き継がず、HEAD から戻す（新しい保守が改めて判定する）。
+        if head_changed_left {
+            restore_removal(root, &mut state);
+        }
         // 送信先が同じで、判定の条件をすべて満たすときだけ、残った出力を新しい保守が引き継ぐ。
         if head_changed_left && destination_matches(&state) {
             // (f) 引き継ぐ内容が保守後検査のハード違反になるなら、引き継がない（引き継ぐと保守全体が
@@ -5364,7 +5560,8 @@ pub fn publish_locked_with(
             && kept.is_empty()
             && state["worker_timed_out"] == json!(true)
             && state["after"] == state["before"];
-        stale_note = (!restored_on_timeout).then(|| {
+        let nothing_left = head_changed_left && changed_document_paths(&state).is_empty();
+        stale_note = (!restored_on_timeout && !nothing_left).then(|| {
             if head_changed_left {
                 return crate::t!(
                     "maint.stale_head_changed_left",
@@ -5591,12 +5788,24 @@ pub fn publish_locked_with(
         if early_budget.is_none() {
             return Ok(Some(hook_budget_postponed()));
         }
+        // サイトの CHANGELOG の削除（`remove`）。worker には許さないので、分割先などを決めた後で記録に足す。
+        // 中断からの復旧は、前の記録にあったときだけ引き継ぐ（`kinds` と同じ）。
+        let removal = (options.changelog_site
+            && (s(&state, "phase") != "interrupted_recovered" || state["remove"].is_string()))
+        .then(|| removable_changelog(root))
+        .flatten();
+        if let Some(name) = &removal {
+            before.insert(name.clone(), json!(document_hash(root, name)?));
+        }
         // 引き継いだパスの `after` は今のハッシュ（worker が残した内容）。`before` は前の記録の変更前。
         let mut after_now = before.clone();
         for (relative, _, digest) in &carry {
             after_now.insert(relative.clone(), digest.clone());
         }
         state = json!({"phase":"worker_pending","head":head,"branch":branch,"remote":remote,"ref":reference,"destination":destination,"before":before,"after":after_now,"ignored_before":ignored,"error":null,"history":history,"poll_fingerprint":fingerprint,"validation_dirs":validations,"kinds":kind_ids,"split_dirs":split_dirs});
+        if let Some(name) = removal {
+            state["remove"] = json!(name);
+        }
         if !carry.is_empty() {
             let paths: Vec<&String> = carry.iter().map(|(p, _, _)| p).collect();
             state["carried"] = json!(paths);
@@ -5639,6 +5848,14 @@ pub fn publish_locked_with(
             .keys()
             .cloned()
             .collect();
+        // 消す CHANGELOG は worker の編集対象にしない。
+        let removal = state["remove"].as_str().map(str::to_owned);
+        allowed.retain(|p| Some(p) != removal.as_ref());
+        let removal_note = removal.as_ref().map_or_else(String::new, |name| {
+            format!(
+                " {name} is being deleted by this maintenance run. In the documents you edit, remove links to it and any rules about recording changes in it, and do not recreate it."
+            )
+        });
         // 前回の worker が許可文書以外を変更していた場合は、その変更が残っている間は再実行しない。
         // 利用者が内容を確認して元に戻す（指紋が変わる）と、次回から再開する。
         if let Some(recorded) = state
@@ -5712,7 +5929,7 @@ pub fn publish_locked_with(
             }
         }
         let prompt = format!(
-            "{reason} To protect uncommitted changes that existed at the start, the only editable paths are those in this JSON array: {}. Even for candidate documents, do not edit paths that are not in this array (they have existing changes or similar), and skip maintaining them this time. Even within the array, edit only the files that actually need it.{}",
+            "{reason} To protect uncommitted changes that existed at the start, the only editable paths are those in this JSON array: {}. Even for candidate documents, do not edit paths that are not in this array (they have existing changes or similar), and skip maintaining them this time. Even within the array, edit only the files that actually need it.{}{removal_note}",
             json!(allowed),
             split_creation_note(&grants, &allowed)
         );
@@ -5755,6 +5972,10 @@ pub fn publish_locked_with(
         }
         let mut prev_after = state["after"].clone();
         let error = loop {
+            // 編集できる文書が無く、CHANGELOG を消すだけの回は worker を起動しない。
+            if allowed.is_empty() && removal.is_some() {
+                break None;
+            }
             crate::activity::worker(fixups, timeout);
             let grant_dirs: Vec<String> = grants
                 .iter()
@@ -5891,6 +6112,9 @@ pub fn publish_locked_with(
             for relative in &allowed {
                 after.insert(relative.clone(), json!(document_hash(root, relative)?));
             }
+            if let Some(name) = &removal {
+                after.insert(name.clone(), state["after"][name.as_str()].clone());
+            }
             state["after"] = json!(after);
             // 分割先の拒否が重なった期限切れも、先に書きかけを戻す（拒否したファイルは消さない）。
             let rejected = !split.rejected.is_empty();
@@ -6010,8 +6234,19 @@ pub fn publish_locked_with(
             save_publication(path, &mut state)?;
             let split = split_remaining(&grants, &allowed);
             prompt = crate::kinds::fixup_prompt(&resolved_kinds, &violations, &allowed, &split);
+            prompt.push_str(&removal_note);
             timeout = budget;
         };
+        if error.is_none()
+            && !head_moved()
+            && let Some(name) = &removal
+        {
+            if still_site(root, &branch) {
+                remove_site_changelog(path, &mut state, root, name)?;
+            } else {
+                drop_removal(&mut state, name);
+            }
+        }
         if !concurrent.is_empty() {
             // 許可文書以外の同時変更（Bypass）は利用者の作業なので、作業ツリーにも index にも触れず、文書の
             // 出力だけを公開する。公開の前に対象文書が記録と違えば、同時編集の疑いとして退避する。
@@ -6122,7 +6357,7 @@ pub fn publish_locked_with(
     let after = state["after"]
         .as_object()
         .ok_or(crate::t!("maint.state_field_invalid", field = "after"))?;
-    let changed: Vec<String> = before
+    let mut changed: Vec<String> = before
         .iter()
         .filter(|(relative, digest)| {
             after.get(*relative) != Some(*digest)
@@ -6301,6 +6536,23 @@ pub fn publish_locked_with(
             }
             if let Some(e) = external_pr_error(root, &remote, &reference) {
                 return fail(path, &mut state, e);
+            }
+            // commit の直前に設定を読み直し、指定が外れていたら削除をやめて HEAD から戻す。
+            if let Some(name) = state["remove"].as_str().map(str::to_owned)
+                && !still_site(root, &branch)
+            {
+                let now = s(&state, "head");
+                cancel_removal(path, &mut state, root, &now)?;
+                if state["remove"].is_string() {
+                    return fail(path, &mut state, crate::t!("maint.index_changed"));
+                }
+                changed.retain(|p| *p != name);
+                if changed.is_empty() {
+                    state["phase"] = json!("complete");
+                    state["error"] = Value::Null;
+                    save_publication(path, &mut state)?;
+                    return Ok(None);
+                }
             }
             operation = "diff-check";
             whitespace_check(root, &s(&state, "head"), &changed)?;

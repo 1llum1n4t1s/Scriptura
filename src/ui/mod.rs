@@ -456,6 +456,8 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/exclude/add", post(handlers::repos_exclude_add))
         .route("/repos/exclude/remove", post(handlers::repos_exclude_remove))
         .route("/repos/branches", post(handlers::repos_branches))
+        .route("/repos/site/add", post(handlers::repos_site_add))
+        .route("/repos/site/remove", post(handlers::repos_site_remove))
         .route("/repos/run-now", post(handlers::repo_run_now))
         .route("/repos/view", get(handlers::repo_detail))
         // リポジトリの登録は廃止した。旧画面の POST は断り、旧 `/repos/{n}` は一覧へ転送する。

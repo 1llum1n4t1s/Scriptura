@@ -67,6 +67,7 @@
             <label>{{ crate::locale::tr("ui.kind.cl_backfill") }}<select name="k.{{ k.id }}.cl_backfill">{% for c in k.form.cl_backfill %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
             <label>{{ crate::locale::tr("ui.kind.cl_backfill_releases") }}<input name="k.{{ k.id }}.cl_backfill_max_releases" inputmode="numeric" value="{{ k.form.cl_backfill_max_releases }}" placeholder="{{ k.form.ph_backfill_releases }}"></label>
             <label>{{ crate::locale::tr("ui.kind.cl_backfill_commits") }}<input name="k.{{ k.id }}.cl_backfill_max_commits" inputmode="numeric" value="{{ k.form.cl_backfill_max_commits }}" placeholder="{{ k.form.ph_backfill_commits }}"></label>
+            <label>{{ crate::locale::tr("ui.kind.cl_skip_sites") }}<select name="k.{{ k.id }}.cl_skip_sites">{% for c in k.form.cl_skip_sites %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
             {% endif %}
             {% if !k.resolved.is_empty() %}<div class="wide kind-resolved"><p class="note"><strong>{{ crate::locale::tr("ui.kind.effective") }}</strong></p>
               <dl class="facts">{% for f in k.resolved %}<dt>{{ f.name }}</dt><dd>{{ f.value }}</dd>{% endfor %}</dl></div>{% endif %}

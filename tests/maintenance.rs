@@ -3640,6 +3640,7 @@ fn restricted_worker_argument_contract_and_settings() {
         },
         kinds: Vec::new(),
         deadline: None,
+        changelog_site: false,
     };
     // ANTHROPIC_BASE_URL は、Claude デスクトップから起動されたとき（CLAUDE_CODE_ENTRYPOINT がある）だけ
     // 親セッション由来として取り除く仕様（src/maintenance.rs の scrub_host_env）。利用者が自分で設定した
@@ -5100,6 +5101,7 @@ fn run_now_processes_every_kind_including_manual_and_records_them() {
         worker: config.worker.clone(),
         kinds: scriptura::kinds::resolve_kinds(&config, &config.defaults.documents),
         deadline: None,
+        changelog_site: false,
     };
     assert_eq!(run_now(&f.root, options).unwrap(), None);
     let prompt = f.prompt_text();
@@ -5460,6 +5462,7 @@ fn no_active_kind_never_starts_a_worker_even_when_every_push_is_due_or_forced() 
         worker: config.worker.clone(),
         kinds: scriptura::kinds::resolve_kinds(&config, &config.defaults.documents),
         deadline: None,
+        changelog_site: false,
     };
     assert_eq!(run_now(&f.root, options).unwrap(), None);
     assert!(!f.base.join("prompt.json").exists());
@@ -8519,4 +8522,399 @@ fn a_head_change_stop_in_a_waiting_repository_is_carried_by_its_next_row() {
         repo_git(&b, &["rev-parse", "HEAD"]),
         repo_git(&b, &["rev-parse", "origin/main"])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Web サイトに指定したリポジトリ（CHANGELOG.md を作らず、追跡済みのものは消す）
+// ---------------------------------------------------------------------------
+
+const SITE_NOTE: &str = "CHANGELOG.md is being deleted";
+
+fn site_documents() -> Vec<Document> {
+    vec![
+        Document::Agents,
+        Document::Design,
+        Document::Readme,
+        Document::Changelog,
+    ]
+}
+
+impl Fixture {
+    /// CHANGELOG.md を push 済みで、このリポジトリを Web サイトに指定する前の環境。
+    fn site_base(permission: Permission, documents: Vec<Document>) -> (Fixture, Config) {
+        let config = changelog_config(permission, documents);
+        let f = Fixture::with_config(Some(config.clone()));
+        f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+        (f, config)
+    }
+    fn designate_site(&self, config: &mut Config, skip_sites: Option<bool>, root: PathBuf) {
+        let settings = config
+            .kinds
+            .entry("changelog".into())
+            .or_default()
+            .changelog
+            .get_or_insert_with(Default::default);
+        settings.skip_sites = skip_sites;
+        settings.sites = vec![root.to_string_lossy().into_owned()];
+        self.set_config(config);
+    }
+    /// 指定済みで、起点の記録と次の push まで済んだ環境。
+    fn site_fixture(permission: Permission, documents: Vec<Document>) -> Fixture {
+        let (f, mut config) = Fixture::site_base(permission, documents);
+        f.designate_site(&mut config, None, f.root.clone());
+        f.hook("UserPromptSubmit");
+        f.push_change("site");
+        f
+    }
+    fn changelog_text(&self) -> Option<String> {
+        fs::read_to_string(self.root.join("CHANGELOG.md")).ok()
+    }
+    fn assert_changelog_deleted_and_pushed(&self) {
+        assert_eq!(self.changelog_text(), None);
+        assert_eq!(self.git(&["ls-files", "--", "CHANGELOG.md"]), "");
+        assert!(self.head_files().contains(&"CHANGELOG.md".to_string()));
+        assert_eq!(self.head(), self.git(&["rev-parse", "origin/main"]).trim());
+        assert_eq!(self.git(&["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn site_changelog_is_deleted_committed_and_pushed() {
+    for permission in BOTH {
+        let f = Fixture::site_fixture(permission, site_documents());
+        f.writes(json!({f.readme_path(): "readme v2"}));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        f.assert_changelog_deleted_and_pushed();
+        assert!(f.head_files().contains(&"README.md".to_string()));
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        assert_eq!(state["remove"], "CHANGELOG.md");
+        assert_eq!(state["kinds"], json!(["agents", "design", "readme"]));
+        let prompt = f.prompt_text();
+        assert!(prompt.contains(SITE_NOTE), "{prompt}");
+        assert!(!prompt.contains("Keep a Changelog"), "{prompt}");
+        if permission == Permission::Restricted {
+            let rules = f.allowed_rules();
+            assert!(!rules.iter().any(|r| r.contains("CHANGELOG")), "{rules:?}");
+        }
+        // 削除の後の保守は作り直さず、追記の文も足さない。
+        f.push_change("after removal");
+        f.writes(json!({}));
+        assert_eq!(f.hook("Stop"), None);
+        assert_eq!(f.changelog_text(), None);
+        assert!(!f.prompt_text().contains(SITE_NOTE));
+    }
+}
+
+#[test]
+fn site_changelog_that_is_not_cleanly_tracked_is_left_with_a_notice() {
+    for case in ["modified", "staged", "untracked", "ignored"] {
+        let config = changelog_config(Permission::Restricted, site_documents());
+        let f = Fixture::with_config(Some(config.clone()));
+        let mut config = config;
+        match case {
+            "modified" | "staged" => f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG),
+            "ignored" => f.commit_push_file(".gitignore", "CHANGELOG.md\n"),
+            _ => {}
+        }
+        f.designate_site(&mut config, None, f.root.clone());
+        f.hook("UserPromptSubmit");
+        f.push_change("site");
+        fs::write(f.root.join("CHANGELOG.md"), "# 利用者の内容\n").unwrap();
+        if case == "staged" {
+            f.git(&["add", "CHANGELOG.md"]);
+        }
+        let status = f.git(&["status", "--porcelain"]);
+        f.writes(json!({f.readme_path(): "readme v2"}));
+        let message = f.hook("Stop").unwrap_or_default();
+        // ignored（ビルド生成物など）は毎回の通知にしない。
+        assert_eq!(
+            message.contains("削除せず"),
+            case != "ignored",
+            "{case}: {message}"
+        );
+        assert_eq!(f.changelog_text().unwrap(), "# 利用者の内容\n", "{case}");
+        assert_eq!(f.head_files(), vec!["README.md".to_string()], "{case}");
+        assert_eq!(f.git(&["status", "--porcelain"]), status, "{case}");
+        assert!(f.state().get("remove").is_none(), "{case}");
+        assert!(!f.prompt_text().contains(SITE_NOTE), "{case}");
+    }
+}
+
+#[test]
+fn site_changelog_stays_when_off_not_designated_or_disabled() {
+    for case in ["off", "other site", "disabled"] {
+        let documents = if case == "disabled" {
+            vec![Document::Readme]
+        } else {
+            site_documents()
+        };
+        let (f, mut config) = Fixture::site_base(Permission::Bypass, documents);
+        match case {
+            "off" => f.designate_site(&mut config, Some(false), f.root.clone()),
+            "other site" => f.designate_site(&mut config, None, f.base.join("other")),
+            _ => f.designate_site(&mut config, None, f.root.clone()),
+        }
+        f.hook("UserPromptSubmit");
+        f.push_change("site");
+        f.writes(json!({f.readme_path(): "readme v2"}));
+        assert_eq!(f.hook("Stop"), None, "{case}");
+        assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG, "{case}");
+        assert_eq!(f.head_files(), vec!["README.md".to_string()], "{case}");
+        assert!(f.state().get("remove").is_none(), "{case}");
+    }
+}
+
+#[test]
+fn site_run_forces_the_builtin_documents_even_when_not_due() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    for id in ["agents", "design", "readme"] {
+        set_timing(&mut config, id, timing(config::When::Push, &["nomatch/**"], None));
+    }
+    f.designate_site(&mut config, None, f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    f.writes(json!({}));
+    assert_eq!(f.hook("Stop"), None);
+    f.assert_changelog_deleted_and_pushed();
+    let rules = f.allowed_rules();
+    for name in ["AGENTS.md", "DESIGN.md", "README.md"] {
+        assert!(rules.contains(&format!("Edit(./{name})")), "{rules:?}");
+    }
+}
+
+#[test]
+fn site_with_only_the_changelog_kind_deletes_without_a_worker() {
+    let f = Fixture::site_fixture(Permission::Restricted, vec![Document::Changelog]);
+    assert_eq!(f.hook("Stop"), None);
+    f.assert_changelog_deleted_and_pushed();
+    assert_eq!(f.worker_runs(), 0);
+}
+
+#[test]
+fn site_changelog_touched_by_the_worker_is_left_uncommitted() {
+    let f = Fixture::site_fixture(Permission::Bypass, site_documents());
+    f.writes(json!({f.readme_path(): "readme v2", f.changelog_path(): "# 途中の編集\n"}));
+    let message = f.hook("Stop").unwrap_or_default();
+    assert!(message.contains("削除せず"), "{message}");
+    assert_eq!(f.changelog_text().unwrap(), "# 途中の編集\n");
+    assert_eq!(f.head_files(), vec!["README.md".to_string()]);
+}
+
+#[test]
+fn site_deletion_is_restored_from_head_when_the_output_is_discarded() {
+    for permission in BOTH {
+        let (f, mut config) =
+            Fixture::site_base(permission, vec![Document::Readme, Document::Changelog]);
+        f.commit_push_file("README.md", MERGE_README);
+        f.commit_push_file("docs/readme/a.md", MERGE_BODY);
+        f.designate_site(&mut config, None, f.root.clone());
+        f.hook("UserPromptSubmit");
+        f.push_change("site");
+        let head = f.head();
+        // 統合元を空にして親を変えないとハード違反になり、削除も含めて全部が戻る。
+        f.writes(json!([{f.merge_path("a.md"): ""}]));
+        f.hook("Stop");
+        assert_eq!(f.head(), head, "{permission:?}");
+        assert!(f.state()["discarded"].is_string(), "{}", f.state());
+        assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+        assert_eq!(f.git(&["status", "--porcelain"]), "");
+    }
+}
+
+/// worker が成功して CHANGELOG を消した直後の記録。
+fn site_ready_checkpoint(f: &Fixture) -> Value {
+    let mut state = f.checkpoint("ready");
+    state["before"]["CHANGELOG.md"] = json!(document_hash(&f.root, "CHANGELOG.md").unwrap());
+    state["after"] = state["before"].clone();
+    state["after"]["CHANGELOG.md"] = Value::Null;
+    state["kinds"] = json!(["agents", "design", "readme"]);
+    state["remove"] = json!("CHANGELOG.md");
+    fs::remove_file(f.root.join("CHANGELOG.md")).unwrap();
+    state
+}
+
+#[test]
+fn site_resume_deletes_only_when_the_record_and_the_setting_agree() {
+    // 記録も今の設定もサイト: 同じ結果になる。
+    let f = Fixture::site_fixture(Permission::Restricted, site_documents());
+    f.save(&mut site_ready_checkpoint(&f));
+    assert_eq!(f.hook("Stop"), None);
+    f.assert_changelog_deleted_and_pushed();
+}
+
+#[test]
+fn site_resume_after_the_designation_is_removed_restores_the_changelog() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    f.designate_site(&mut config, Some(false), f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    let head = f.head();
+    f.save(&mut site_ready_checkpoint(&f));
+    f.hook("Stop");
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.head(), head);
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert_eq!(f.state()["phase"], "complete", "{}", f.state());
+}
+
+#[test]
+fn site_designated_during_an_unfinished_run_does_not_delete_on_resume() {
+    let f = Fixture::site_fixture(Permission::Restricted, site_documents());
+    let mut state = f.checkpoint("worker_failed");
+    state["before"]["CHANGELOG.md"] = json!(document_hash(&f.root, "CHANGELOG.md").unwrap());
+    state["after"] = state["before"].clone();
+    state["kinds"] = json!(["agents", "design", "readme", "changelog"]);
+    f.save(&mut state);
+    f.writes(json!({f.readme_path(): "readme v2"}));
+    assert_eq!(f.hook("Stop"), None);
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.head_files(), vec!["README.md".to_string()]);
+    assert!(f.state().get("remove").is_none());
+}
+
+#[test]
+fn site_resume_from_a_failed_worker_deletes_the_changelog() {
+    let f = Fixture::site_fixture(Permission::Restricted, site_documents());
+    unsafe { env::set_var("HOOK_STUB_EXIT", "1") };
+    f.writes(json!({}));
+    assert!(f.hook("Stop").is_some());
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.state()["remove"], "CHANGELOG.md");
+    unsafe { env::remove_var("HOOK_STUB_EXIT") };
+    let report = run_now_reported(
+        &f.root,
+        MaintenanceOptions {
+            changelog_site: true,
+            kinds: scriptura::kinds::resolve_builtin_kinds(&site_documents()),
+            documents: site_documents(),
+            ..options_with(Permission::Restricted)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.message, None);
+    f.assert_changelog_deleted_and_pushed();
+}
+
+#[test]
+fn site_deletion_left_by_a_moved_head_is_restored_before_a_new_run() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    f.designate_site(&mut config, None, f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    let mut state = site_ready_checkpoint(&f);
+    state["head_changed"] = json!(true);
+    f.save(&mut state);
+    // 利用者の commit で HEAD が進む。
+    f.push_change("moved");
+    f.writes(json!({}));
+    f.hook("Stop");
+    f.assert_changelog_deleted_and_pushed();
+}
+
+#[test]
+fn site_run_now_narrowed_to_readme_keeps_the_changelog() {
+    let f = Fixture::site_fixture(Permission::Restricted, site_documents());
+    let store = config::Store::new(f.config_path(), f.base.join("store"));
+    f.writes(json!({}));
+    scriptura::ops::run_now_reported(&store, &f.root, Some(&[Document::Readme])).unwrap();
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    scriptura::ops::run_now_reported(&store, &f.root, None).unwrap();
+    f.assert_changelog_deleted_and_pushed();
+}
+
+/// 開始時点はサイトだった保守（`changelog_site: true`）。
+fn started_as_site() -> MaintenanceOptions {
+    MaintenanceOptions {
+        changelog_site: true,
+        kinds: scriptura::kinds::resolve_builtin_kinds(&site_documents()),
+        documents: site_documents(),
+        ..options_with(Permission::Restricted)
+    }
+}
+
+#[test]
+fn site_designation_removed_during_the_run_keeps_the_changelog() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    f.designate_site(&mut config, Some(false), f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    f.writes(json!({f.readme_path(): "readme v2"}));
+    run_now_reported(&f.root, started_as_site()).unwrap();
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.head_files(), vec!["README.md".to_string()]);
+    assert!(f.state().get("remove").is_none(), "{}", f.state());
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn site_designation_removed_before_the_commit_restores_the_changelog() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    f.designate_site(&mut config, Some(false), f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    let head = f.head();
+    f.save(&mut site_ready_checkpoint(&f));
+    run_now_reported(&f.root, started_as_site()).unwrap();
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.head(), head);
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn site_unstaged_deletion_is_restored_after_the_designation_is_removed() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    f.designate_site(&mut config, Some(false), f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    let head = f.head();
+    // 削除を stage したあと、利用者が unstage した。
+    let mut state = site_ready_checkpoint(&f);
+    state["phase"] = json!("staged");
+    state["index"] = json!("ls:");
+    f.save(&mut state);
+    f.hook("Stop");
+    assert_eq!(f.changelog_text().unwrap(), KAC_CHANGELOG);
+    assert_eq!(f.head(), head);
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert!(f.state().get("remove").is_none(), "{}", f.state());
+}
+
+#[test]
+fn site_notice_follows_the_real_spelling_and_an_uncommitted_deletion() {
+    for (case, name) in [("deleted", "CHANGELOG.md"), ("untracked", "Changelog.md")] {
+        let config = changelog_config(Permission::Restricted, site_documents());
+        let f = Fixture::with_config(Some(config.clone()));
+        let mut config = config;
+        if case == "deleted" {
+            f.commit_push_file(name, KAC_CHANGELOG);
+        }
+        f.designate_site(&mut config, None, f.root.clone());
+        f.hook("UserPromptSubmit");
+        f.push_change("site");
+        if case == "deleted" {
+            fs::remove_file(f.root.join(name)).unwrap();
+        } else {
+            fs::write(f.root.join(name), "# 利用者の内容\n").unwrap();
+        }
+        f.writes(json!({}));
+        let message = f.hook("Stop").unwrap_or_default();
+        assert!(
+            message.contains(&format!("{name} は")),
+            "{case}: {message}"
+        );
+    }
+}
+
+#[test]
+fn site_removal_does_not_pull_in_manual_documents() {
+    let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
+    set_timing(&mut config, "readme", timing(config::When::Manual, &[], None));
+    f.designate_site(&mut config, None, f.root.clone());
+    f.hook("UserPromptSubmit");
+    f.push_change("site");
+    f.writes(json!({}));
+    assert_eq!(f.hook("Stop"), None);
+    f.assert_changelog_deleted_and_pushed();
+    assert_eq!(f.state()["kinds"], json!(["agents", "design"]));
 }

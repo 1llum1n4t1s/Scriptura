@@ -438,6 +438,102 @@ fn decision_carries_defaults_without_per_repository_overrides() {
     assert_eq!(d.worker, c.worker);
 }
 
+/// CHANGELOG を有効にして `D:/Dev` を監視し、`sites` を登録した設定。
+fn with_sites(sites: &[&str]) -> Config {
+    let mut c = watching(&["D:/Dev"], &[], &[]);
+    c.defaults.documents = vec![Document::Readme, Document::Changelog];
+    c.kinds.insert(
+        "changelog".into(),
+        KindSettings {
+            changelog: Some(ChangelogSettings {
+                sites: sites.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    c
+}
+
+#[test]
+fn changelog_site_needs_the_kind_the_option_and_an_exact_root_in_a_watched_scope() {
+    let site = |c: &Config, root: &str, branch: &str| {
+        resolve_for_os(c, Path::new(root), branch, true).changelog_site
+    };
+    let c = with_sites(&["d:\\dev\\SITE\\", "D:/Other/site"]);
+    assert!(site(&c, "D:/Dev/site", "main"));
+    // 種類の一覧からは外さない。
+    let d = resolve_for_os(&c, Path::new("D:/Dev/site"), "main", true);
+    assert!(d.kinds.iter().any(|k| k.document == Document::Changelog));
+    // 完全一致だけ（配下・親・前方一致は含まない）。
+    assert!(!site(&c, "D:/Dev/site/sub", "main"));
+    assert!(!site(&c, "D:/Dev/site2", "main"));
+    // 監視外・対象外のブランチ。
+    assert!(!site(&c, "D:/Other/site", "main"));
+    assert!(!site(&c, "D:/Dev/site", "develop"));
+    let mut excluded = c.clone();
+    excluded.watch.exclude = vec!["D:/Dev/site".into()];
+    assert!(!site(&excluded, "D:/Dev/site", "main"));
+    // CHANGELOG 種類が無効。
+    let mut disabled = c.clone();
+    disabled.defaults.documents = vec![Document::Readme];
+    assert!(!site(&disabled, "D:/Dev/site", "main"));
+    // オプションが OFF。キー無しは ON。
+    let mut off = c.clone();
+    let settings = off.kinds.get_mut("changelog").unwrap();
+    settings.changelog.as_mut().unwrap().skip_sites = Some(false);
+    assert!(!site(&off, "D:/Dev/site", "main"));
+}
+
+#[test]
+fn changelog_sites_are_validated_like_watch_paths() {
+    let abs = if cfg!(windows) { "D:/Dev" } else { "/dev-root" };
+    let check = |sites: Vec<String>| {
+        let mut c = Config::default();
+        c.watch.folders = vec![format!("{abs}/work")];
+        let mut s = with_sites(&[]).kinds.remove("changelog").unwrap();
+        s.changelog.as_mut().unwrap().sites = sites;
+        c.kinds.insert("changelog".into(), s);
+        c.validate()
+    };
+    assert_eq!(check(vec![format!("{abs}/work/site")]), Ok(()));
+    // リポジトリを直接監視する利用者は、監視フォルダーと同じパスを指定する。
+    assert_eq!(check(vec![format!("{abs}/work/")]), Ok(()));
+    let many = |n: usize| (0..n).map(|i| format!("{abs}/work/s{i}")).collect();
+    assert_eq!(check(many(64)), Ok(()));
+    for bad in [
+        many(65),
+        vec![String::new()],
+        vec!["relative/site".into()],
+        vec![format!("{abs}/a"), format!("{abs}/a/")],
+        vec![abs.to_string()],
+    ] {
+        let error = check(bad.clone()).unwrap_err();
+        assert!(
+            error.contains("kinds.changelog.changelog.sites"),
+            "{bad:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn canonical_watch_resolves_sites_and_drops_unresolvable_ones() {
+    let base = std::fs::canonicalize(tmp("canonical-sites")).unwrap();
+    let repo = base.join("dev").join("site");
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut c = with_sites(&[]);
+    c.watch.folders = vec![base.join("dev").to_string_lossy().into_owned()];
+    let settings = c.kinds.get_mut("changelog").unwrap();
+    settings.changelog.as_mut().unwrap().sites = vec![
+        repo.join("..").join("site").to_string_lossy().into_owned(),
+        base.join("missing").to_string_lossy().into_owned(),
+    ];
+    let canonical = c.with_canonical_watch();
+    assert!(resolve(&canonical, &repo, "main").changelog_site);
+    let sites = &canonical.kinds["changelog"].changelog.as_ref().unwrap().sites;
+    assert_eq!(sites.len(), 1);
+}
+
 #[test]
 fn canonical_watch_resolves_existing_paths_and_drops_unresolvable_ones() {
     let base = std::fs::canonicalize(tmp("canonical")).unwrap();

@@ -292,6 +292,109 @@ pub fn set_branches(
 }
 
 // ---------------------------------------------------------------------------
+// Web サイトの指定（`[kinds.changelog.changelog] sites`）
+// ---------------------------------------------------------------------------
+
+/// 指定・解除の結果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteChanged {
+    /// 一覧が変わったか（同じ内容なら保存も履歴の退避もしない）。
+    pub changed: bool,
+    pub revision: Revision,
+}
+
+/// `sites` へ保存・照合する表記。指定（`site = true`）は実在する Git リポジトリ内のパスだけを受け付けて
+/// そのルートを返し、解除は消えたフォルダーも外せるよう `watch_path` の表記を返す。
+pub fn site_path(raw: &str, site: bool) -> Result<String, String> {
+    let path = watch_path(raw)?;
+    if site {
+        git_root(&path).map(|root| maintenance::path_string(&root))
+    } else {
+        Ok(path)
+    }
+}
+
+/// `config` の `sites` へ `stored`（`site_path` の結果）を足す・外す（純粋な設定の変更。管理画面の
+/// 確認の試行にも使う）。手書きの別表記も同じ場所として扱う。外すものが無ければ何も作らない。
+pub fn apply_site(config: &mut Config, stored: &str, site: bool) {
+    let keys = match_keys(stored);
+    let same = |item: &String| match_keys(item).iter().any(|k| keys.contains(k));
+    let id = Document::Changelog.id();
+    if site {
+        let list = &mut config
+            .kinds
+            .entry(id.to_string())
+            .or_default()
+            .changelog
+            .get_or_insert_default()
+            .sites;
+        if !list.iter().any(same) {
+            list.push(stored.to_string());
+        }
+    } else if let Some(c) = config.kinds.get_mut(id).and_then(|k| k.changelog.as_mut()) {
+        c.sites.retain(|item| !same(item));
+    }
+}
+
+/// CHANGELOG が削除対象になる指定（対象の文書に CHANGELOG があり `skip_sites` が ON のときの `sites`）。
+fn site_removals(config: &Config) -> Vec<String> {
+    if !config.defaults.documents.contains(&Document::Changelog) {
+        return Vec::new();
+    }
+    config
+        .kinds
+        .get(Document::Changelog.id())
+        .and_then(|k| k.changelog.as_ref())
+        .filter(|c| c.skip_sites.unwrap_or(true))
+        .map_or_else(Vec::new, |c| c.sites.clone())
+}
+
+/// `before` から `after` への変更で、新たに CHANGELOG の削除対象になるサイト。空でなければ管理画面は
+/// 二段階確認する（指定・`skip_sites` を ON に戻す・CHANGELOG を対象へ戻す・履歴の復元）。
+/// 監視の範囲は見ない（範囲が広がる操作は `watch_expands` で別に確認する）。
+pub fn added_site_removals(before: &Config, after: &Config) -> Vec<String> {
+    let known: Vec<String> = site_removals(before)
+        .iter()
+        .flat_map(|p| match_keys(p))
+        .collect();
+    site_removals(after)
+        .into_iter()
+        .filter(|p| !match_keys(p).iter().any(|k| known.contains(k)))
+        .collect()
+}
+
+/// リポジトリを Web サイトに指定する（`site = true`）・解除する。監視の範囲は変わらないので記録は要らない。
+pub fn set_site(
+    store: &Store,
+    path: &str,
+    site: bool,
+    expected: Option<&Revision>,
+) -> OpResult<SiteChanged> {
+    let stored = site_path(path, site).map_err(UpdateError::Rejected)?;
+    // 事前確認（ロックなし）。
+    let current = peek(store, expected)?;
+    let before = current.clone().unwrap_or_default();
+    let mut trial = before.clone();
+    apply_site(&mut trial, &stored, site);
+    if current.is_none() && trial == before {
+        return Ok(SiteChanged {
+            changed: false,
+            revision: Revision::missing(),
+        });
+    }
+    trial.validate().map_err(UpdateError::Invalid)?;
+    let updated = edit(store, expected, |c| {
+        let was = c.clone();
+        apply_site(c, &stored, site);
+        Ok(was != *c)
+    })?;
+    Ok(SiteChanged {
+        changed: updated.value,
+        revision: updated.revision,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 汎用の編集（worker 設定・種類の設定・defaults など。管理画面が使う）
 // ---------------------------------------------------------------------------
 
@@ -432,13 +535,18 @@ pub fn run_now(store: &Store, root: &Path) -> Result<RunNow, String> {
 
 /// `run-now --documents` の絞り込み。指定した種類だけを処理するオプションを作る。
 /// 拒否するもの: 設定に定義が無いカスタム種類、対象の文書（`defaults.documents`）にない種類
-/// （有効にしていない種類を run-now で勝手に動かさない）。worker を起動する前に判定する。
+/// （有効にしていない種類を run-now で勝手に動かさない）、Web サイトの指定があるリポジトリの CHANGELOG。
+/// worker を起動する前に判定する。
 fn narrow_to_documents(
     config: &Config,
-    decision_documents: &[Document],
+    decision: &config::Decision,
     options: maintenance::MaintenanceOptions,
     wanted: &[Document],
 ) -> Result<maintenance::MaintenanceOptions, String> {
+    if decision.changelog_site && wanted.contains(&Document::Changelog) {
+        return Err(crate::t!("ops.kind_site").into());
+    }
+    let decision_documents = &decision.documents;
     for doc in wanted {
         if matches!(doc, Document::Custom(id) if !config.kinds.contains_key(id.as_str())) {
             return Err(crate::t!("ops.kind_undefined", name = doc.name()));
@@ -517,7 +625,7 @@ pub fn run_now_reported(
     }
     let mut options = maintenance::MaintenanceOptions::from(&decision);
     if let Some(wanted) = documents {
-        options = narrow_to_documents(&config, &decision.documents, options, wanted)?;
+        options = narrow_to_documents(&config, &decision, options, wanted)?;
     }
     let report = maintenance::run_now_reported(root, options)?;
     match report.message {
@@ -559,8 +667,10 @@ pub enum TemplateState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KindView {
     pub kind: kinds::ResolvedKind,
-    /// 監視の対象で、対象の文書（`defaults.documents`）に含まれているか。
+    /// 監視の対象で、対象の文書（`defaults.documents`）に含まれているか（`site` なら false）。
     pub enabled: bool,
+    /// CHANGELOG だけ: このリポジトリは Web サイトの指定で、作らず追跡済みなら削除する。
+    pub site: bool,
     pub files: Vec<KindFileView>,
     /// 設定上のテンプレート指定（`builtin` / `none` / `templates/<名前>.md`）。
     pub template_spec: String,
@@ -685,8 +795,10 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
         .filter_map(|d| kinds::resolve_kind(&config, d))
         .map(|kind| {
             let (template_spec, template) = template_view(store, root, &kind);
+            let site = decision.changelog_site && kind.document == Document::Changelog;
             KindView {
-                enabled: enabled_docs.contains(&kind.document),
+                enabled: !site && enabled_docs.contains(&kind.document),
+                site,
                 files: kinds::default_paths(&kind)
                     .iter()
                     .map(|p| file_view(root, p))

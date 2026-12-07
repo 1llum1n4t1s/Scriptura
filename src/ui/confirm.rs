@@ -24,7 +24,8 @@ pub(crate) struct Pending {
 /// 設定の変更 `before → after` に含まれる危険な変更の説明（利用者向けの文）。空なら確認は不要。
 ///
 /// 対象: 監視の範囲の拡大（フォルダーの追加・除外の解除・対象ブランチの追加。`ops::watch_expands` と同じ基準）、
-/// 権限 bypass 化、カスタム種類の対象パスの追加。範囲が狭まる変更（フォルダーの削除・除外の追加）は確認しない。
+/// 権限 bypass 化、カスタム種類の対象パスの追加、CHANGELOG が削除対象になる Web サイトの増加
+/// （`ops::added_site_removals`）。範囲が狭まる変更（フォルダーの削除・除外の追加）は確認しない。
 pub fn dangers(before: &Config, after: &Config) -> Vec<String> {
     let windows = cfg!(windows);
     let has = |list: &[String], path: &str| {
@@ -63,6 +64,9 @@ pub fn dangers(before: &Config, after: &Config) -> Vec<String> {
         && before.worker.permission != Permission::Bypass
     {
         out.push(crate::t!("ui.danger.bypass").into());
+    }
+    for path in crate::ops::added_site_removals(before, after) {
+        out.push(crate::t!("ui.danger.site_removal", path = path));
     }
     for (id, settings) in &after.kinds {
         if kinds::is_builtin_id(id) {

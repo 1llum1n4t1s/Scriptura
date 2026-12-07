@@ -4,7 +4,7 @@
 
 - 目印（その組があるときだけ読み、無い送信ではその組を元の値のまま保つ）: 行 `row`（無い種類は読まない）、`detail_field`（詳細設定）、`limits_field`、`allow_split_field`、`split_hint_field`。
 - 表の欄: `max_chars`・`max_bytes`・`timing_when`（旧 `when`）・`allow_split`・`split_hint_percent`（旧 `split_hint`）。CHANGELOG の表の欄はタイミングだけ。
-- 詳細設定の欄: `guidance`・`paths`（カスタム種類だけ）、`instructions`、`required_headings`、`language`、`create_if_missing`、`template_file`、`split_dir`（CHANGELOG 以外）、`timing_min_interval`、`timing_paths`。CHANGELOG だけ `cl_format`・`cl_release_tag`・`cl_on_release`・`cl_backfill`・`cl_backfill_max_releases`・`cl_backfill_max_commits`。詳細設定には、実際に効く値（読み取り専用）、テンプレートの中身の編集（`POST /templates/save`）、カスタム種類の削除（`POST /settings/documents/{id}/delete`）も置く。テンプレート保存と削除は別の form（`form=` 属性）で、表の未保存の変更は送らない。
+- 詳細設定の欄: `guidance`・`paths`（カスタム種類だけ）、`instructions`、`required_headings`、`language`、`create_if_missing`、`template_file`、`split_dir`（CHANGELOG 以外）、`timing_min_interval`、`timing_paths`。CHANGELOG だけ `cl_format`・`cl_release_tag`・`cl_on_release`・`cl_backfill`・`cl_backfill_max_releases`・`cl_backfill_max_commits`・`cl_skip_sites`（`skip_sites`。キー無し＝ON。OFF から ON は二段階確認）。詳細設定には、実際に効く値（読み取り専用）、テンプレートの中身の編集（`POST /templates/save`）、カスタム種類の削除（`POST /settings/documents/{id}/delete`）も置く。テンプレート保存と削除は別の form（`form=` 属性）で、表の未保存の変更は送らない。
 
 ## 追加行
 

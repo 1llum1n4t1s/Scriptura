@@ -360,8 +360,18 @@ fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value>
     // 上限と現在の大きさ、CHANGELOG の保守とリリース作業の併用。
     let mut over: Vec<String> = Vec::new();
     let mut push_changelog: Vec<String> = Vec::new();
+    // サイトの指定はフォルダーの一致だけを見るので、ブランチは実効の先頭を渡す。
+    let canonical = config.with_canonical_watch();
+    let branch = config
+        .watch
+        .effective_branches()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     for root in known {
-        if documents.contains(&Document::Changelog) {
+        if documents.contains(&Document::Changelog)
+            && !config::resolve(&canonical, root, &branch).changelog_site
+        {
             push_changelog.push(root.display().to_string());
         }
         for kind in crate::kinds::resolve_kinds(config, documents) {

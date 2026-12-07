@@ -675,6 +675,7 @@ fn kind_json(v: &ops::KindView, detail: bool) -> Value {
         "name": k.document.name(),
         "builtin": k.document.is_builtin(),
         "enabled": v.enabled,
+        "site": v.site,
         "paths": v.files.iter().map(|f| json!({"path": f.path, "exists": f.exists})).collect::<Vec<_>>(),
         "createIfMissing": k.create_if_missing,
         "template": template,
@@ -886,7 +887,9 @@ fn render_docs(v: &Value) -> String {
         }
     )];
     let enabled = |k: &Value| {
-        if k["enabled"] == json!(true) {
+        if k["site"] == json!(true) {
+            crate::t!("cli.docs.site")
+        } else if k["enabled"] == json!(true) {
             crate::t!("cli.docs.enabled")
         } else {
             crate::t!("cli.docs.disabled")

@@ -1305,6 +1305,57 @@ pub async fn repos_branches(
     watch_change(state, form, "/repos/branches", WatchOp::Branches).await
 }
 
+/// Web サイトの指定・解除（詳細画面のボタン）。削除が起きる指定は `dangers` が二段階確認を挟む。
+async fn site_change(
+    state: AppState,
+    form: FormData,
+    action: &'static str,
+    site: bool,
+) -> Response {
+    let Some(path) = form.text("path") else {
+        return error_page(
+            &state,
+            StatusCode::BAD_REQUEST,
+            crate::t!("ui.error.watch_path"),
+            "/repos",
+        );
+    };
+    let back = view_href(&path);
+    let preview_path = path.clone();
+    let done_back = back.clone();
+    apply_change(
+        &state,
+        action,
+        &form,
+        &back,
+        Vec::new(),
+        move |c| {
+            ops::apply_site(c, &ops::site_path(&preview_path, site)?, site);
+            Ok(())
+        },
+        move |s, rev| {
+            let done = ops::set_site(&s.store, &path, site, Some(rev))?;
+            let msg = if done.changed { "saved" } else { "unchanged" };
+            Ok(format!("{done_back}&msg={msg}"))
+        },
+    )
+    .await
+}
+
+pub async fn repos_site_add(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    site_change(state, form, "/repos/site/add", true).await
+}
+
+pub async fn repos_site_remove(
+    State(state): State<AppState>,
+    Extension(form): Extension<FormData>,
+) -> Response {
+    site_change(state, form, "/repos/site/remove", false).await
+}
+
 /// 旧 `POST /repos/{enable,enrollment,pause,resume,documents,disable}`。リポジトリの登録は廃止したので、
 /// 古い画面からの送信は何も変えず断る。
 pub async fn repos_stale(State(state): State<AppState>) -> Response {
@@ -1345,6 +1396,7 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
                         id: k.kind.id().to_string(),
                         name: k.kind.document.name().to_string(),
                         enabled: k.enabled,
+                        site: k.site,
                         files: k
                             .files
                             .iter()
@@ -1417,6 +1469,12 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
             cur.revision.to_string(),
             cur.broken.clone(),
             RepoPageData {
+                // 指定の一覧にあるか（外す操作が設定を変えるか）。効いているかは種類の `site`。
+                site_listed: {
+                    let mut without = cur.config.clone();
+                    ops::apply_site(&mut without, &entry.0, false);
+                    without != cur.config
+                },
                 effective_branches: cur.config.watch.effective_branches().join(", "),
                 excluded_by: if row.excluded {
                     ops::excluded_by_parent(&cur.config.watch, &entry.0).unwrap_or_default()
@@ -1466,6 +1524,7 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
         repo: d.row,
         effective_branches: d.effective_branches,
         excluded_by: d.excluded_by,
+        site_listed: d.site_listed,
         kinds: d.kinds,
         kinds_error: d.kinds_error,
         internal_open: d.cursors.iter().any(|c| !c.error.is_empty())
@@ -1486,6 +1545,7 @@ struct RepoPageData {
     effective_branches: String,
     /// 親フォルダーの除外で対象外になっているときの、その除外のパス（無ければ空）。
     excluded_by: String,
+    site_listed: bool,
     runs_href: String,
     row: RepoRow,
     kinds: Vec<KindStatus>,
@@ -2268,6 +2328,17 @@ fn kind_form(id: &str, s: &KindSettings) -> KindForm {
         ),
         cl_backfill_max_releases: num_text(cl.backfill_max_releases),
         cl_backfill_max_commits: num_text(cl.backfill_max_commits),
+        cl_skip_sites: value_choices(
+            if cl.skip_sites.unwrap_or(true) {
+                "true"
+            } else {
+                "false"
+            },
+            &[
+                ("true", crate::t!("ui.kind.skip_sites_on")),
+                ("false", crate::t!("ui.kind.skip_sites_off")),
+            ],
+        ),
         ph_none: crate::t!("ui.kind.ph.none").to_string(),
         ph_split_dir: crate::t!("ui.kind.ph.split_dir", value = kinds::default_split_dir(id)),
         ph_min_interval: crate::t!(
@@ -2507,6 +2578,17 @@ fn parse_kind_form(form: &FormData, id: &str, prefix: &str) -> Result<KindSettin
                 &key("cl_backfill_max_commits"),
                 crate::t!("ui.kind.backfill_commits"),
             )?,
+            skip_sites: unless_default(
+                parse_choice(
+                    form,
+                    &key("cl_skip_sites"),
+                    crate::t!("ui.kind.cl_skip_sites"),
+                    &[("true", true), ("false", false)],
+                )?,
+                true,
+            ),
+            // 一覧に欄が無い（指定はリポジトリの詳細で行う）ので、`inherit_kind_fields` が戻す。
+            sites: Vec::new(),
         };
         s.changelog = (cl != ChangelogSettings::default()).then_some(cl);
     }
@@ -2539,6 +2621,11 @@ fn inherit_kind_fields(s: &mut KindSettings, old: &KindSettings, groups: KindGro
         if s.template.is_none() {
             let prefix = format!("{}/", kinds::TEMPLATES_DIR);
             s.template = template.clone().filter(|t| !t.starts_with(&prefix));
+        }
+        if let Some(old) = changelog
+            && !old.sites.is_empty()
+        {
+            s.changelog.get_or_insert_default().sites = old.sites.clone();
         }
     } else {
         s.paths = paths.clone();

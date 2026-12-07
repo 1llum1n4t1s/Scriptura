@@ -416,6 +416,8 @@ pub struct KindStatus {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    /// CHANGELOG だけ: Web サイトの指定で作らず、追跡済みなら削除する。
+    pub site: bool,
     pub files: Vec<String>,
     pub template: String,
     pub last_done: String,
@@ -447,6 +449,8 @@ pub struct RepoPage {
     pub effective_branches: String,
     /// 親フォルダーの除外で対象外のとき、その除外のパス（再開では外せない。無ければ空）。
     pub excluded_by: String,
+    /// Web サイトの指定の一覧にある。
+    pub site_listed: bool,
     pub kinds: Vec<KindStatus>,
     pub kinds_error: String,
     pub cursors: Vec<CursorRow>,
@@ -619,6 +623,7 @@ pub struct KindForm {
     pub cl_backfill: Vec<Choice>,
     pub cl_backfill_max_releases: String,
     pub cl_backfill_max_commits: String,
+    pub cl_skip_sites: Vec<Choice>,
     /// 空欄（既定に従う）の入力欄に出す既定値の説明（値は入れない）。
     pub ph_none: String,
     pub ph_split_dir: String,
