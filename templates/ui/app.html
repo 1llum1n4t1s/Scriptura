@@ -1,6 +1,7 @@
 {% extends "ui/base.html" %}
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.title.app") }}</h1></div>
+{% include "ui/page_lead.html" %}
 <section class="panel" id="updates" data-updates data-confirm="{{ crate::locale::tr("ui.updates.confirm") }}" data-confirm-title="{{ crate::locale::tr("ui.confirm.title") }}" data-confirm-cancel="{{ crate::locale::tr("ui.confirm.cancel") }}" data-confirm-ok="{{ crate::locale::tr("ui.updates.install") }}" data-msg-checking="{{ crate::locale::tr("ui.updates.checking") }}" data-msg-installing="{{ crate::locale::tr("ui.updates.installing") }}" data-msg-waiting="{{ crate::locale::tr("ui.updates.waiting") }}" data-msg-done="{{ crate::locale::tr("ui.updates.done_reopen") }}" data-msg-failed="{{ crate::locale::tr("ui.updates.request_failed") }}">
   <h2>{{ crate::locale::tr("ui.updates.title") }}</h2>
   {% if updates.managed %}

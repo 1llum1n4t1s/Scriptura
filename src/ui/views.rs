@@ -26,13 +26,28 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// 設定系の画面（文書・保守の実行・アプリ・設定の変更履歴・診断）か。ヘッダーの「設定」の強調と、サブナビの表示に使う。
-    pub fn in_settings(&self) -> bool {
-        matches!(
-            self.nav,
-            "documents" | "worker" | "app" | "settings_history" | "doctor"
-        )
+    /// 見出しの直後に出す「ここでできること」の 1 行（左レールの行き先と同じ名前の画面だけ。エラー・確認・完了は無し）。
+    pub fn lead(&self) -> Option<&'static str> {
+        Some(match self.nav {
+            "overview" => crate::t!("ui.lead.overview"),
+            "repos" => crate::t!("ui.lead.repos"),
+            "history" => crate::t!("ui.lead.history"),
+            "watch" => crate::t!("ui.lead.watch"),
+            "documents" => crate::t!("ui.lead.documents"),
+            "worker" => crate::t!("ui.lead.worker"),
+            "app" => crate::t!("ui.lead.app"),
+            "doctor" => crate::t!("ui.lead.doctor"),
+            "settings_history" => crate::t!("ui.lead.settings_history"),
+            _ => return None,
+        })
     }
+}
+
+/// ホームの「次にやること」の 1 件。
+#[derive(Clone, Debug)]
+pub struct NextAction {
+    pub label: String,
+    pub href: String,
 }
 
 /// 資格情報らしい部分を伏せる。エンジン・git 由来の自由文（処理済み位置のエラー・publication・
@@ -129,6 +144,24 @@ pub fn language_choices() -> Vec<Choice> {
     out
 }
 
+/// テーマの明示選択（`<html data-theme>` に使う。None は属性を出さずブラウザーの設定に従う）。
+pub fn theme() -> Option<&'static str> {
+    super::locale::current_theme().map(super::locale::Theme::tag)
+}
+
+/// レールのテーマ切り替えボタン（値・名前・選択中か）。
+pub fn theme_choices() -> Vec<Choice> {
+    let current = theme().unwrap_or("auto");
+    [
+        ("auto", crate::t!("ui.theme.auto")),
+        ("light", crate::t!("ui.theme.light")),
+        ("dark", crate::t!("ui.theme.dark")),
+    ]
+    .into_iter()
+    .map(|(value, label)| Choice::new(value, label, value == current))
+    .collect()
+}
+
 /// 現在の表示言語のタグ（`<html lang>` に使う）。
 pub fn lang() -> &'static str {
     crate::locale::current().tag()
@@ -172,6 +205,20 @@ pub struct DiffLine {
 pub struct BarePage<'a> {
     pub title: &'a str,
     pub message: &'a str,
+}
+
+/// 文言の `` `…` `` をコード片として分ける（`(コードか, 文字列)` の並び。閉じていない `` ` `` はそのまま文字にする）。
+pub fn code_spans(message: &str) -> Vec<(bool, String)> {
+    let parts: Vec<&str> = message.split('`').collect();
+    if parts.len().is_multiple_of(2) {
+        return vec![(false, message.to_string())];
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(i, p)| (i % 2 == 1, p.to_string()))
+        .collect()
 }
 
 /// 拒否ページの HTML（描画に失敗したら固定の短い文字列）。
@@ -279,6 +326,8 @@ pub struct OverviewPage {
     pub recent_runs: Vec<RunView>,
     /// 「実行中」パネル（ページを開いた時点の状態）。
     pub activity: ActivityView,
+    /// 「次にやること」（既存のデータだけから作る。無ければ空）。
+    pub next: Vec<NextAction>,
 }
 
 /// 「実行中」の保守 1 件の表示用の行（コマンド行・ヘッド・リモートなどは持たない）。
@@ -395,9 +444,10 @@ pub struct UpdateResultPage {
     pub message: String,
 }
 
+/// 監視の範囲: 監視フォルダー・除外・対象ブランチ・Web サイトの指定。
 #[derive(Template)]
-#[template(path = "ui/repos.html")]
-pub struct ReposPage {
+#[template(path = "ui/watch.html")]
+pub struct WatchPage {
     pub layout: Layout,
     pub revision: String,
     /// 監視フォルダー・除外（絶対パス）。
@@ -406,6 +456,15 @@ pub struct ReposPage {
     /// 対象ブランチの入力欄の値（設定ファイル上の値。空は既定）と、実効の対象ブランチ。
     pub branches: String,
     pub effective_branches: String,
+    /// Web サイトとして指定したリポジトリのルート（`sites`）。
+    pub sites: Vec<String>,
+}
+
+/// リポジトリ: 状態 DB にある既知のリポジトリの一覧だけ（範囲の編集は「監視の範囲」）。
+#[derive(Template)]
+#[template(path = "ui/repos.html")]
+pub struct ReposPage {
+    pub layout: Layout,
     /// 状態 DB にあり、監視範囲内のリポジトリ。
     pub repos: Vec<RepoRow>,
 }
@@ -491,6 +550,8 @@ pub struct RunsPage {
     pub rows: Vec<RunView>,
     /// 絞り込みの選択肢（先頭は「すべて」）。
     pub repos: Vec<Choice>,
+    /// 「要対応だけ」に絞っているか。
+    pub attention: bool,
     /// 古い方へのリンク（無ければ最後のページ）。
     pub next_href: Option<String>,
 }

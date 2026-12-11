@@ -1,0 +1,76 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<div class="heading"><h1>{{ crate::locale::tr("ui.nav.watch") }}</h1></div>
+{% include "ui/page_lead.html" %}
+<section class="panel" id="watch-folders">
+  <h2>{{ crate::locale::tr("ui.repos.folders_heading") }} <span class="count">{{ folders.len() }}</span></h2>
+  <p class="note">{{ crate::locale::tr("ui.repos.folders_note") }}</p>
+  <p class="notice status-warn">{{ crate::locale::tr("ui.repos.folders_cost") }}</p>
+  {% if folders.is_empty() %}<p class="notice status-warn">{{ crate::locale::tr("ui.repos.folders_none") }}</p>{% else %}
+  <ul class="repo-list">
+  {% for f in folders %}<li>
+    <div class="repo-name"><code>{{ f.path }}</code>{% if f.missing %} <span class="badge status-warn">{{ crate::locale::tr("ui.repos.folder_missing") }}</span>{% endif %}</div>
+    <form method="post" action="/repos/watch/remove" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ f.path }}"><button class="small destructive" type="submit">{{ crate::locale::tr("ui.repos.folder_remove") }}</button></form>
+  </li>
+  {% endfor %}
+  </ul>
+  <p class="note"><a href="/settings/history">{{ crate::locale::tr("ui.repos.folders_undo") }}</a></p>
+  {% endif %}
+  <form method="post" action="/repos/watch/add" class="stack">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <label>{{ crate::locale::tr("ui.repos.folder_label") }}<input name="path" required placeholder="D:\Dev"></label>
+    <p class="note">{{ crate::locale::tr("ui.repos.folder_note") }}</p>
+    <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.repos.folder_add") }}</button></div>
+  </form>
+</section>
+<section class="panel" id="watch-exclude">
+  <h2>{{ crate::locale::tr("ui.repos.exclude_heading") }} <span class="count">{{ exclude.len() }}</span></h2>
+  <p class="note">{{ crate::locale::tr("ui.repos.exclude_note") }}</p>
+  {% if exclude.is_empty() %}<p class="note">{{ crate::locale::tr("ui.repos.exclude_none") }}</p>{% else %}
+  <ul class="repo-list">
+  {% for p in exclude %}<li>
+    <div class="repo-name"><code>{{ p }}</code></div>
+    <form method="post" action="/repos/exclude/remove" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ p }}"><button class="small" type="submit">{{ crate::locale::tr("ui.repos.exclude_remove") }}</button></form>
+  </li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <form method="post" action="/repos/exclude/add" class="stack">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <label>{{ crate::locale::tr("ui.repos.exclude_label") }}<input name="path" required placeholder="D:\Dev\Scratch"></label>
+    <div class="actions"><button type="submit">{{ crate::locale::tr("ui.repos.exclude_add") }}</button></div>
+  </form>
+</section>
+<section class="panel" id="watch-branches">
+  <h2>{{ crate::locale::tr("ui.repos.branches_heading") }}</h2>
+  <form method="post" action="/repos/branches" class="stack">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <label>{{ crate::locale::tr("ui.repos.branches_label") }}<input name="branches" value="{{ branches }}" placeholder="{{ effective_branches }}"></label>
+    <p class="note">{{ crate::locale::tr("ui.repos.branches_note") }}</p>
+    <div class="actions"><button type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
+  </form>
+</section>
+<section class="panel" id="watch-sites">
+  <h2>{{ crate::locale::tr("ui.watch.sites_heading") }} <span class="count">{{ sites.len() }}</span></h2>
+  <p class="note">{{ crate::locale::tr("ui.watch.sites_note") }}</p>
+  {% if sites.is_empty() %}<p class="note">{{ crate::locale::tr("ui.watch.sites_none") }}</p>{% else %}
+  <ul class="repo-list">
+  {% for s in sites %}<li>
+    <div class="repo-name"><code>{{ s }}</code></div>
+    <form method="post" action="/repos/site/remove" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="path" value="{{ s }}"><input type="hidden" name="from" value="watch"><button class="small" type="submit">{{ crate::locale::tr("ui.repo.site_remove") }}</button></form>
+  </li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <form method="post" action="/repos/site/add" class="stack">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <input type="hidden" name="from" value="watch">
+    <label>{{ crate::locale::tr("ui.watch.site_label") }}<input name="path" required placeholder="D:\Dev\my-site"></label>
+    <div class="actions"><button type="submit">{{ crate::locale::tr("ui.watch.site_add") }}</button></div>
+  </form>
+</section>
+{% endblock %}

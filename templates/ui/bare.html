@@ -1,3 +1,3 @@
 <!doctype html>
-<html lang="{{ crate::ui::views::lang() }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }} - Scriptura</title><link rel="icon" type="image/png" href="/assets/icon.png"><link rel="stylesheet" href="/assets/app.css"></head>
-<body><main class="error-page"><h1>{{ title }}</h1><p>{{ message }}</p></main></body></html>
+<html lang="{{ crate::ui::views::lang() }}"{% if let Some(t) = crate::ui::views::theme() %} data-theme="{{ t }}"{% endif %}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }} - Scriptura</title><link rel="icon" type="image/png" href="/assets/icon.png"><link rel="stylesheet" href="/assets/app.css"></head>
+<body><main class="error-page bare-page"><p class="bare-brand"><img src="/assets/icon.png" alt="" width="28" height="28">Scriptura</p><h1>{{ title }}</h1><p class="notice status-warn">{% for (code, text) in crate::ui::views::code_spans(message) %}{% if code %}<code>{{ text }}</code>{% else %}{{ text }}{% endif %}{% endfor %}</p></main></body></html>

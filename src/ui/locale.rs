@@ -5,6 +5,8 @@
 // （テンプレート・ハンドラ・ops/エンジン由来の文言が同じ言語になる）。spawn_blocking へ渡す処理は
 // task-local が引き継がれないので、ハンドラ側で `crate::locale::scoped` を使って同じ言語を渡す。
 //
+// テーマ（ライト・ダーク）の明示選択も同じ形で Cookie `scriptura-theme-<port>` と `POST /theme` に持つ。
+//
 // 言語の選択欄は `POST /language`（他の POST と同じく guard が Host・Origin・Cookie・CSRF を検査する）。
 // 閲覧（GET）では Cookie を書かない（GET は副作用なしの契約）。
 use axum::{
@@ -140,8 +142,12 @@ pub(crate) fn scoped_page<R>(page: Option<String>, f: impl FnOnce() -> R) -> R {
 /// 表示言語のミドルウェア。guard より外側に置き、拒否ページ（401・403）も同じ言語にする。
 pub async fn localize(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let detected = detect(req.headers(), state.port());
+    let theme = detect_theme(req.headers(), state.port());
     let page = page_of(&req);
-    let fut = PAGE.scope(page, CURRENT.scope(detected, next.run(req)));
+    let fut = THEME.scope(
+        theme,
+        PAGE.scope(page, CURRENT.scope(detected, next.run(req))),
+    );
     locale::scope_request(detected.language, fut).await
 }
 
@@ -167,6 +173,94 @@ pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
             Some(language) => format!(
                 "{name}={}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict",
                 language.tag()
+            ),
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, back)]).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// テーマの明示選択を保存する Cookie の名前の接頭辞（言語と同じくポートで分ける）。
+const THEME_PREFIX: &str = "scriptura-theme-";
+
+/// 画面のテーマの明示選択。Cookie が無ければ None（ブラウザーの設定に従う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+impl Theme {
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    /// `<html data-theme>` と Cookie に書く値。
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+tokio::task_local! {
+    /// 要求 1 件のテーマの明示選択。
+    static THEME: Option<Theme>;
+}
+
+/// 現在の要求のテーマの明示選択（要求の外では None）。
+pub fn current_theme() -> Option<Theme> {
+    THEME.try_with(|t| *t).ok().flatten()
+}
+
+/// spawn_blocking など task-local が引き継がれない処理へ、同じテーマを渡す。
+pub(crate) fn scoped_theme<R>(theme: Option<Theme>, f: impl FnOnce() -> R) -> R {
+    THEME.sync_scope(theme, f)
+}
+
+/// 要求ヘッダーの Cookie からテーマの明示選択を読む。
+pub fn detect_theme(headers: &HeaderMap, port: u16) -> Option<Theme> {
+    let name = format!("{THEME_PREFIX}{port}");
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(n, _)| *n == name)
+        .find_map(|(_, value)| Theme::from_tag(value.trim()))
+}
+
+/// `POST /theme`。テーマの明示選択を Cookie に保存して、元の画面へ戻す。`theme` は `light`・`dark`・
+/// `auto`（Cookie を消してブラウザーの設定へ戻す）。戻り先の扱いは `POST /language` と同じ。
+pub async fn choose_theme(State(state): State<AppState>, req: Request) -> Response {
+    let form = req
+        .extensions()
+        .get::<FormData>()
+        .cloned()
+        .unwrap_or_default();
+    let back = form
+        .get("back")
+        .and_then(safe_back)
+        .unwrap_or("/")
+        .to_string();
+    let name = format!("{THEME_PREFIX}{}", state.port());
+    let cookie = match form.get("theme") {
+        Some("auto") => format!("{name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+        Some(tag) => match Theme::from_tag(tag) {
+            Some(theme) => format!(
+                "{name}={}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict",
+                theme.tag()
             ),
             None => return StatusCode::BAD_REQUEST.into_response(),
         },

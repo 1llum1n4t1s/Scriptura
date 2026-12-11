@@ -1,0 +1,24 @@
+---
+version: 1
+slug: "assets-ui-app-css"
+primary_target: "assets/ui/app.css"
+related_targets: ["templates/ui/base.html"]
+---
+
+# Surface brief: 管理画面（全画面）
+
+Mode: Operate。構造は「左レールに全行き先を常時表示」で確定（見る: ホーム・リポジトリ・保守履歴 / 設定: 監視の範囲・文書・保守の実行・アプリと更新 / 点検: 診断・設定の変更履歴 / 最下部: 表示言語・終了）。
+
+## Direction contract
+
+THESIS: 黒漆の面に、金粉の細線が「今ここ」と「実行中」の 2 か所だけを示す。定番の白カードと青ボタンの管理画面を拒む。
+
+OWN-WORLD: ダークは黒漆（地 #15110e・面 #1d1814・文字 #efe6d3・罫線 #35291f）、ライトは和紙の白と墨。金 #b8935a は現在地と実行中だけ。失敗は朱 #a63a2c。見出しは明朝のシステム書体、本文と表は和文サンセリフ。角丸 2px 以下、影・光彩・ぼかしなし。区切りは細い罫線だけ。表の列位置は言語が変わっても固定する。
+
+STORY: 利用者は、どこで何ができるかを左レールで即座に知り、ホームで要対応と実行中を一目で読み、次にやることへ迷わず進む。
+
+FIRST VIEWPORT: 左 264px の黒漆のレール（名前＋1 行説明、現在地は左端の金の細線）。本文は明朝の見出し、失敗の帯、実行中パネル（上辺に金粉の線）、最近の保守の表と「次にやること」の 2 カラム。主ボタンは文字色の反転。
+
+FORM: 抽選の割り当て（候補 7 番）。seed:67faab1f99fc766e
+
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance

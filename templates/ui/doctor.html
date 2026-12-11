@@ -1,6 +1,7 @@
 {% extends "ui/base.html" %}
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.nav.doctor") }}</h1></div>
+{% include "ui/page_lead.html" %}
 <p class="notice {{ overall }}">{% if ok %}{{ crate::locale::tr("ui.doctor.ok") }}{% else %}{{ crate::locale::tr("ui.doctor.failed") }}{% endif %}</p>
 {% if !problems.is_empty() %}
 <section class="panel">

@@ -1,6 +1,7 @@
 {% extends "ui/base.html" %}
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.nav.documents") }}</h1></div>
+{% include "ui/page_lead.html" %}
 <nav class="tabs" aria-label="{{ crate::locale::tr("ui.nav.documents") }}">
   <a href="{{ common_url }}" aria-current="{% if kinds_tab %}false{% else %}page{% endif %}">{{ crate::locale::tr("ui.documents.common_heading") }}</a>
   <a href="{{ kinds_url }}" aria-current="{% if kinds_tab %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.documents.kinds_heading") }}</a>
@@ -90,7 +91,7 @@
       </tbody>
     </table></div>
     <p class="note">{{ crate::locale::tr("ui.kinds.note") }}</p>
-    <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
+    <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.kinds.save_table") }}</button></div>
   </form>
   {% for k in kinds %}{% if let Some(t) = k.editor %}{% if t.problem.is_empty() %}
   <form method="post" action="/templates/save" id="kind-template_{{ k.id }}">

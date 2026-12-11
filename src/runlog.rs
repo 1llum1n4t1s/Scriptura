@@ -201,6 +201,20 @@ pub fn load_from(
     before: Option<i64>,
     limit: usize,
 ) -> Result<Page, String> {
+    load_filtered_from(db, repo, before, limit, false)
+}
+
+/// 要対応（失敗・保留・却下・不明）の結果。保守履歴の「要対応だけ」の絞り込みに使う。
+pub const ATTENTION_OUTCOMES: [&str; 4] = ["failed", "held", "rejected", "unknown"];
+
+/// `load_from` に「要対応だけ」の絞り込みを足したもの。
+pub fn load_filtered_from(
+    db: &Connection,
+    repo: Option<&str>,
+    before: Option<i64>,
+    limit: usize,
+    attention_only: bool,
+) -> Result<Page, String> {
     let exists: i64 = db
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='maintenance_runs'",
@@ -213,11 +227,20 @@ pub fn load_from(
     }
     let mut stmt = db
         .prepare(
-            "SELECT id, repo_root, started_at, finished_at, attempts, origin, base_commit, target_commit, outcome, result_commit, detail, message FROM maintenance_runs WHERE (?1 IS NULL OR repo_root=?1) AND (?2 IS NULL OR id<?2) ORDER BY id DESC LIMIT ?3",
+            "SELECT id, repo_root, started_at, finished_at, attempts, origin, base_commit, target_commit, outcome, result_commit, detail, message FROM maintenance_runs WHERE (?1 IS NULL OR repo_root=?1) AND (?2 IS NULL OR id<?2) AND (?4 = 0 OR outcome IN (?5, ?6, ?7, ?8)) ORDER BY id DESC LIMIT ?3",
         )
         .map_err(err)?;
     let mut rows = stmt
-        .query_map(params![repo, before, limit as i64 + 1], |r| {
+        .query_map(params![
+            repo,
+            before,
+            limit as i64 + 1,
+            i64::from(attention_only),
+            ATTENTION_OUTCOMES[0],
+            ATTENTION_OUTCOMES[1],
+            ATTENTION_OUTCOMES[2],
+            ATTENTION_OUTCOMES[3]
+        ], |r| {
             let detail: String = r.get(10)?;
             Ok(Row {
                 id: r.get(0)?,
@@ -251,12 +274,22 @@ pub fn load_from(
 /// 表示用: 状態 DB を読み取り専用で開いて読む。DB・表が無い、読めないときは空
 /// （状態フォルダー・DB・ロックを作らない）。
 pub fn load(repo: Option<&str>, before: Option<i64>, limit: usize) -> Page {
+    load_filtered(repo, before, limit, false)
+}
+
+/// `load` に「要対応だけ」の絞り込みを足したもの（DB が無い・読めないときは空）。
+pub fn load_filtered(
+    repo: Option<&str>,
+    before: Option<i64>,
+    limit: usize,
+    attention_only: bool,
+) -> Page {
     let path = crate::maintenance::state_db_path();
     if !path.is_file() {
         return Page::default();
     }
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .ok()
-        .and_then(|db| load_from(&db, repo, before, limit).ok())
+        .and_then(|db| load_filtered_from(&db, repo, before, limit, attention_only).ok())
         .unwrap_or_default()
 }

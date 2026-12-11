@@ -451,6 +451,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(handlers::overview))
         .route("/activity", get(handlers::activity))
         .route("/repos", get(handlers::repos))
+        .route("/watch", get(handlers::watch))
         .route("/repos/watch/add", post(handlers::repos_watch_add))
         .route("/repos/watch/remove", post(handlers::repos_watch_remove))
         .route("/repos/exclude/add", post(handlers::repos_exclude_add))
@@ -507,6 +508,7 @@ pub fn router(state: AppState) -> Router {
         .route("/updates/settings", post(handlers::update_settings))
         .route("/shutdown", post(handlers::shutdown))
         .route("/language", post(locale::choose))
+        .route("/theme", post(locale::choose_theme))
         .fallback(handlers::not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         // 表示言語は保護より外側で決める（拒否ページも同じ言語にする）。

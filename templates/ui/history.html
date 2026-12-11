@@ -1,6 +1,7 @@
 {% extends "ui/base.html" %}
 {% block content %}
 <div class="heading"><h1>{{ crate::locale::tr("ui.title.history") }}</h1></div>
+{% include "ui/page_lead.html" %}
 <section class="panel">
   {% if !error.is_empty() %}<p class="notice status-fail">{{ error }}</p>{% endif %}
   {% if rows.is_empty() %}<p class="note">{{ crate::locale::tr("ui.history.none") }}</p>{% else %}

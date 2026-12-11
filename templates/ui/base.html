@@ -1,26 +1,47 @@
 <!doctype html>
-<html lang="{{ crate::ui::views::lang() }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="same-origin">{% block head %}{% endblock %}<title>{{ layout.title }} - Scriptura</title><link rel="icon" type="image/png" href="/assets/icon.png"><link rel="stylesheet" href="/assets/app.css"><script src="/assets/app.js"></script></head>
+<html lang="{{ crate::ui::views::lang() }}"{% if let Some(t) = crate::ui::views::theme() %} data-theme="{{ t }}"{% endif %}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="same-origin">{% block head %}{% endblock %}<title>{{ layout.title }} - Scriptura</title><link rel="icon" type="image/png" href="/assets/icon.png"><link rel="stylesheet" href="/assets/app.css"><script src="/assets/app.js"></script></head>
 <body data-unit-chars="{{ crate::locale::tr("ui.js.chars") }}" data-unit-bytes="{{ crate::locale::tr("ui.js.bytes") }}">
 <a class="skip" href="#main">{{ crate::locale::tr("ui.base.skip") }}</a>
-<header class="topbar">
+<div class="shell">
+<div class="rail-col">
+<nav class="rail" aria-label="{{ crate::locale::tr("ui.base.nav_label") }}">
   <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">Scriptura<span>{{ crate::locale::tr("ui.base.brand") }}</span></a>
-  <nav aria-label="{{ crate::locale::tr("ui.base.nav_label") }}">
-    <a href="/" aria-current="{% if layout.nav == "overview" %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.overview") }}</a>
-    <a href="/repos" aria-current="{% if layout.nav == "repos" %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.repos") }}</a>
-    <a href="/history" aria-current="{% if layout.nav == "history" %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.runs") }}</a>
-    <a href="/settings/documents" aria-current="{% if layout.in_settings() %}page{% else %}false{% endif %}">{{ crate::locale::tr("ui.nav.settings") }}</a>
-  </nav>
-  {% if !layout.resident %}<form method="post" action="/shutdown" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="small" type="submit">{{ crate::locale::tr("ui.base.exit") }}</button></form>{% endif %}
-</header>
+  <div class="rail-group">
+    <p class="rail-heading">{{ crate::locale::tr("ui.rail.view") }}</p>
+    <ul class="rail-list">
+      <li><a href="/" aria-current="{% if layout.nav == "overview" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.overview") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.overview") }}</span></a></li>
+      <li><a href="/repos" aria-current="{% if layout.nav == "repos" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.repos") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.repos") }}</span></a></li>
+      <li><a href="/history" aria-current="{% if layout.nav == "history" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.runs") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.history") }}</span></a></li>
+    </ul>
+  </div>
+  <div class="rail-group">
+    <p class="rail-heading">{{ crate::locale::tr("ui.nav.settings") }}</p>
+    <ul class="rail-list">
+      <li><a href="/watch" aria-current="{% if layout.nav == "watch" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.watch") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.watch") }}</span></a></li>
+      <li><a href="/settings/documents" aria-current="{% if layout.nav == "documents" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.documents") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.documents") }}</span></a></li>
+      <li><a href="/settings/worker" aria-current="{% if layout.nav == "worker" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.worker") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.worker") }}</span></a></li>
+      <li><a href="/settings/app" aria-current="{% if layout.nav == "app" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.app") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.app") }}</span></a></li>
+    </ul>
+  </div>
+  <div class="rail-group">
+    <p class="rail-heading">{{ crate::locale::tr("ui.rail.check") }}</p>
+    <ul class="rail-list">
+      <li><a href="/doctor" aria-current="{% if layout.nav == "doctor" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.doctor") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.doctor") }}</span></a></li>
+      <li><a href="/settings/history" aria-current="{% if layout.nav == "settings_history" %}page{% else %}false{% endif %}"><span class="rail-name">{{ crate::locale::tr("ui.nav.history") }}</span><span class="rail-desc">{{ crate::locale::tr("ui.rail.desc.settings_history") }}</span></a></li>
+    </ul>
+  </div>
+</nav>
+  <footer class="rail-foot">
+    <form method="post" action="/theme" class="theme"><input type="hidden" name="csrf" value="{{ layout.csrf }}">{% if let Some(back) = crate::ui::locale::current_page() %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<span class="theme-label" id="theme-label">{{ crate::locale::tr("ui.theme.label") }}</span><div class="theme-switch" role="group" aria-labelledby="theme-label">{% for c in crate::ui::views::theme_choices() %}<button class="small" type="submit" name="theme" value="{{ c.value }}" aria-pressed="{% if c.selected %}true{% else %}false{% endif %}">{{ c.label }}</button>{% endfor %}</div></form>
+    <form method="post" action="/language" class="inline language" data-language-selector><input type="hidden" name="csrf" value="{{ layout.csrf }}">{% if let Some(back) = crate::ui::locale::current_page() %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<label>{{ crate::locale::tr("ui.lang.label") }} <select name="language">{% for c in crate::ui::views::language_choices() %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label><button class="small" type="submit">{{ crate::locale::tr("ui.lang.apply") }}</button></form>
+    {% if !layout.resident %}<form method="post" action="/shutdown" class="inline"><input type="hidden" name="csrf" value="{{ layout.csrf }}"><button class="small" type="submit">{{ crate::locale::tr("ui.base.exit") }}</button></form>{% endif %}
+    <span class="rail-note">{% if layout.resident %}{{ crate::locale::tr("ui.base.footer_resident") }}{% else %}{{ crate::locale::tr("ui.base.footer") }}{% endif %}</span>
+  </footer>
+</div>
 <main id="main">
-{% if layout.in_settings() %}{% include "ui/settings_nav.html" %}
-{% endif %}
 {% if let Some(text) = layout.flash %}<p class="notice" role="status">{{ text }}</p>{% endif %}
 {% if let Some(reason) = layout.broken %}<p class="notice status-warn" role="alert">{{ crate::locale::tr1("ui.base.broken", "reason", reason) }}</p>{% endif %}
 {% block content %}{% endblock %}
 </main>
-<footer>
-  <span>{% if layout.resident %}{{ crate::locale::tr("ui.base.footer_resident") }}{% else %}{{ crate::locale::tr("ui.base.footer") }}{% endif %}</span>
-  <form method="post" action="/language" class="inline language" data-language-selector><input type="hidden" name="csrf" value="{{ layout.csrf }}">{% if let Some(back) = crate::ui::locale::current_page() %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<label>{{ crate::locale::tr("ui.lang.label") }} <select name="language">{% for c in crate::ui::views::language_choices() %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label><button class="small" type="submit">{{ crate::locale::tr("ui.lang.apply") }}</button></form>
-</footer>
+</div>
 </body></html>

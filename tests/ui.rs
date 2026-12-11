@@ -712,6 +712,7 @@ async fn get_pages_render_without_creating_state_or_config() {
     for path in [
         "/",
         "/repos",
+        "/watch",
         "/settings/documents",
         "/settings/documents?tab=kinds",
         "/settings/documents?tab=kinds&open=agents",
@@ -971,13 +972,14 @@ async fn widening_the_watch_range_always_confirms_and_saves_schema_4() {
     let fx = Fx::new().await;
     let folder = fx.base.to_string_lossy().into_owned();
     // 1 つも無いうちの一覧は案内を出し、登録の欄（有効化・取り込み方針）は無い。
-    let page = fx.get("/repos").await;
+    let page = fx.get("/watch").await;
     for gone in ["action=\"/repos/enable\"", "action=\"/repos/enrollment\""] {
         assert!(!page.body.contains(gone), "{gone}");
     }
-    for part in ["watch-folders", "watch-exclude", "watch-branches", "known-repos"] {
+    for part in ["watch-folders", "watch-exclude", "watch-branches", "watch-sites"] {
         assert!(page.body.contains(&format!("id=\"{part}\"")), "{part}");
     }
+    assert!(fx.get("/repos").await.body.contains("id=\"known-repos\""));
     // 書き方の違う同じフォルダー（".." を含む）でも、広がる操作は確認画面を挟み、確認前は書かない。
     let rev = fx.revision();
     let spelled = format!("{}/repo/..", folder.replace('\\', "/"));
@@ -995,7 +997,7 @@ async fn widening_the_watch_range_always_confirms_and_saves_schema_4() {
         .post_exact("/repos/watch/add", &hidden_fields(&first.body))
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/repos?msg=saved");
+    assert_eq!(r.location(), "/watch?msg=saved");
     let c = fx.config();
     assert_eq!(c.schema, 4);
     assert_eq!(c.watch.folders.len(), 1);
@@ -1009,7 +1011,7 @@ async fn widening_the_watch_range_always_confirms_and_saves_schema_4() {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(r.location(), "/repos?msg=unchanged");
+    assert_eq!(r.location(), "/watch?msg=unchanged");
     // 絶対パスでない・空の入力は 400（書かない）。
     for bad in ["relative/dir", "  "] {
         let rev = fx.revision();
@@ -1022,7 +1024,7 @@ async fn widening_the_watch_range_always_confirms_and_saves_schema_4() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
     }
     // 画面には追加したフォルダーが出る。
-    assert!(fx.get("/repos").await.body.contains("action=\"/repos/watch/remove\""));
+    assert!(fx.get("/watch").await.body.contains("action=\"/repos/watch/remove\""));
     // 変更履歴は ops 経由の保存なので、初回作成では退避なし。
     assert!(
         fx.get("/settings/history")
@@ -1260,6 +1262,9 @@ async fn run_now_always_confirms_and_runs_as_a_background_job() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!body.contains("実行中です"), "{body}");
+    // 実行状況の画面は、レールの「保守履歴」を強調する（強調は 1 つだけ）。
+    assert!(body.contains(r#"href="/history" aria-current="page""#), "{body}");
+    assert_rail(&job, &body, Some("/history"));
     // 実行状況は、全体の再読み込み（meta refresh）ではなく断片の差し替えで更新する。完了後は段階を描く。
     assert!(
         body.contains("data-job=") && !body.contains(r#"http-equiv="refresh""#),
@@ -1847,12 +1852,16 @@ async fn old_kind_screens_redirect_and_old_posts_are_refused() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_range_lives_on_repos_and_is_saved_apart_from_documents() {
+async fn watch_range_lives_on_watch_and_is_saved_apart_from_documents() {
     let fx = Fx::new().await;
-    // 監視の範囲は「リポジトリ」画面にあり、文書の画面には無い。
-    let page = fx.get("/repos").await;
-    for form in ["watch/add", "exclude/add", "branches"] {
+    // 監視の範囲は「監視の範囲」画面にあり、リポジトリ・文書の画面には無い。
+    let page = fx.get("/watch").await;
+    for form in ["watch/add", "exclude/add", "branches", "site/add"] {
         assert!(page.body.contains(&format!("action=\"/repos/{form}\"")), "{form}");
+    }
+    let repos = fx.get("/repos").await;
+    for form in ["watch/add", "exclude/add", "branches", "site/add"] {
+        assert!(!repos.body.contains(&format!("action=\"/repos/{form}\"")), "{form}");
     }
     let docs = fx.get("/settings/documents").await;
     for gone in ["name=\"policy\"", "name=\"owners\"", "name=\"folders\""] {
@@ -1965,7 +1974,7 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     for (screen, action) in [
         ("/settings/documents?tab=common", "/settings/documents"),
         (KINDS_TAB, KINDS_ACTION),
-        ("/repos", "/repos/branches"),
+        ("/watch", "/repos/branches"),
     ] {
         let page = fx.get(screen).await;
         assert_eq!(page.status, StatusCode::OK, "{screen}");
@@ -2624,7 +2633,7 @@ async fn saving_defaults_without_a_config_file_records_no_overrides() {
     for (screen, action) in [
         ("/settings/documents?tab=common", "/settings/documents"),
         (KINDS_TAB, KINDS_ACTION),
-        ("/repos", "/repos/branches"),
+        ("/watch", "/repos/branches"),
     ] {
         let page = fx.get(screen).await;
         let r = fx.submit(&page.body, action).await;
@@ -2664,7 +2673,13 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     assert!(page.body.contains(r#"action="/settings/documents""#));
     assert!(!page.body.contains("既定で対象"));
     // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 上限 → 共通指示 → 除外。
-    let at = |needle: &str| page.body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    // 本文の中だけを見る（左レールの言語の選択欄 name="language" を数えない）。
+    let main = page.body.find("<main").unwrap();
+    let at = |needle: &str| {
+        main + page.body[main..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}"))
+    };
     let order = [
         r#"name="documents""#,
         r#"name="language""#,
@@ -2772,7 +2787,7 @@ async fn legacy_config_is_shown_as_converted_without_being_rewritten() {
     assert!(r.body.contains("停止した登録: 1 件"), "{}", r.body);
     assert!(r.body.contains("監視フォルダーを追加してください"), "{}", r.body);
     assert_eq!(fs::read_to_string(&fx.store.config_file).unwrap(), text);
-    for path in ["/repos", "/settings/documents", "/settings/app"] {
+    for path in ["/repos", "/watch", "/settings/documents", "/settings/app"] {
         assert_eq!(fx.get(path).await.status, StatusCode::OK, "{path}");
     }
     assert_eq!(fs::read_to_string(&fx.store.config_file).unwrap(), text);
@@ -2936,6 +2951,7 @@ async fn secrets_never_appear_in_pages() {
     for path in [
         "/",
         "/repos",
+        "/watch",
         detail.as_str(),
         "/settings/documents",
         "/settings/documents?tab=kinds",
@@ -3186,7 +3202,7 @@ async fn display_language_follows_cookie_then_accept_language_then_english() {
     };
     let en = body_of(fx.app.clone().oneshot(plain(None)).await.unwrap()).await;
     assert_eq!(lang_of(&en).as_deref(), Some("en"), "{en}");
-    assert!(en.contains("Overview"), "英語の画面");
+    assert!(en.contains("Home"), "英語の画面");
     // Accept-Language（q 値つき）の最良一致。
     let fr = body_of(
         fx.app
@@ -3290,6 +3306,83 @@ async fn display_language_follows_cookie_then_accept_language_then_english() {
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
 }
 
+// 画面のテーマ: 既定は自動（ブラウザーの設定）。POST /theme（CSRF 必須）で明示の選択を Cookie に保存し、
+// `<html data-theme>` で描く。切り替えはレールのボタン（現在の選択は aria-pressed）。
+#[tokio::test]
+async fn theme_follows_explicit_choice_cookie() {
+    let fx = Fx::new().await;
+    let auto = fx.get("/").await;
+    assert!(!auto.body.contains("data-theme="), "{}", auto.body);
+    assert!(auto.body.contains("action=\"/theme\""), "{}", auto.body);
+    for value in ["auto", "light", "dark"] {
+        assert!(
+            auto.body.contains(&format!("name=\"theme\" value=\"{value}\"")),
+            "{value}"
+        );
+    }
+    assert!(
+        auto.body.contains(r#"name="theme" value="auto" aria-pressed="true""#),
+        "{}",
+        auto.body
+    );
+    let bad = fx
+        .post_exact("/theme", &[("theme".into(), "dark".into())])
+        .await;
+    assert_eq!(bad.status, StatusCode::FORBIDDEN);
+    let set = fx
+        .post("/theme", &[("theme", "dark"), ("back", "/watch")])
+        .await;
+    assert_eq!(set.status, StatusCode::SEE_OTHER);
+    assert_eq!(set.location(), "/watch");
+    let cookie = set
+        .headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        cookie.starts_with("scriptura-theme-7468=dark;") && cookie.contains("SameSite=Strict"),
+        "{cookie}"
+    );
+    assert_eq!(
+        fx.post("/theme", &[("theme", "dark"), ("back", "//evil.example")])
+            .await
+            .location(),
+        "/"
+    );
+    for (value, attr) in [("dark", "data-theme=\"dark\""), ("light", "data-theme=\"light\"")] {
+        let mut req = get("/");
+        req.headers_mut().insert(
+            header::COOKIE,
+            format!("{}; scriptura-theme-7468={value}", fx.cookie)
+                .parse()
+                .unwrap(),
+        );
+        let body = fx.raw(req).await.body;
+        assert!(body.contains(attr), "{body}");
+        assert!(
+            body.contains(&format!(r#"name="theme" value="{value}" aria-pressed="true""#)),
+            "{body}"
+        );
+    }
+    // 未対応の値は拒否し、「自動」は Cookie を消す。
+    assert_eq!(
+        fx.post("/theme", &[("theme", "sepia")]).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let cleared = fx.post("/theme", &[("theme", "auto")]).await;
+    let cleared = cleared
+        .headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    // スタイルは明示の選択をブラウザーの設定より優先する。
+    let css = fx.get("/assets/app.css").await.body;
+    assert!(css.contains(r#":root[data-theme="dark"]"#), "dark");
+    assert!(css.contains(r#":root:not([data-theme="light"])"#), "light");
+}
+
 // ---------------------------------------------------------------------------
 // 導入の形・時刻の表示・ヘッダーのメニュー・worker 設定の選択肢
 // ---------------------------------------------------------------------------
@@ -3355,105 +3448,382 @@ async fn times_are_shown_in_local_time_without_fractions() {
     assert!(!page.body.contains(&format!(">{raw}<")));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn header_has_four_items_and_settings_screens_share_a_subnav() {
-    let fx = Fx::new().await;
-    let header = |body: &str| -> String {
-        let start = body.find("<header").unwrap();
-        body[start..body.find("</header>").unwrap()].to_string()
-    };
-    let r = fx.get("/").await;
-    let head = header(&r.body);
-    let nav = &head[head.find("<nav").unwrap()..head.find("</nav>").unwrap()];
-    assert_eq!(nav.matches("<a ").count(), 4, "{nav}");
-    // 並びは 概要・リポジトリ・保守履歴・設定。保守履歴の名前は、設定の変更履歴と紛れない。
-    let hrefs: Vec<usize> = ["/", "/repos", "/history", "/settings/documents"]
+/// 左レールの 9 項目（この順）。`/watch` の名前は「監視の範囲」。保守履歴の名前は、設定の変更履歴と紛れない。
+const RAIL: [(&str, &str); 9] = [
+    ("/", "ホーム"),
+    ("/repos", "リポジトリ"),
+    ("/history", "保守履歴"),
+    ("/watch", "監視の範囲"),
+    ("/settings/documents", "文書"),
+    ("/settings/worker", "保守の実行"),
+    ("/settings/app", "アプリと更新"),
+    ("/doctor", "診断"),
+    ("/settings/history", "設定の変更履歴"),
+];
+
+/// レールの項目 `(href, 強調されているか)` を並び順のまま取り出す。
+fn rail_items(body: &str) -> Vec<(String, bool)> {
+    let start = body.find("<nav class=\"rail\"").expect("レールが無い");
+    let rail = &body[start..start + body[start..].find("</nav>").unwrap()];
+    Regex::new(r#"<li><a href="([^"]+)" aria-current="(page|false)">"#)
+        .unwrap()
+        .captures_iter(rail)
+        .map(|c| (c[1].to_string(), &c[2] == "page"))
+        .collect()
+}
+
+/// レールが 9 項目をこの順に出し、強調が `current`（無ければ 0 件）だけであること。
+fn assert_rail(path: &str, body: &str, current: Option<&str>) {
+    let items = rail_items(body);
+    let hrefs: Vec<&str> = items.iter().map(|(h, _)| h.as_str()).collect();
+    let want: Vec<&str> = RAIL.iter().map(|(h, _)| *h).collect();
+    assert_eq!(hrefs, want, "{path}");
+    // 強調はレールの中で 1 つだけ（文書のタブなど、本文の `aria-current` は数えない）。
+    if current.is_none() {
+        assert_eq!(body.matches("aria-current=\"page\"").count(), 0, "{path}");
+    }
+    let marked: Vec<&str> = items
         .iter()
-        .map(|href| {
-            nav.find(&format!("href=\"{href}\""))
-                .unwrap_or_else(|| panic!("{href}: {nav}"))
-        })
+        .filter(|(_, on)| *on)
+        .map(|(h, _)| h.as_str())
         .collect();
-    assert!(hrefs.windows(2).all(|w| w[0] < w[1]), "{nav}");
-    assert!(nav.contains(">保守履歴</a>"), "{nav}");
+    assert_eq!(marked, current.into_iter().collect::<Vec<_>>(), "{path}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_rail_lists_every_destination_and_marks_only_the_current_one() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let detail = view_path(&root);
+    // 名前と並び（見る → 設定 → 点検）。
+    let home = fx.get("/").await;
+    let nav = &home.body[home.body.find("<nav class=\"rail\"").unwrap()..];
+    let nav = &nav[..nav.find("</nav>").unwrap()];
+    let mut last = 0;
+    for (href, name) in RAIL {
+        let at = nav
+            .find(&format!("<a href=\"{href}\" aria-current"))
+            .unwrap_or_else(|| panic!("{href}: {nav}"));
+        assert!(at >= last, "{href} の並び");
+        last = at;
+        assert!(nav.contains(&format!("<span class=\"rail-name\">{name}</span>")), "{name}");
+    }
+    for heading in ["見る", "設定", "点検"] {
+        assert!(nav.contains(&format!("<p class=\"rail-heading\">{heading}</p>")), "{heading}");
+    }
+    assert_eq!(nav.matches("class=\"rail-desc\"").count(), 9);
+    // レールは JS の対象（実行中の更新・View Transitions・更新の入口）にしない。
+    for js in ["data-activity", "data-vt", "id=\"updates\""] {
+        assert!(!nav.contains(js), "{js}");
+    }
     for gone in ["/kinds", "/proposals", "/consent", "/settings/general"] {
-        assert!(!nav.contains(gone), "{gone}: {nav}");
+        assert!(!nav.contains(gone), "{gone}");
     }
-    // 表示言語の選択はヘッダーではなくフッターにあり、どの画面からも届く。
-    assert!(!head.contains("data-language-selector"), "{head}");
-    assert!(!head.contains("action=\"/language\""), "{head}");
-    let foot = &r.body[r.body.find("<footer").unwrap()..];
-    assert!(foot.contains("data-language-selector"), "{foot}");
-    assert!(foot.contains("action=\"/language\""), "{foot}");
-    assert!(!foot.contains("data-autosubmit"), "{foot}");
-    assert!(!r.body.contains("class=\"subnav\""));
-    // 設定系の 5 画面: ヘッダーの「設定」が強調され、同じサブナビ（この順）で現在の画面だけが強調される。
-    let settings = [
-        "/settings/documents",
-        "/settings/worker",
-        "/settings/app",
-        "/settings/history",
-        "/doctor",
-    ];
-    for path in settings {
-        let r = fx.get(path).await;
-        assert_eq!(r.status, StatusCode::OK, "{path}");
-        let head = header(&r.body);
-        assert!(
-            head.contains("href=\"/settings/documents\" aria-current=\"page\""),
-            "{path}: {head}"
-        );
-        let foot = &r.body[r.body.find("<footer").unwrap()..];
-        assert!(foot.contains("data-language-selector"), "{path}");
-        let sub = &r.body[r.body.find("class=\"subnav\"").expect(path)..];
-        let sub = &sub[..sub.find("</nav>").unwrap()];
-        assert_eq!(sub.matches("<a ").count(), 5, "{path}: {sub}");
-        assert_eq!(sub.matches("aria-current=\"page\"").count(), 1, "{path}");
-        let positions: Vec<usize> = settings
-            .iter()
-            .map(|other| {
-                sub.find(&format!("href=\"{other}\""))
-                    .unwrap_or_else(|| panic!("{path}: {other}"))
-            })
-            .collect();
-        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{path}: {sub}");
-        assert!(!sub.contains("/settings/general"), "{path}");
-        assert!(
-            sub.contains(&format!("href=\"{path}\" aria-current=\"page\"")),
-            "{path}: {sub}"
-        );
-    }
-    // 種類の表（行を開いた状態）も「文書」として強調される。
-    for path in [
-        "/settings/documents?tab=kinds&open=agents",
-        "/settings/documents?tab=kinds&open=new",
+    // 現在地: どの GET 画面でも 9 項目がこの順で、強調は正しい行き先の 1 つだけ。
+    let id = {
+        for model in ["opus", "haiku"] {
+            let rev = fx.revision();
+            let r = fx
+                .post("/settings/worker", &worker_pairs(&rev, model, "restricted"))
+                .await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        }
+        scriptura::ops::history(&fx.store).unwrap()[0].id.clone()
+    };
+    let history_entry = format!("/settings/history/{id}");
+    for (path, current) in [
+        ("/", "/"),
+        ("/repos", "/repos"),
+        (detail.as_str(), "/repos"),
+        ("/history", "/history"),
+        ("/watch", "/watch"),
+        ("/settings/documents", "/settings/documents"),
+        ("/settings/documents?tab=kinds", "/settings/documents"),
+        ("/settings/documents?tab=kinds&open=agents", "/settings/documents"),
+        ("/settings/documents?tab=kinds&open=new", "/settings/documents"),
+        ("/settings/worker", "/settings/worker"),
+        ("/settings/app", "/settings/app"),
+        ("/doctor", "/doctor"),
+        ("/settings/history", "/settings/history"),
+        (history_entry.as_str(), "/settings/history"),
     ] {
         let r = fx.get(path).await;
         assert_eq!(r.status, StatusCode::OK, "{path}");
-        let sub = &r.body[r.body.find("class=\"subnav\"").expect(path)..];
-        let sub = &sub[..sub.find("</nav>").unwrap()];
-        assert!(
-            sub.contains("href=\"/settings/documents\" aria-current=\"page\""),
-            "{path}: {sub}"
-        );
+        assert_rail(path, &r.body, Some(current));
+        // 言語の切り替えと、常駐でないときの「終了」はレールの最下部にあり、上部バー・サブナビ・旧フッターは無い。
+        let foot = &r.body[r.body.find("<footer class=\"rail-foot\"").expect(path)..];
+        let foot = &foot[..foot.find("</footer>").unwrap()];
+        assert!(foot.contains("data-language-selector"), "{path}");
+        assert!(foot.contains("action=\"/language\""), "{path}");
+        assert!(foot.contains("action=\"/shutdown\""), "{path}");
+        assert!(!foot.contains("data-autosubmit"), "{path}");
+        for gone in ["class=\"subnav\"", "class=\"topbar\"", "<header"] {
+            assert!(!r.body.contains(gone), "{path}: {gone}");
+        }
+        // 言語の選択欄は 1 つだけ（`formsChanged()` が全フォームを見る）。
+        assert_eq!(r.body.matches("data-language-selector").count(), 1, "{path}");
     }
-    // 履歴の個別画面（/history/{id}）も履歴として強調される。他のグループの画面は強調されない。
-    for model in ["opus", "haiku"] {
-        let rev = fx.revision();
-        let r = fx
-            .post("/settings/worker", &worker_pairs(&rev, model, "restricted"))
-            .await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // 保守の実行の確認画面（POST の応答）と、エラー画面は、どの項目も強調しない。
+    let r = fx.get("/nope").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_rail("/nope", &r.body, None);
+    // 親フォルダーを足すと範囲が広がるので確認画面になる。
+    let folder = fx.base.parent().unwrap().to_string_lossy().into_owned();
+    let rev = fx.revision();
+    let confirm = fx
+        .post(
+            "/repos/watch/add",
+            &[("revision", rev.as_str()), ("path", folder.as_str())],
+        )
+        .await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.body);
+    assert!(confirm.body.contains("確認してください"));
+    assert_rail("confirm", &confirm.body, None);
+}
+
+/// 「監視の範囲」は 4 節（フォルダー・除外・ブランチ・Web サイト）で、リポジトリ画面には範囲のフォームが無い。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_screen_has_four_sections_and_repos_only_lists_repositories() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    scriptura::ops::set_excluded(&fx.store, &fx.repo.to_string_lossy(), true, None).unwrap();
+    scriptura::ops::set_site(&fx.store, &root, true, None).unwrap();
+    let watch = fx.get("/watch").await.body;
+    let main = &watch[watch.find("<main").unwrap()..];
+    let sections = Regex::new(r#"<section class="panel" id="(watch-[a-z]+)""#).unwrap();
+    let ids: Vec<&str> = sections
+        .captures_iter(main)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(ids, ["watch-folders", "watch-exclude", "watch-branches", "watch-sites"]);
+    // 追加・解除のフォームがそろい、どれにも csrf と revision の hidden がある。
+    let forms = Regex::new(r#"(?s)<form[^>]*action="(/repos/[^"]+)"[^>]*>(.*?)</form>"#).unwrap();
+    let mut actions = Vec::new();
+    for c in forms.captures_iter(main) {
+        let (action, inner) = (&c[1], &c[2]);
+        assert!(inner.contains(r#"name="csrf""#), "{action}");
+        assert!(inner.contains(r#"name="revision""#), "{action}");
+        actions.push(action.to_string());
     }
-    let id = scriptura::ops::history(&fx.store).unwrap()[0].id.clone();
-    let r = fx.get(&format!("/settings/history/{id}")).await;
-    assert!(
-        r.body
-            .contains("href=\"/settings/history\" aria-current=\"page\"")
+    for want in [
+        "/repos/watch/add",
+        "/repos/watch/remove",
+        "/repos/exclude/add",
+        "/repos/exclude/remove",
+        "/repos/branches",
+        "/repos/site/add",
+        "/repos/site/remove",
+    ] {
+        assert!(actions.iter().any(|a| a == want), "{want}: {actions:?}");
+    }
+    // Web サイトの指定は一覧と、パスを入れて足すフォーム（`from=watch` で戻り先を `/watch` にする）。
+    let sites = &watch[at(&watch, r#"id="watch-sites""#)..];
+    assert!(sites.contains("<code>"), "{sites}");
+    assert_eq!(sites.matches(r#"name="from" value="watch""#).count(), 2, "{sites}");
+    // リポジトリ画面は一覧だけで、範囲のフォームは無く、「監視の範囲」へのリンクがある。
+    let repos = fx.get("/repos").await.body;
+    for gone in [
+        "/repos/watch/add",
+        "/repos/watch/remove",
+        "/repos/exclude/add",
+        "/repos/exclude/remove",
+        "/repos/branches",
+        "/repos/site/add",
+    ] {
+        assert!(!repos.contains(&format!("action=\"{gone}\"")), "{gone}");
+    }
+    for part in ["watch-folders", "watch-exclude", "watch-branches", "watch-sites"] {
+        assert!(!repos.contains(&format!("id=\"{part}\"")), "{part}");
+    }
+    assert!(repos.contains(r##"href="/watch#watch-folders""##), "{repos}");
+    assert!(repos.contains(r#"id="known-repos""#));
+}
+
+/// 範囲の操作の戻り先: 既定は `/watch`、詳細から押したら詳細、Web サイトは `from=watch` のときだけ `/watch`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_changes_return_to_the_watch_screen_unless_pressed_from_the_detail() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let rev = fx.revision();
+    let r = fx
+        .post("/repos/branches", &[("revision", rev.as_str()), ("branches", "main")])
+        .await;
+    assert_eq!(r.location(), "/watch?msg=saved", "{}", r.body);
+    let rev = fx.revision();
+    let r = fx
+        .post("/repos/branches", &[("revision", rev.as_str()), ("branches", "main")])
+        .await;
+    assert_eq!(r.location(), "/watch?msg=unchanged", "{}", r.body);
+    // 詳細から押した除外は詳細へ戻る。
+    let skip = fx.repo.to_string_lossy().into_owned();
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/exclude/add",
+            &[("revision", rev.as_str()), ("path", skip.as_str()), ("from", "view")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(r.location().starts_with("/repos/view?root="), "{}", r.location());
+    // 一覧側（from なし）の除外の解除は確認を挟み、`/watch` へ戻る。
+    let rev = fx.revision();
+    let r = fx
+        .post_confirmed(
+            "/repos/exclude/remove",
+            &[("revision", rev.as_str()), ("path", skip.as_str())],
+        )
+        .await;
+    assert_eq!(r.location(), "/watch?msg=saved", "{}", r.body);
+    // Web サイト: from=watch は /watch、無ければ従来どおり詳細。
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/site/add",
+            &[("revision", rev.as_str()), ("path", root.as_str()), ("from", "watch")],
+        )
+        .await;
+    assert_eq!(r.location(), "/watch?msg=saved", "{}", r.body);
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/site/add",
+            &[("revision", rev.as_str()), ("path", root.as_str()), ("from", "watch")],
+        )
+        .await;
+    assert_eq!(r.location(), "/watch?msg=unchanged", "{}", r.body);
+    assert!(fx.get("/watch").await.body.contains("action=\"/repos/site/remove\""));
+    let rev = fx.revision();
+    let r = fx
+        .post(
+            "/repos/site/remove",
+            &[("revision", rev.as_str()), ("path", root.as_str()), ("from", "watch")],
+        )
+        .await;
+    assert_eq!(r.location(), "/watch?msg=saved", "{}", r.body);
+    let rev = fx.revision();
+    let r = fx
+        .post("/repos/site/add", &[("revision", rev.as_str()), ("path", root.as_str())])
+        .await;
+    assert!(r.location().starts_with("/repos/view?root="), "{}", r.location());
+    // 入力が無いときは 400 で何も書かない（エラー画面からも戻れる）。
+    let rev = fx.revision();
+    let before = fs::read(&fx.store.config_file).unwrap();
+    let r = fx
+        .post(
+            "/repos/site/add",
+            &[("revision", rev.as_str()), ("path", " "), ("from", "watch")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(fs::read(&fx.store.config_file).unwrap(), before);
+}
+
+/// 9 つの行き先は見出しの直後に「ここでできること」を 1 行だけ出す。下位ページ・エラーには出さない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_destination_shows_exactly_one_page_lead() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    for (path, lead) in [
+        ("/", "いまの状態を確認し、次にやることへ進みます。"),
+        ("/repos", "監視の範囲にあるリポジトリの状態を確認し、今すぐ保守できます。"),
+        ("/history", "保守の結果を日時順に確認します。"),
+        ("/watch", "保守の対象にするフォルダー・除外・ブランチ・Web サイト指定を決めます。"),
+        ("/settings/documents", "保守する文書の種類と、共通の設定を決めます。"),
+        ("/settings/worker", "保守に使うモデル・思考の深さ・期限・権限を決めます。"),
+        ("/settings/app", "版・自動更新・トレイの自動起動を確認します。"),
+        ("/doctor", "導入と設定が正しいかを点検します。"),
+        ("/settings/history", "過去の設定を確認して、戻します。"),
+    ] {
+        let body = fx.get(path).await.body;
+        assert_eq!(body.matches("class=\"page-lead\"").count(), 1, "{path}");
+        assert!(body.contains(&format!("<p class=\"page-lead\">{lead}</p>")), "{path}");
+        // 見出し（h1 を含む .heading）の後ろにある。
+        assert!(at(&body, "</h1>") < at(&body, "class=\"page-lead\""), "{path}");
+    }
+    let detail = fx.get(&view_path(&root)).await.body;
+    assert_eq!(detail.matches("class=\"page-lead\"").count(), 0);
+    assert_eq!(fx.get("/nope").await.body.matches("class=\"page-lead\"").count(), 0);
+}
+
+/// ホームの「次にやること」: 条件ごとの項目とリンク先。診断は常設リンクだけで、診断そのものは走らせない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_next_actions_follow_the_state_and_link_to_the_fix() {
+    let fx = Fx::new().await;
+    let next = |body: &str| -> String {
+        let from = at(body, r#"id="home-next""#);
+        body[from..from + body[from..].find("</section>").unwrap()].to_string()
+    };
+    // 監視フォルダーが 0 件。
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r#"<li><a href="/watch">監視フォルダーを追加する"#), "{n}");
+    assert!(!n.contains("対応が必要なことはありません"), "{n}");
+    assert!(n.contains(r#"href="/doctor""#), "{n}");
+    // 問題が無い。
+    let root = fx.enable(&fx.repo).await;
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains("対応が必要なことはありません"), "{n}");
+    assert!(!n.contains("<ol"), "{n}");
+    assert!(n.contains(r#"href="/doctor""#), "{n}");
+    // 最新の保守が失敗したリポジトリは、その詳細へ。
+    let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
+    let db = scriptura::maintenance::open_state_db().unwrap();
+    scriptura::runlog::record(&db, &sample_run(&key, "failed", Some("理由: push が拒否されました")))
+        .unwrap();
+    drop(db);
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r#"<li><a href="/repos/view?root="#), "{n}");
+    assert!(n.contains("の最新の保守が失敗しました"), "{n}");
+    assert!(!n.contains("対応が必要なことはありません"), "{n}");
+    // 見つからない監視フォルダー。
+    let missing = fx.base.join("missing-folder").to_string_lossy().into_owned();
+    scriptura::ops::edit(&fx.store, None, |c| {
+        c.watch.folders.push(missing.clone());
+        Ok(())
+    })
+    .unwrap();
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r##"<li><a href="/watch#watch-folders">監視フォルダーが見つかりません"##), "{n}");
+    // bypass の警告は「保守の実行」へ。
+    scriptura::ops::edit(&fx.store, None, |c| {
+        c.worker.permission = config::Permission::Bypass;
+        Ok(())
+    })
+    .unwrap();
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r#"<li><a href="/settings/worker">"#), "{n}");
+    // 壊れた設定は変更履歴へ（ほかの項目は出さない）。
+    fs::write(&fx.store.config_file, "this is = not [valid toml").unwrap();
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r#"<li><a href="/settings/history">"#), "{n}");
+    assert_eq!(n.matches("<li>").count(), 1, "{n}");
+    // 旧形式は設定の保存で新形式になる。
+    let legacy = format!(
+        "schema = 3\n[[repository]]\nroot = '{}'\n[enrollment]\npolicy = 'all'\n",
+        fx.repo.to_string_lossy()
     );
-    let r = fx.get("/repos").await;
-    assert!(!header(&r.body).contains("href=\"/settings/documents\" aria-current=\"page\""));
-    assert!(!r.body.contains("class=\"subnav\""));
+    fs::write(&fx.store.config_file, legacy).unwrap();
+    let n = next(&fx.get("/").await.body);
+    assert!(n.contains(r#"<li><a href="/settings/documents">"#), "{n}");
+}
+
+/// ホームだけが実行中の部品を持ち、`/activity` の断片にレールは入らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_keeps_the_activity_hooks_and_the_fragment_has_no_rail() {
+    let fx = Fx::new().await;
+    let home = fx.get("/").await.body;
+    for hook in ["data-activity", "data-activity-body", "data-activity-runs"] {
+        assert!(home.contains(hook), "{hook}");
+    }
+    let rail = &home[home.find("<nav class=\"rail\"").unwrap()..];
+    let rail = &rail[..rail.find("</nav>").unwrap()];
+    assert!(!rail.contains("data-activity"), "{rail}");
+    for url in ["/activity", "/activity?runs=1"] {
+        let r = fx.get(url).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}");
+        for gone in ["class=\"rail", "<nav", "<footer", "data-language-selector", "page-lead"] {
+            assert!(!r.body.contains(gone), "{url}: {gone}");
+        }
+    }
 }
 
 fn option_values(body: &str, name: &str) -> Vec<(String, bool)> {
@@ -4529,8 +4899,9 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
             .is_match(&r.body)
     );
     assert!(r.body.contains("https://***@example.com/x"));
-    // ヘッダーの「履歴」だけが強調され、設定のサブナビは出ない。
+    // レールの「保守履歴」だけが強調され、設定のサブナビは出ない。
     assert!(r.body.contains("href=\"/history\" aria-current=\"page\""));
+    assert_eq!(r.body.matches("aria-current=\"page\"").count(), 1);
     assert!(!r.body.contains("class=\"subnav\""));
     // 絞り込み: 既知のリポジトリ（ルートで指定）・全体・知らないルート・不正値。
     let by_root = format!("/history?repo={}", enc(&root));
@@ -4589,6 +4960,57 @@ async fn runs_page_filters_by_repository_and_pages_with_before() {
         one.body.contains(&format!("repo={}&#38;before=", enc(&root).replace('&', "&#38;"))),
         "{}",
         one.body
+    );
+}
+
+/// 保守履歴は「要対応だけ」（失敗・保留・却下・不明）に絞れる。次のページのリンクも絞り込みを引き継ぐ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_page_filters_to_runs_that_need_attention() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
+    let db = scriptura::maintenance::open_state_db().unwrap();
+    for i in 0..55 {
+        let mut run = sample_run(&key, "failed", Some("理由: 要対応の行"));
+        run.target_commit = format!("{i:040x}");
+        scriptura::runlog::record(&db, &run).unwrap();
+    }
+    for outcome in ["committed", "unchanged", "held", "rejected", "unknown"] {
+        scriptura::runlog::record(&db, &sample_run(&key, outcome, None)).unwrap();
+    }
+    drop(db);
+    let all = fx.get("/history").await;
+    assert!(all.body.contains(r#"name="attention""#), "{}", all.body);
+    let only = fx.get("/history?attention=1").await;
+    assert_eq!(only.status, StatusCode::OK);
+    assert!(all.body.contains(">変更なし<"), "{}", all.body);
+    assert!(!only.body.contains(">反映済み（commit・push）<") && !only.body.contains(">変更なし<"), "{}", only.body);
+    assert!(
+        only.body.contains(">保留（commit 前に停止）<")
+            && only.body.contains(">棄却<")
+            && only.body.contains(">結果不明<"),
+        "{}",
+        only.body
+    );
+    assert!(only.body.contains(r#"name="attention" value="1" checked"#), "{}", only.body);
+    let next = Regex::new(r#"href="(/history\?attention=1&#38;before=\d+)""#)
+        .unwrap()
+        .captures(&only.body)
+        .expect("絞り込みを引き継ぐ古い方へのリンク")[1]
+        .replace("&#38;", "&");
+    let second = fx.get(&next).await;
+    assert_eq!(second.status, StatusCode::OK);
+    assert!(second.body.contains(">失敗<") && !second.body.contains(">変更なし<"), "{}", second.body);
+    assert_eq!(fx.get("/history?attention=x").await.status, StatusCode::BAD_REQUEST);
+    // リポジトリと組み合わせても、次のページのリンクが両方を引き継ぐ。
+    let both = fx.get(&format!("/history?repo={}&attention=1", enc(&root))).await;
+    assert!(
+        both.body.contains(&format!(
+            "repo={}&#38;attention=1&#38;before=",
+            enc(&root).replace('&', "&#38;")
+        )),
+        "{}",
+        both.body
     );
 }
 
@@ -5082,17 +5504,21 @@ fn at(body: &str, needle: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overview_leads_with_repository_state_and_recent_runs_side_by_side() {
     let fx = Fx::new().await;
-    // 監視フォルダーが 0 件のときは、追加を促す案内と、範囲の画面へ進む主ボタンを出す。
+    // 監視フォルダーが 0 件のときは、追加を促す案内と、範囲の画面へ進む主ボタンを 1 つの枠にまとめて出す（見出しの横には重ねない）。
     let empty = fx.get("/").await;
     assert!(
         empty
             .body
-            .contains(r#"<a class="button primary" href="/repos">監視フォルダーを追加</a>"#),
+            .contains(r#"<a class="button primary" href="/watch">監視フォルダーを追加</a>"#),
         "{}",
         empty.body
     );
     assert!(empty.body.contains("監視フォルダーを追加してください"), "{}", empty.body);
     assert!(empty.body.contains(r#"id="watch-empty""#), "{}", empty.body);
+    let notice = &empty.body[at(&empty.body, r#"id="watch-empty""#)..];
+    let notice = &notice[..notice.find("</div>").unwrap()];
+    assert!(notice.contains(r#"href="/watch""#), "{notice}");
+    assert_eq!(empty.body.matches(">監視フォルダーを追加</a>").count(), 1);
     let root = fx.enable(&fx.repo).await;
     let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
     let db = scriptura::maintenance::open_state_db().unwrap();
@@ -5392,6 +5818,13 @@ fn stylesheet_keeps_layout_rules() {
         "form.stack.kinds-form { max-width: none; }",
         "details.panel > summary:focus-visible",
         ".overview-grid",
+        ".shell { display: grid; grid-template-columns: 264px",
+        ".rail {",
+        ".rail-group",
+        ".rail-list",
+        ".rail-foot",
+        ".page-lead",
+        ".next-list",
         "@media (max-width: 640px)",
         "--radius-panel:",
         ".notice.lead",
@@ -5400,7 +5833,15 @@ fn stylesheet_keeps_layout_rules() {
         assert!(css.contains(needle), "{needle}");
     }
     // 状態は status-ok / status-warn / status-fail の 1 系統だけ。旧い名前のセレクターを戻さない。
-    for old in [".badge.published", ".badge.warning", ".notice.warning", ".notice.job-"] {
+    for old in [
+        ".badge.published",
+        ".badge.warning",
+        ".notice.warning",
+        ".notice.job-",
+        // 上部バー・設定のサブナビはレールに置き換えた。
+        ".topbar",
+        ".subnav",
+    ] {
         assert!(!css.contains(old), "{old}");
     }
 }

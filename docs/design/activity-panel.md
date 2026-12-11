@@ -1,6 +1,6 @@
-# 概要の「実行中」パネル（`GET /activity`）
+# ホームの「実行中」パネル（`GET /activity`）
 
-- 概要の先頭（警告の下）に置く。テンプレートは `templates/ui/activity_body.html` で、`/` と `GET /activity` が同じ include を使う。
+- ホーム（`/`。旧「概要」）の警告と「次にやること」の下に置く。左レールには `data-activity*` を付けず、`/activity` の断片にもレールは入らない。テンプレートは `templates/ui/activity_body.html` で、`/` と `GET /activity` が同じ include を使う。
 - `activity::list()`（保守の記録。リポジトリ・起動元・段階・経過・worker の期限までの残り・PID）と `activity::processes()`（Scriptura のプロセス。この管理画面 / 保守中 / その他。列挙の失敗は文言で示す）を読むだけ。コマンド行・ヘッド・リモート・プロンプト・環境変数は出さず、状態フォルダー・DB・ロックを作らない。未知の段階・起動元は汎用の文言。
 - 保守待ちの列（状態 DB の `poll_queue`。契約は `docs/agents/workflow.md`）は `queue::load()` で読み取り専用に読み、「待機中」として実行中の表の下に並べる（リポジトリ・登録・待っている hook の有無・試行回数・直近のメッセージ。列は辞書の `ui.activity.queue.*`）。列は管理画面では処理せず、状態 DB が無ければ作らない。
 - `GET /activity` は枠なしの断片を返し、`?runs=1` なら「最近の保守」（`data-activity-runs`）も含める。

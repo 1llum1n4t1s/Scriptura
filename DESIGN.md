@@ -42,7 +42,7 @@ worker の期限切れ・中断時の復元と再試行、実行中に HEAD が�
 
 - 常駐（トレイ）の実装方針: [docs/design/resident-tray.md](docs/design/resident-tray.md)
 - 分割先の新規ファイル名と検査: [docs/design/split-file-naming.md](docs/design/split-file-naming.md)
-- 概要の「実行中」パネル: [docs/design/activity-panel.md](docs/design/activity-panel.md)
+- ホームの「実行中」パネル: [docs/design/activity-panel.md](docs/design/activity-panel.md)
 - 種類の一覧フォーム: [docs/design/document-kinds-form.md](docs/design/document-kinds-form.md)
 - 管理画面の token と部品の使い分け: [docs/design/ui-tokens.md](docs/design/ui-tokens.md)
 

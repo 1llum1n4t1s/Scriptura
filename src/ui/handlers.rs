@@ -55,9 +55,12 @@ where
     let language = crate::locale::current();
     let csrf = guard::captured_csrf();
     let page = super::locale::current_page();
+    let theme = super::locale::current_theme();
     tokio::task::spawn_blocking(move || {
-        super::locale::scoped_page(page, || {
-            guard::scoped_csrf(csrf, || crate::locale::scoped(language, f))
+        super::locale::scoped_theme(theme, || {
+            super::locale::scoped_page(page, || {
+                guard::scoped_csrf(csrf, || crate::locale::scoped(language, f))
+            })
         })
     })
 }
@@ -574,6 +577,55 @@ fn warnings(c: &Config, legacy: Option<&LegacyNotice>) -> Vec<String> {
     out
 }
 
+/// ホームの「次にやること」。既存のデータ（設定・既知のリポジトリの最新の保守）だけから作り、
+/// 外部のプロセス（診断など）は起動しない。優先順に並べる。
+fn next_actions(cur: &Current, repos: &[RepoRow], watch_empty: bool) -> Vec<NextAction> {
+    let mut out = Vec::new();
+    if cur.broken.is_some() {
+        out.push(NextAction {
+            label: crate::t!("ui.next.broken").into(),
+            href: "/settings/history".into(),
+        });
+        // 壊れた設定は読めないので、範囲・警告は見ない。
+        return out;
+    }
+    if watch_empty {
+        out.push(NextAction {
+            label: crate::t!("ui.next.watch_empty").into(),
+            href: "/watch".into(),
+        });
+    }
+    for path in &cur.config.watch.folders {
+        if !FsPath::new(path).is_dir() {
+            out.push(NextAction {
+                label: crate::t!("ui.next.folder_missing", path = path),
+                href: "/watch#watch-folders".into(),
+            });
+        }
+    }
+    for r in repos {
+        if r.last.as_ref().is_some_and(|l| l.outcome_class == "status-fail") {
+            out.push(NextAction {
+                label: crate::t!("ui.next.failed", name = r.name),
+                href: r.href.clone(),
+            });
+        }
+    }
+    if cur.legacy.is_some() {
+        out.push(NextAction {
+            label: crate::t!("ui.next.legacy").into(),
+            href: "/settings/documents".into(),
+        });
+    }
+    if cur.config.worker.permission == Permission::Bypass {
+        out.push(NextAction {
+            label: crate::t!("ui.next.bypass").into(),
+            href: "/settings/worker".into(),
+        });
+    }
+    out
+}
+
 /// 概要の「最近の保守」の件数。
 const OVERVIEW_RUNS: usize = 5;
 
@@ -597,6 +649,7 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         };
         let recent_runs = run_views(&cur.config, &crate::runlog::load(None, None, OVERVIEW_RUNS));
         let activity = activity_view(&cur.config);
+        let next = next_actions(&cur, &repos, watch_empty);
         (
             cur.broken,
             repos,
@@ -605,10 +658,12 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
             active_note,
             recent_runs,
             activity,
+            next,
         )
     })
     .await;
-    let Ok((broken, repos, watch_empty, warnings, active_note, recent_runs, activity)) = built
+    let Ok((broken, repos, watch_empty, warnings, active_note, recent_runs, activity, next)) =
+        built
     else {
         return internal(&state, "/");
     };
@@ -626,6 +681,7 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         active_note,
         recent_runs,
         activity,
+        next,
     })
 }
 
@@ -1123,7 +1179,7 @@ pub async fn update_settings(
 // リポジトリ
 // ---------------------------------------------------------------------------
 
-/// 監視の範囲の編集と、状態 DB にある既知のリポジトリの一覧。
+/// 状態 DB にある既知のリポジトリの一覧（監視の範囲の編集は `/watch`）。
 pub async fn repos(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
     let s = state.clone();
     let Ok((cur, repos)) = blocking(move || {
@@ -1135,12 +1191,30 @@ pub async fn repos(State(state): State<AppState>, Query(q): Query<Msg>) -> Respo
     else {
         return internal(&state, "/");
     };
-    let watch = &cur.config.watch;
     html(ReposPage {
         layout: layout(
             &state,
             crate::t!("ui.nav.repos"),
             "repos",
+            q.msg.as_deref(),
+            cur.broken.clone(),
+        ),
+        repos,
+    })
+}
+
+/// 監視の範囲: 監視フォルダー・除外・対象ブランチ・Web サイトの指定。
+pub async fn watch(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
+    let s = state.clone();
+    let Ok(cur) = blocking(move || current(&s)).await else {
+        return internal(&state, "/");
+    };
+    let watch = &cur.config.watch;
+    html(WatchPage {
+        layout: layout(
+            &state,
+            crate::t!("ui.nav.watch"),
+            "watch",
             q.msg.as_deref(),
             cur.broken.clone(),
         ),
@@ -1156,7 +1230,12 @@ pub async fn repos(State(state): State<AppState>, Query(q): Query<Msg>) -> Respo
         exclude: watch.exclude.clone(),
         branches: watch.branches.join(", "),
         effective_branches: watch.effective_branches().join(", "),
-        repos,
+        sites: cur
+            .config
+            .kinds
+            .get(Document::Changelog.id())
+            .and_then(|k| k.changelog.as_ref())
+            .map_or_else(Vec::new, |c| c.sites.clone()),
     })
 }
 
@@ -1231,17 +1310,17 @@ async fn watch_change(state: AppState, form: FormData, action: &'static str, op:
                 &state,
                 StatusCode::BAD_REQUEST,
                 crate::t!("ui.error.watch_path"),
-                "/repos",
+                "/watch",
             );
         };
         path
     };
     let branches = comma_list(form.get("branches"));
-    // 詳細の画面から押した操作は、その詳細へ戻す（無ければ一覧）。
+    // 詳細の画面から押した操作は、その詳細へ戻す（無ければ「監視の範囲」）。
     let back = if from_view {
         view_href(&path)
     } else {
-        "/repos".to_string()
+        "/watch".to_string()
     };
     let (preview_path, preview_branches) = (path.clone(), branches.clone());
     let done_back = back.clone();
@@ -1312,15 +1391,21 @@ async fn site_change(
     action: &'static str,
     site: bool,
 ) -> Response {
+    // 「監視の範囲」から押した操作は `/watch` へ、詳細から押した操作は従来どおり詳細へ戻す。
+    let from_watch = form.get("from") == Some("watch");
     let Some(path) = form.text("path") else {
         return error_page(
             &state,
             StatusCode::BAD_REQUEST,
             crate::t!("ui.error.watch_path"),
-            "/repos",
+            "/watch",
         );
     };
-    let back = view_href(&path);
+    let back = if from_watch {
+        "/watch".to_string()
+    } else {
+        view_href(&path)
+    };
     let preview_path = path.clone();
     let done_back = back.clone();
     apply_change(
@@ -1336,7 +1421,8 @@ async fn site_change(
         move |s, rev| {
             let done = ops::set_site(&s.store, &path, site, Some(rev))?;
             let msg = if done.changed { "saved" } else { "unchanged" };
-            Ok(format!("{done_back}&msg={msg}"))
+            let sep = if done_back.contains('?') { '&' } else { '?' };
+            Ok(format!("{done_back}{sep}msg={msg}"))
         },
     )
     .await
@@ -1363,7 +1449,7 @@ pub async fn repos_stale(State(state): State<AppState>) -> Response {
         &state,
         StatusCode::BAD_REQUEST,
         crate::t!("ui.error.repos_stale"),
-        "/repos",
+        "/watch",
     )
 }
 
@@ -1930,7 +2016,7 @@ pub async fn job(State(state): State<AppState>, Path(id): Path<u64>) -> Response
     let snapshot = blocking(move || job_snapshot(&s, id)).await.ok().flatten();
     match snapshot {
         Some((j, status)) => html(JobPage {
-            layout: layout(&state, crate::t!("ui.repo.run_now"), "repos", None, None),
+            layout: layout(&state, crate::t!("ui.repo.run_now"), "history", None, None),
             id,
             root: j.root,
             back: j.back,
@@ -3471,6 +3557,8 @@ const RUNS_PAGE_SIZE: usize = 50;
 pub struct RunsQuery {
     repo: Option<String>,
     before: Option<String>,
+    /// `1` で要対応（失敗・保留・却下・不明）だけ。空・未指定は全件。
+    attention: Option<String>,
 }
 
 /// 保守履歴（worker を起動した保守と失敗した回の記録）。閲覧だけで状態フォルダー・DB・ロックを作らない。
@@ -3492,6 +3580,11 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
             _ => return invalid(),
         },
     };
+    let attention = match q.attention.as_deref().filter(|v| !v.is_empty()) {
+        None => false,
+        Some("1") => true,
+        Some(_) => return invalid(),
+    };
     let s = state.clone();
     let Ok(built) =
         blocking(move || {
@@ -3502,7 +3595,8 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
                 None => None,
                 Some(raw) => Some(find_known(&known, raw)?.0.clone()),
             };
-            let page = crate::runlog::load(selected.as_deref(), before, RUNS_PAGE_SIZE);
+            let page =
+                crate::runlog::load_filtered(selected.as_deref(), before, RUNS_PAGE_SIZE, attention);
             let repos = std::iter::once(Choice::new(
                 "",
                 crate::t!("ui.runs.all_repos"),
@@ -3512,15 +3606,16 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
                 Choice::new(root.clone(), root.clone(), selected.as_ref() == Some(root))
             }))
             .collect();
-            let next_href = page.next_before.map(|id| match &selected {
-                Some(root) => format!(
-                    "/history?{}",
-                    url::form_urlencoded::Serializer::new(String::new())
-                        .append_pair("repo", root)
-                        .append_pair("before", &id.to_string())
-                        .finish()
-                ),
-                None => format!("/history?before={id}"),
+            let next_href = page.next_before.map(|id| {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(root) = &selected {
+                    query.append_pair("repo", root);
+                }
+                if attention {
+                    query.append_pair("attention", "1");
+                }
+                query.append_pair("before", &id.to_string());
+                format!("/history?{}", query.finish())
             });
             Some((
                 cur.broken.clone(),
@@ -3540,6 +3635,7 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
         layout: layout(&state, crate::t!("ui.title.runs"), "history", None, broken),
         rows,
         repos,
+        attention,
         next_href,
     })
 }

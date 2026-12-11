@@ -3,9 +3,11 @@
 <div class="heading"><h1>{{ crate::locale::tr("ui.title.runs") }}</h1>
   <form method="get" action="/history" class="filter-form">
     <label>{{ crate::locale::tr("ui.runs.filter") }} <select name="repo" data-autosubmit>{% for c in repos %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
+    <label class="checkbox"><input type="checkbox" name="attention" value="1"{% if attention %} checked{% endif %} data-autosubmit>{{ crate::locale::tr("ui.runs.attention_only") }}</label>
     <button class="small" type="submit" data-autosubmit-fallback>{{ crate::locale::tr("ui.runs.filter_apply") }}</button>
   </form>
 </div>
+{% include "ui/page_lead.html" %}
 <section class="panel">
   {% if rows.is_empty() %}<p class="note">{{ crate::locale::tr("ui.runs.none") }}</p>{% else %}
   <div class="table-wrap"><table class="runs-table cards">

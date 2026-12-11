@@ -7,7 +7,7 @@
 - 鍵・セッション・CSRF は保存・ログ・標準出力に出さない。
 - 設定を変える POST は `handlers::apply_change` を通し、版の照合と `confirm::dangers(before, after)` による二段階確認を強制する（1 回目は書き込まず、nonce は 10 分で失効）。設定の書き込みと `run-now` は `ops` の関数だけを呼ぶ。
 - GET は状態フォルダー・DB・ロックを作らない。秘密値・環境変数を表示しない（エンジン由来の自由文は `views::redact` を通す）。
-- `GET /activity`（概要の「実行中」の自動更新）と `GET /jobs/{数字}/status`（実行状況の自動更新）は `guard` を通る（Cookie 必須・no-store）が、無操作の時間を延ばさず Cookie も付け直さない（`guard::is_poll_path`。GET でパスが `/activity` または `/jobs/<数字>/status` に完全一致するときだけ。`/jobs/{id}` 本体・末尾のスラッシュ・エンコードされた数字は除外せず、ほかの判定は緩めない）。コマンド行・ヘッド・リモート・プロンプト・環境変数は出さない。
+- `GET /activity`（ホームの「実行中」の自動更新）と `GET /jobs/{数字}/status`（実行状況の自動更新）は `guard` を通る（Cookie 必須・no-store）が、無操作の時間を延ばさず Cookie も付け直さない（`guard::is_poll_path`。GET でパスが `/activity` または `/jobs/<数字>/status` に完全一致するときだけ。`/jobs/{id}` 本体・末尾のスラッシュ・エンコードされた数字は除外せず、ほかの判定は緩めない）。コマンド行・ヘッド・リモート・プロンプト・環境変数は出さない。
 - 管理画面は 60 分無操作・Ctrl+C・画面の「終了」で終わる。`ui --tray`（Windows・macOS だけ）は常駐で、終了もセッションの失効もせず、アイコンの「開く」のたびに使い捨て鍵を発行し直す。
 - 常駐でポートが 0 でないときは、ログインを再起動をまたいで保つ（Cookie・保存ファイル・CSRF の導き方・既知の性質は [resident-ui-sessions.md](resident-ui-sessions.md)）。
 - 画面を足したら `tests/ui.rs` に保護・エスケープ・秘密値非出力の検査を足す。
