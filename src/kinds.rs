@@ -186,6 +186,143 @@ pub fn default_split_dir(id: &str) -> String {
     format!("docs/{id}")
 }
 
+/// リポジトリ相対の `dir`（`/` 区切り）を、実在するフォルダーの大文字小文字へそろえる。
+/// 各階層で同名の実在が無く、大文字小文字だけ違うフォルダーがちょうど 1 つあればその名前を使う。
+/// 大文字小文字を区別しない FS で `docs/x` を既存の `Docs/` に書くと、git は `Docs/x` として登録し、
+/// 記録したパス（`--literal-pathspecs`）と一致しなくなるため。実在しない部分以降はそのまま残す。
+pub fn align_dir_case(root: &Path, dir: &str) -> String {
+    align_case(root, dir, true)
+}
+
+/// リポジトリ相対の `path` を、実在するフォルダー・ファイルの大文字小文字へそろえる（`align_dir_case` の
+/// ファイルも含む版）。既定の文書名（`README.md`）で `Readme.md` を見つけたとき、git の操作を実在の名前で
+/// 行うため（`--literal-pathspecs` は大文字小文字を区別するので、違う名前では stage も commit もできない）。
+pub fn align_path_case(root: &Path, path: &str) -> String {
+    align_case(root, path, false)
+}
+
+/// `path` の実在の名前（ファイル名だけをそろえる。親は呼び出し側が実在の名前で渡す）。
+pub fn actual_file_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(parent), Some(name)) => parent.join(align_case(parent, name, false)),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn align_case(root: &Path, dir: &str, dirs_only: bool) -> String {
+    let mut current = root.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            out.extend(parts[i..].iter().map(|p| p.to_string()));
+            break;
+        };
+        let names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| !dirs_only || e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let name = if names.iter().any(|n| n == part) {
+            Some(part.to_string())
+        } else {
+            let lower = part.to_lowercase();
+            let found: Vec<&String> = names.iter().filter(|n| n.to_lowercase() == lower).collect();
+            (found.len() == 1).then(|| found[0].clone())
+        };
+        match name {
+            Some(n) => {
+                current.push(&n);
+                out.push(n);
+            }
+            None => {
+                out.extend(parts[i..].iter().map(|p| p.to_string()));
+                break;
+            }
+        }
+    }
+    out.join("/")
+}
+
+/// git が大文字小文字を区別しない設定（`core.ignorecase=true`）か。区別する FS（Linux）では `Docs/` と
+/// `docs/` は別のフォルダーで、git も指定どおりの名前で登録するので、そろえない。
+fn git_ignores_case(root: &Path) -> bool {
+    crate::maintenance::run_git(root, &["config", "--bool", "core.ignorecase"])
+        .is_some_and(|v| String::from_utf8_lossy(&v).trim() == "true")
+}
+
+/// index（`git ls-files`）にあるフォルダーの名前を正本にして `dir` をそろえる。ignorecase の git は新しい
+/// ファイルのフォルダー部分を index にあるフォルダーの大文字小文字へ合わせて登録するため、FS の名前より
+/// index の名前が一致する。index に無い階層から先は FS の名前（`align_dir_case`）で補い、大文字小文字違いが
+/// 複数ある（index が混在している）ときはそこから先をそろえない。
+fn align_dir_with_index(root: &Path, dir: &str, tracked_dirs: &BTreeSet<String>) -> String {
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let prefix = out.join("/");
+        let lower = part.to_lowercase();
+        let found: BTreeSet<&str> = tracked_dirs
+            .iter()
+            .filter_map(|d| {
+                let rest = if prefix.is_empty() {
+                    Some(d.as_str())
+                } else {
+                    d.strip_prefix(&format!("{prefix}/"))
+                }?;
+                (!rest.contains('/') && rest.to_lowercase() == lower).then_some(rest)
+            })
+            .collect();
+        if found.contains(part) {
+            out.push(part.to_string());
+        } else if found.len() == 1 {
+            out.push(found.iter().next().unwrap().to_string());
+        } else if found.is_empty() {
+            let rest = parts[i..].join("/");
+            let base = if prefix.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(&prefix)
+            };
+            out.push(align_dir_case(&base, &rest));
+            break;
+        } else {
+            out.extend(parts[i..].iter().map(|p| p.to_string()));
+            break;
+        }
+    }
+    out.join("/")
+}
+
+/// 種類の分割先・統合元を実在の名前（index を正本、無ければ FS）へそろえる。変えたら true。
+/// git が大文字小文字を区別するときは何もしない。
+pub fn align_dir_cases(root: &Path, kinds: &mut [ResolvedKind]) -> bool {
+    if !git_ignores_case(root) {
+        return false;
+    }
+    let mut tracked_dirs: BTreeSet<String> = BTreeSet::new();
+    if let Some(list) = crate::maintenance::run_git(root, &["ls-files", "-z"]) {
+        for file in String::from_utf8_lossy(&list).split('\0') {
+            let mut end = 0;
+            while let Some(pos) = file[end..].find('/') {
+                end += pos;
+                tracked_dirs.insert(file[..end].to_string());
+                end += 1;
+            }
+        }
+    }
+    let mut changed = false;
+    for kind in kinds.iter_mut() {
+        for dir in [&mut kind.split_dir, &mut kind.merge_dir].into_iter().flatten() {
+            let aligned = align_dir_with_index(root, dir, &tracked_dirs);
+            if aligned != *dir {
+                *dir = aligned;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// 2 つのディレクトリ（またはディレクトリとその配下のファイル）が重なるか（区切り単位・大文字小文字無視）。
 fn paths_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
@@ -935,7 +1072,7 @@ pub fn other_scope(root: &Path, kinds: &[ResolvedKind]) -> BTreeMap<Document, Ve
         let files: Vec<PathBuf> = default_paths(kind)
             .iter()
             .filter(|p| matches!(path_state(root, p), PathState::File))
-            .map(|p| root.join(p))
+            .map(|p| root.join(align_path_case(root, p)))
             .collect();
         out.insert(kind.document.clone(), files);
     }
@@ -2318,10 +2455,14 @@ pub fn settings_frame_with(
                 } else {
                     ""
                 };
+                // 既存の分割先は親文書の一部。上限に関係なく、push に関係するものを読んで古い記述を直させる。
                 let existing = if split.is_empty() {
-                    "none".to_string()
+                    "none.".to_string()
                 } else {
-                    split.join(", ")
+                    format!(
+                        "{}. Treat these existing files as part of the document: read the ones related to this push, fix outdated statements in them, and apply the same writing guidance to them.",
+                        split.join(", ")
+                    )
                 };
                 let naming = if count > 0 {
                     format!(" {SPLIT_NAMING_RULE}")
@@ -2334,7 +2475,7 @@ pub fn settings_frame_with(
                     )
                 } else {
                     format!(
-                        "- Splitting: when a file reaches or exceeds its limit, start splitting immediately instead of trimming first. Move detail into files under `{dir}/`, and consider what to condense or drop only while you do the splitting. Existing files there that you may edit: {existing}. {creation} Use one topic per file, and leave a one- or two-sentence summary with a relative link to that file in the main document.{naming}{agents_rule}"
+                        "- Splitting: when a file reaches or exceeds its limit, start splitting immediately instead of trimming first. Move detail into files under `{dir}/`, and consider what to condense or drop only while you do the splitting. Existing files there that you may edit: {existing} {creation} Use one topic per file, and leave a one- or two-sentence summary with a relative link to that file in the main document.{naming}{agents_rule}"
                     )
                 });
                 // 上限に達した文書（ちょうど上限）は `Splitting` 行が「達したら分割」と指示するので、ここには入れない。

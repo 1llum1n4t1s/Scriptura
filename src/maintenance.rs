@@ -572,6 +572,8 @@ pub fn active_agents_files(root: &Path, cwd: &Path) -> Vec<PathBuf> {
                 p.is_file().then_some(p)
             }
         })
+        // 大文字小文字を区別しない FS では `Agents.md` にも当たるので、実在の名前にそろえる。
+        .map(|p| crate::kinds::actual_file_path(&p))
         .collect()
 }
 fn scoped_design_files(root: &Path, cwd: &Path) -> Vec<PathBuf> {
@@ -581,11 +583,16 @@ fn scoped_design_files(root: &Path, cwd: &Path) -> Vec<PathBuf> {
         .into_iter()
         .map(|d| d.join("DESIGN.md"))
         .filter(|p| p.is_file())
+        .map(|p| crate::kinds::actual_file_path(&p))
         .collect()
 }
 fn root_readme_files(root: &Path) -> Vec<PathBuf> {
     let p = root.join("README.md");
-    if p.is_file() { vec![p] } else { vec![] }
+    if p.is_file() {
+        vec![crate::kinds::actual_file_path(&p)]
+    } else {
+        vec![]
+    }
 }
 /// 検査対象ディレクトリの一覧を、最初の出現順を保って重複除去する。
 /// 記録済みの一覧を毎回足し戻しても、保存する一覧が増え続けないようにする。
@@ -1346,7 +1353,7 @@ pub fn build_maintenance_reason_with_memo(
     }
     // 対象文書ごとの記載指針。有効な種類だけを、同じ区切りで組み立てる。
     if has(Document::Agents) {
-        reason.push_str("In the AGENTS files, record only repository-specific conventions, required commands, structure and constraints that will remain valid going forward. ");
+        reason.push_str("In the AGENTS files, record only repository-specific conventions, required commands, structure and constraints that will remain valid going forward. Write them for a capable agent: give the goal, why it matters and how completion is checked rather than fixed step-by-step procedures, and keep a required order only where it matters; give each rule the condition where it applies and its reason; remove rules that are outdated or that the agent would follow anyway; avoid emphasis words (IMPORTANT, MUST, CRITICAL), blanket \"be extra careful\" boosters, repeated verification rituals, mandatory delegation to subagents and prescribed reasoning formats. ");
     }
     let mut guidance = Vec::new();
     if has(Document::Design) {
@@ -1753,6 +1760,20 @@ pub fn poll_repository_reported(
     let notes: RefCell<Vec<String>> = RefCell::new(Vec::new());
     POSTPONED.with(|p| p.set(false));
     let forced = opts.force;
+    // 分割先・統合元をこのリポジトリに実在するフォルダーの大文字小文字へそろえる（`kinds::align_dir_case`）。
+    let aligned = match plan {
+        PollPlan::Process(run) => {
+            let mut kinds = run.resolved_kinds();
+            crate::kinds::align_dir_cases(root, &mut kinds).then(|| {
+                PollPlan::Process(MaintenanceOptions {
+                    kinds,
+                    ..run.clone()
+                })
+            })
+        }
+        PollPlan::Silent => None,
+    };
+    let plan = aligned.as_ref().unwrap_or(plan);
     let result = poll_repository_inner(root, opts, cwd, plan, &drafts, &notes);
     let postponed = POSTPONED.with(|p| p.replace(false));
     let notes = notes.into_inner();
@@ -5356,12 +5377,8 @@ pub fn publish_locked_with(
     size_dirs.extend(
         documents
             .iter()
-            .filter(|p| {
-                matches!(
-                    p.file_name().and_then(|n| n.to_str()),
-                    Some("AGENTS.md" | "AGENTS.override.md")
-                )
-            })
+            // 文書のパスは実在の名前（`Agents.md` など）なので、大文字小文字を無視して見る。
+            .filter(|p| is_agents(p))
             .filter_map(|p| p.parent().map(Path::to_path_buf)),
     );
     dedup_dirs(&mut size_dirs);
@@ -5713,10 +5730,15 @@ pub fn publish_locked_with(
             );
             // 共有文書: 対象（`documents`）に含まれ、ファイル名が個人用の AGENTS.override.md でも
             // `.gitignore` でもないもの（従来 3 種・CHANGELOG・カスタム種類）。
+            // 名前は実在の大文字小文字（`Agents.override.md` など）なので、大文字小文字を無視して比べる。
             let shared = documents.contains(&candidate)
                 && !matches!(
-                    candidate.file_name().and_then(|v| v.to_str()),
-                    Some("AGENTS.override.md" | ".gitignore")
+                    candidate
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("agents.override.md" | ".gitignore")
                 )
                 && candidate.is_file()
                 && status.as_ref().is_some_and(|v| {

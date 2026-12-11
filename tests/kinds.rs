@@ -1831,6 +1831,103 @@ fn fixup_budget_shares_the_worker_timeout() {
     assert_eq!(kinds::fixup_budget(100, secs(500)), None);
 }
 
+/// git が大文字小文字を区別する（Linux の既定）ときは、`Docs/` と `docs/` は別のフォルダーなのでそろえない。
+#[test]
+fn split_dirs_are_kept_when_git_is_case_sensitive() {
+    let root = split_repo("case-sensitive");
+    git_ok(&root, &["config", "core.ignorecase", "false"]);
+    write(&root, "Docs/guide.md", "x");
+    commit_all(&root);
+    let mut kinds = resolve("[kinds.agents]\nmax_chars = 100\n", "\"AGENTS.md\"");
+    assert!(!kinds::align_dir_cases(&root, &mut kinds));
+    assert_eq!(kinds[0].split_dir.as_deref(), Some("docs/agents"));
+}
+
+/// index の名前を正本にする（FS で大文字小文字だけ名前を変えても、git は index の名前で登録するため）。
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn split_dirs_prefer_the_case_in_the_index() {
+    let root = split_repo("case-index");
+    write(&root, "docs/guide.md", "x");
+    commit_all(&root);
+    // FS 上だけ `docs` → `Docs` に変える（git mv しない）。
+    fs::rename(root.join("docs"), root.join("docs-tmp")).unwrap();
+    fs::rename(root.join("docs-tmp"), root.join("Docs")).unwrap();
+    let mut kinds = resolve("[kinds.agents]\nmax_chars = 100\n", "\"AGENTS.md\"");
+    assert!(!kinds::align_dir_cases(&root, &mut kinds));
+    assert_eq!(kinds[0].split_dir.as_deref(), Some("docs/agents"));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn split_dirs_follow_the_case_of_an_existing_folder() {
+    // 大文字小文字を区別しない FS では、既存の `Docs/` に `docs/agents` で書くと git が `Docs/agents` として
+    // 登録し、`--literal-pathspecs` の commit が一致せず失敗する。分割先・統合元は実在の名前へそろえる。
+    let root = split_repo("case");
+    write(&root, "Docs/guide.md", "x");
+    write(&root, "README.md", "# 題\n");
+    commit_all(&root);
+    let mut kinds = resolve(
+        "[kinds.agents]\nmax_chars = 100\n[kinds.readme]\nallow_split = false\n",
+        "\"AGENTS.md\", \"README.md\"",
+    );
+    assert!(kinds::align_dir_cases(&root, &mut kinds));
+    let agents = kinds.iter().find(|k| k.id() == "agents").unwrap();
+    assert_eq!(agents.split_dir.as_deref(), Some("Docs/agents"));
+    let readme = kinds.iter().find(|k| k.id() == "readme").unwrap();
+    assert_eq!(readme.merge_dir.as_deref(), Some("Docs/readme"));
+    // 実在の名前とすでに一致していれば変えない。
+    assert!(!kinds::align_dir_cases(&root, &mut kinds));
+    // 下の階層も実在の名前へそろえる。
+    write(&root, "Docs/Agents/a.md", "x");
+    assert_eq!(kinds::align_dir_case(&root, "docs/agents"), "Docs/Agents");
+    // 実在しない部分はそのまま残す。
+    assert_eq!(kinds::align_dir_case(&root, "other/x"), "other/x");
+}
+
+#[test]
+fn document_paths_follow_the_case_of_the_existing_file() {
+    // 既定の名前（README.md）で実在の `Readme.md` を見つけたら、git の操作を実在の名前で行う
+    // （`--literal-pathspecs` は大文字小文字を区別し、違う名前では stage も commit もできない）。
+    let root = split_repo("doc-case");
+    write(&root, "Readme.md", "# 題\n");
+    write(&root, "Docs/Guide.md", "x");
+    commit_all(&root);
+    assert_eq!(kinds::align_path_case(&root, "readme.md"), "Readme.md");
+    assert_eq!(kinds::align_path_case(&root, "docs/guide.md"), "Docs/Guide.md");
+    // ファイルは分割先（フォルダーだけ）の対象にしない。
+    assert_eq!(kinds::align_dir_case(&root, "readme.md"), "readme.md");
+    assert_eq!(
+        kinds::actual_file_path(&root.join("README.md")),
+        root.join("Readme.md")
+    );
+    // 実在しない名前はそのまま。
+    assert_eq!(
+        kinds::actual_file_path(&root.join("DESIGN.md")),
+        root.join("DESIGN.md")
+    );
+}
+
+/// 大文字小文字を区別しない FS では、既定の名前で探した文書が実在の名前で対象になる。
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn scope_uses_the_existing_case_of_readme() {
+    let root = split_repo("scope-case");
+    write(&root, "Readme.md", "# 題\n");
+    write(&root, "Agents.md", "# 題\n");
+    commit_all(&root);
+    let kinds = resolve("", "\"AGENTS.md\", \"README.md\"");
+    let scope = scriptura::maintenance::maintenance_scope_for_changed(&root, Vec::new(), &kinds)
+        .unwrap();
+    let names = |v: &[PathBuf]| {
+        v.iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&scope.readme), ["Readme.md"]);
+    assert_eq!(names(&scope.agents), ["Agents.md"]);
+}
+
 #[test]
 fn settings_frame_demands_the_limit_and_lists_the_split_files() {
     let root = split_repo("frame");
@@ -1859,6 +1956,8 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
         assert!(frame.contains(needle), "{needle}\n{frame}");
     }
     // 固定の候補は出さない。
+    // 既存の分割先が無いときは、分割先を読む指示を出さない。
+    assert!(!frame.contains("as part of the document"), "{frame}");
     for needle in ["section-01.md", "testing.md", "usage-notes.md"] {
         assert!(!frame.contains(needle), "{needle}\n{frame}");
     }
@@ -1869,6 +1968,8 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
     for needle in [
         "Existing files there that you may edit: docs/readme/usage.md.",
         "create at most 19 new files directly under `docs/readme/`",
+        // 既存の分割先は上限に関係なく親文書の一部として読み、古い記述を直させる。
+        "Treat these existing files as part of the document: read the ones related to this push, fix outdated statements in them, and apply the same writing guidance to them.",
     ] {
         assert!(frame.contains(needle), "{needle}\n{frame}");
     }

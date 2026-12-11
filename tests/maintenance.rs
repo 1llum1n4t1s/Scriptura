@@ -2582,6 +2582,35 @@ fn ignored_personal_override_is_never_owned() {
         b"personal"
     );
 }
+/// 大文字小文字を区別しない FS では、個人用 override が `Agents.override.md` のような名前でも
+/// 既定の名前で見つかり、実在の名前で扱われる。その名前でも共有文書に入れず、worker の編集対象にしない。
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn ignored_personal_override_with_other_case_is_never_owned() {
+    let f = Fixture::new();
+    fs::write(f.root.join(".gitignore"), "Agents.override.md\n").unwrap();
+    f.git(&["add", ".gitignore"]);
+    f.git(&["commit", "-m", "personal override"]);
+    f.git(&["push"]);
+    fs::write(f.root.join("Agents.override.md"), "personal").unwrap();
+    f.writes(json!({f.readme_path(): "maintained"}));
+    assert_eq!(f.maintain(), None);
+    let state = f.state();
+    for key in ["Agents.override.md", "AGENTS.override.md"] {
+        assert!(state["before"].get(key).is_none(), "{key}: {state}");
+    }
+    assert!(
+        !state["ignored_before"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|p| p.as_str().is_some_and(|p| p
+                .eq_ignore_ascii_case("AGENTS.override.md")))),
+        "{state}"
+    );
+    assert_eq!(
+        fs::read(f.root.join("Agents.override.md")).unwrap(),
+        b"personal"
+    );
+}
 #[test]
 fn committed_agents_symlink_is_fail_closed() {
     let f = Fixture::new();
