@@ -887,3 +887,22 @@ mod tests {
         assert!(t.contains("https://***@github.com/a/b.git"));
     }
 }
+
+impl RepoRow {
+    /// 最近の保守が注意の要る結果（保留・棄却・失敗・結果不明）か。ホームの一覧はこれと除外中だけを出す。
+    pub fn attention(&self) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|l| matches!(l.outcome_class, "status-warn" | "status-fail"))
+    }
+}
+
+impl OverviewPage {
+    /// ホームの一覧に出すリポジトリ（除外中か、要対応）の件数。
+    pub fn attention_repos(&self) -> usize {
+        self.repos
+            .iter()
+            .filter(|r| r.excluded || r.attention())
+            .count()
+    }
+}

@@ -283,7 +283,8 @@ fn known_in_range(config: &Config) -> Vec<(String, Scope)> {
     roots
         .into_iter()
         .filter_map(|root| {
-            let scope = match config::resolve(&canonical, &root, &branch).skip_reason {
+            // 範囲の判定だけが要るので、種類の解決（テンプレートの読み込み）まで行う `config::resolve` は使わない。
+            let scope = match canonical.watch.skip_reason(&root, &branch, cfg!(windows)) {
                 Some(config::SkipReason::NotWatched) => return None,
                 Some(config::SkipReason::Excluded) => Scope::Excluded,
                 _ => Scope::Watched,
@@ -320,21 +321,14 @@ fn known_href(known: &[(String, Scope)], raw: &str) -> Option<String> {
         .map(|(root, _)| view_href(root))
 }
 
-/// 既知のリポジトリ 1 件の要約。`with_last` なら最近の保守 1 件も添える。
-fn repo_row(known: &[(String, Scope)], entry: &(String, Scope), with_last: bool) -> RepoRow {
+/// 既知のリポジトリ 1 件の要約（最近の保守は呼び出し側が `repo_rows` でまとめて添える）。
+fn repo_row(entry: &(String, Scope)) -> RepoRow {
     let (root, scope) = entry;
     let excluded = *scope == Scope::Excluded;
     let (status_label, status_class) = if excluded {
         (crate::t!("ui.status.excluded"), "")
     } else {
         (crate::t!("ui.status.active"), "status-ok")
-    };
-    let last = if with_last {
-        run_views_with(known, &crate::runlog::load(Some(root), None, 1))
-            .into_iter()
-            .next()
-    } else {
-        None
     };
     RepoRow {
         root: root.clone(),
@@ -343,14 +337,28 @@ fn repo_row(known: &[(String, Scope)], entry: &(String, Scope), with_last: bool)
         excluded,
         status_label: status_label.to_string(),
         status_class,
-        last,
+        last: None,
     }
 }
 
 fn repo_rows(known: &[(String, Scope)], with_last: bool) -> Vec<RepoRow> {
+    // 最近の保守は、状態 DB を 1 回だけ開いてまとめて読む（リポジトリごとに開き直すと件数に比例して遅い）。
+    let pages = if with_last {
+        let roots: Vec<&str> = known.iter().map(|(root, _)| root.as_str()).collect();
+        crate::runlog::load_each(&roots, 1)
+    } else {
+        Vec::new()
+    };
     known
         .iter()
-        .map(|entry| repo_row(known, entry, with_last))
+        .enumerate()
+        .map(|(i, entry)| {
+            let mut row = repo_row(entry);
+            if let Some(page) = pages.get(i) {
+                row.last = run_views_with(known, page).into_iter().next();
+            }
+            row
+        })
         .collect()
 }
 
@@ -1472,7 +1480,7 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
         let cur = current(&s);
         let known = known_in_range(&cur.config);
         let entry = find_known(&known, &raw)?.clone();
-        let row = repo_row(&known, &entry, false);
+        let row = repo_row(&entry);
         let root = FsPath::new(&entry.0);
         let (kinds, kinds_error) = match ops::docs_overview(&s.store, root) {
             Ok(o) => (

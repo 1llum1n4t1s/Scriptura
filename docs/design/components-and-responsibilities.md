@@ -14,6 +14,6 @@
 
 ## 管理画面の骨格と表（token は [ui-tokens.md](ui-tokens.md)）
 
-- **左レール**: `templates/ui/base.html`。`.shell`（左の列 264px + 本文）の左に `div.rail-col`（sticky・黒漆の面）、中に `nav.rail` と `footer.rail-foot`。`.rail-group`（`p.rail-heading` + `ul.rail-list`）が【見る】【設定】【点検】で、各項目は `.rail-name` と `.rail-desc`。面は `--rail-bg` / `--rail-ink` / `--rail-muted` / `--rail-line`、hover は `--rail-hover`、現在地は `--rail-current` の面と左端の金粉（`--gold` の 1px の線と粒）。`footer.rail-foot` にテーマ（`.theme-switch`。選択中は `aria-pressed="true"` で墨の反転）・言語・終了・`.rail-note`。
+- **左レール**: `templates/ui/base.html`。`.shell`（左の列 264px + 本文）の左に `div.rail-col`（sticky。ライトは和紙・ダークは黒漆の面）、中に `nav.rail` と `footer.rail-foot`。`.rail-group`（`p.rail-heading` + `ul.rail-list`）が【見る】【設定】【点検】で、各項目は `.rail-name` と `.rail-desc`。面は `--rail-bg` / `--rail-ink` / `--rail-muted` / `--rail-line`、hover は `--rail-hover`、現在地は `--rail-current` の面と左端の金粉（`--gold` の 1px の線と粒）。`footer.rail-foot` にテーマ（`.theme-switch`。選択中は `aria-pressed="true"` で墨の反転）・言語・終了・`.rail-note`。
 - **640px 以下**: `.rail-col` を `display: contents` で解き、行き先を本文の上に折り返し（現在地は金の下線、`.rail-desc` は隠す）、`footer.rail-foot` を本文の後ろへ回す。押せる要素は 44px 以上。
 - **表（`table.cards`）**: 640px 以下では 1 行を 1 枚のカードにし、見出し行を隠して各 `<td>` の `data-label` を出す。結果・状態の列は `cell-outcome`（ラベルなし・先頭）。`.kinds-table` だけはカードにせず最小幅 760px で `.table-wrap` を横スクロール。行ごとの詳細 `.run-detail-row` / `.kind-detail-row`・`.run-details` / `.kind-details` は 1 つの CSS 規則。

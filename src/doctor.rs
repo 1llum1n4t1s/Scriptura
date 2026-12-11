@@ -43,14 +43,26 @@ pub fn run(verify: bool) -> Value {
         Some(p) => item("claude", "ok", format!("{}", p.display())),
         None => item("claude", "fail", crate::t!("doctor.claude_missing")),
     });
-    if let Some(p) = &claude {
-        items.push(claude_auth(p));
-    }
-    // 監視の範囲にある既知のリポジトリ（状態 DB に記録のあるルート。フォルダーは走査しない）。
+    // 外部コマンド（claude auth status・gh auth status）は互いに独立なので同時に走らせ、待ち時間を重ねない。
+    // 項目の並びは従来どおり（claudeAuth → gh）。
     let roots = valid.map(watched_roots).unwrap_or_default();
-    if github_push_watched(&roots) {
-        items.push(gh_auth());
-    }
+    let (claude_item, gh_item) = std::thread::scope(|s| {
+        let claude_job = claude.as_deref().map(|p| s.spawn(move || claude_auth(p)));
+        // 監視の範囲にある既知のリポジトリ（状態 DB に記録のあるルート。フォルダーは走査しない）。
+        let gh_item = github_push_watched(&roots).then(gh_auth);
+        let claude_item = claude_job.map(|j| {
+            j.join().unwrap_or_else(|_| {
+                item(
+                    "claudeAuth",
+                    "warn",
+                    crate::t!("doctor.claude_auth_unknown"),
+                )
+            })
+        });
+        (claude_item, gh_item)
+    });
+    items.extend(claude_item);
+    items.extend(gh_item);
     items.extend(config_items(&snapshot));
     items.extend(legacy_proposals_item());
     items.extend(kinds_items(valid, &roots));
@@ -152,8 +164,9 @@ fn watched_roots(config: &config::Config) -> Vec<PathBuf> {
         .into_iter()
         .filter(|root| root.is_dir())
         .filter(|root| {
+            // 範囲の判定だけが要るので、種類の解決まで行う `config::resolve` は使わない。
             !matches!(
-                config::resolve(&canonical, root, &branch).skip_reason,
+                canonical.watch.skip_reason(root, &branch, cfg!(windows)),
                 Some(config::SkipReason::NotWatched | config::SkipReason::Excluded)
             )
         })

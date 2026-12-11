@@ -1,4 +1,4 @@
-/* Scriptura 管理画面。「漆と金粉」: 黒漆（ダーク）と和紙・墨（ライト）の面に、金粉の細線が「現在地」と「実行中」だけを示す。外部 CDN・フォントは使わない。 */
+/* Scriptura 管理画面。「漆と金粉」: 黒漆（ダーク）と和紙・墨（ライト）の面（左レールも同じ）に、金粉の細線が「現在地」と「実行中」だけを示す。外部 CDN・フォントは使わない。 */
 :root {
   color-scheme: light;
   --bg: #f3efe6;
@@ -13,12 +13,12 @@
   --on-accent: #faf5ea;
   --soft: #ece4d3;
   --gold: #9a7638;
-  --rail-bg: #1d1814;
-  --rail-ink: #efe6d3;
-  --rail-muted: #a89b84;
-  --rail-line: #35291f;
-  --rail-hover: #ffffff0d;
-  --rail-current: #b8935a14;
+  --rail-bg: #e8e0cf;
+  --rail-ink: #1d1916;
+  --rail-muted: #5f564b;
+  --rail-line: #d2c7b2;
+  --rail-hover: #1d19160d;
+  --rail-current: #9a763814;
   --danger: #a63a2c;
   --danger-bg: #f6e4de;
   --warning: #7d5410;
@@ -66,6 +66,11 @@
   --soft: #2a2119;
   --gold: #b8935a;
   --rail-bg: #100d0b;
+  --rail-ink: #efe6d3;
+  --rail-muted: #a89b84;
+  --rail-line: #35291f;
+  --rail-hover: #ffffff0d;
+  --rail-current: #b8935a14;
   --danger: #e08a78;
   --danger-bg: #2a1613;
   --warning: #e0b46a;
@@ -92,6 +97,11 @@
     --soft: #2a2119;
     --gold: #b8935a;
     --rail-bg: #100d0b;
+    --rail-ink: #efe6d3;
+    --rail-muted: #a89b84;
+    --rail-line: #35291f;
+    --rail-hover: #ffffff0d;
+    --rail-current: #b8935a14;
     --danger: #e08a78;
     --danger-bg: #2a1613;
     --warning: #e0b46a;
@@ -236,6 +246,9 @@ tr:last-child td { border-bottom: 0; }
 .tag, .badge { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--radius-chip); background: var(--raised); color: var(--muted); font-size: var(--text-caption); font-weight: 600; white-space: nowrap; }
 .tag { background: var(--input); color: var(--muted); }
 .badge.status-ok, .badge.status-warn, .badge.status-fail { background: var(--state-bg); color: var(--state-ink); border-color: var(--state-line); }
+/* 正常・中立の結果は枠を付けず、文字だけで静かに示す（印は注意が要る status-warn / status-fail だけ）。 */
+.state-quiet { color: var(--muted); font-size: var(--text-small); }
+.state-quiet.status-ok { color: var(--published); }
 .badge.badge-text { white-space: normal; overflow-wrap: anywhere; min-width: 14em; line-height: 1.6; }
 .error-text { color: var(--danger); overflow-wrap: anywhere; }
 .path { font-size: var(--text-caption); color: var(--muted); }

@@ -277,6 +277,24 @@ pub fn load(repo: Option<&str>, before: Option<i64>, limit: usize) -> Page {
     load_filtered(repo, before, limit, false)
 }
 
+/// 複数のリポジトリそれぞれの最新 `limit` 件（順序は `repos` と同じ）。状態 DB は 1 回だけ開く。
+/// DB が無い・読めないときは、どれも空。
+pub fn load_each(repos: &[&str], limit: usize) -> Vec<Page> {
+    let path = crate::maintenance::state_db_path();
+    let db = path
+        .is_file()
+        .then(|| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok())
+        .flatten();
+    repos
+        .iter()
+        .map(|repo| {
+            db.as_ref()
+                .and_then(|db| load_filtered_from(db, Some(repo), None, limit, false).ok())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// `load` に「要対応だけ」の絞り込みを足したもの（DB が無い・読めないときは空）。
 pub fn load_filtered(
     repo: Option<&str>,

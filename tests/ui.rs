@@ -4875,7 +4875,7 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
     assert!(r.body.contains("更新案を作成"));
     // 状態のクラスは status-ok / status-warn / status-fail の 1 系統だけ（旧 published / warning は使わない）。
     assert!(
-        r.body.contains(r#"class="badge status-ok">更新案を作成"#),
+        r.body.contains(r#"class="state-quiet status-ok">更新案を作成"#),
         "{}",
         r.body
     );
@@ -5533,7 +5533,9 @@ async fn overview_leads_with_repository_state_and_recent_runs_side_by_side() {
     // 一覧と最近の保守を並べる枠（狭い幅では縦）。一覧が先、状態のバッジつき。
     assert!(b.contains(r#"class="overview-grid""#), "{b}");
     assert!(at(b, r#"id="overview-repos""#) < at(b, r#"id="overview-runs""#));
-    assert!(b.contains("稼働中"), "{b}");
+    // ホームの一覧は要対応（失敗など）と除外中だけ。正常な「稼働中」は出さず、全件はリポジトリの画面へ。
+    assert!(!b.contains("稼働中"), "{b}");
+    assert!(b.contains(r#"href="/repos">すべてのリポジトリ</a>"#), "{b}");
     assert!(!b.contains(r#"id="watch-empty""#), "{b}");
     // 自動で commit・push する注意は、警告ではなく一覧の下の補足として残す。
     assert!(b.contains(r#"<p class="note">監視フォルダーが 1 件"#), "{b}");
@@ -5861,7 +5863,7 @@ async fn activity_fragment_needs_the_cookie_and_follows_the_records() {
     let r = fx.get("/activity").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
-    assert!(r.body.contains("実行中の保守はありません"), "{}", r.body);
+    assert!(r.body.contains("実行中・待機中の保守はありません"), "{}", r.body);
     assert!(r.body.contains("data-activity-body"), "{}", r.body);
     assert!(!r.body.contains("<html"), "断片に枠を含めない");
     assert!(!r.body.contains("data-activity-runs"), "{}", r.body);
@@ -5922,7 +5924,7 @@ async fn activity_fragment_needs_the_cookie_and_follows_the_records() {
     // 終われば消える。
     drop(guard);
     let r = fx.get("/activity").await;
-    assert!(r.body.contains("実行中の保守はありません"), "{}", r.body);
+    assert!(r.body.contains("実行中・待機中の保守はありません"), "{}", r.body);
     assert!(!r.body.contains("追い修正"), "{}", r.body);
 }
 
@@ -5932,7 +5934,7 @@ async fn activity_fragment_lists_the_waiting_queue_read_only_and_escaped() {
     // 状態 DB が無ければ「待機中」は空の表示で、閲覧は DB も状態フォルダーも作らない。
     for path in ["/activity", "/"] {
         let r = fx.get(path).await;
-        assert!(r.body.contains("待機中の保守はありません"), "{}", r.body);
+        assert!(r.body.contains("実行中・待機中の保守はありません"), "{}", r.body);
         assert!(!r.body.contains("data-activity-queue"), "{}", r.body);
     }
     assert!(!fx.base.join("state").exists());

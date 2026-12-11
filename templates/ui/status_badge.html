@@ -1,1 +1,1 @@
-<span class="badge{% if !badge_class.is_empty() %} {{ badge_class }}{% endif %}">{{ badge_label }}</span>
+{% if badge_class.contains("status-warn") || badge_class.contains("status-fail") %}<span class="badge {{ badge_class }}">{{ badge_label }}</span>{% else %}<span class="state-quiet{% if !badge_class.is_empty() %} {{ badge_class }}{% endif %}">{{ badge_label }}</span>{% endif %}

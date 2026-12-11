@@ -27,14 +27,17 @@
   {% if repos.is_empty() %}<p class="note">{{ crate::locale::tr("ui.repos.known_none") }}</p>
   <p><a class="button small" href="/repos">{{ crate::locale::tr("ui.nav.repos") }}</a></p>
   {% else %}
+  {% if self.attention_repos() == 0 %}<p class="note">{{ crate::locale::tr("ui.overview.repos_ok") }}</p>{% else %}
   <ul class="repo-list">
-  {% for r in repos %}<li>
-    <div class="repo-name"><a class="name-link" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a> {% let badge_class = r.status_class %}{% let badge_label = r.status_label %}{% include "ui/status_badge.html" %}</div>
+  {% for r in repos %}{% if r.excluded || r.attention() %}<li>
+    <div class="repo-name"><a class="name-link" data-vt="repo-title" href="{{ r.href }}" title="{{ r.root }}">{{ r.name }}</a>{% if r.excluded %} <span class="state-quiet">{{ r.status_label }}</span>{% endif %}</div>
     <div class="path">{{ r.root }}</div>
     <div class="repo-last">{% if let Some(l) = r.last %}{% let badge_class = l.outcome_class %}{% let badge_label = l.outcome %}{% include "ui/status_badge.html" %} <span class="nowrap">{% let t = l.time %}{% include "ui/time_secs.html" %}</span>{% else %}<span class="note">{{ crate::locale::tr("ui.repo.no_record") }}</span>{% endif %}</div>
-  </li>
+  </li>{% endif %}
   {% endfor %}
   </ul>
+  {% endif %}
+  <p><a class="button small" href="/repos">{{ crate::locale::tr("ui.overview.repos_all") }}</a></p>
   {% endif %}
   {% if !active_note.is_empty() %}<p class="note">{{ active_note }}</p>{% endif %}
 </section>

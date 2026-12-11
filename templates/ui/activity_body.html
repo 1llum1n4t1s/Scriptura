@@ -1,4 +1,5 @@
 <div data-activity-body data-now="{{ activity.now }}" data-count="{{ activity.items.len() }}" data-runs-latest="{{ activity.runs_latest }}">
+  {% if activity.items.is_empty() && activity.queue.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.idle") }}</p>{% else %}
   <h3>{{ crate::locale::tr("ui.activity.maintenance") }}</h3>
   {% if activity.items.is_empty() %}<p class="note">{{ crate::locale::tr("ui.activity.none") }}</p>
   {% else %}<ul class="activity-list">{% for a in activity.items %}<li class="activity-item">
@@ -24,6 +25,7 @@
       {% if let Some(m) = q.last_message %}<div><dt>{{ crate::locale::tr("ui.activity.queue.last_message") }}</dt><dd>{{ m }}</dd></div>{% endif %}
     </dl>
   </li>{% endfor %}</ul>
+  {% endif %}
   {% endif %}
   <h3>{{ crate::locale::tr("ui.activity.processes") }}</h3>
   {% if activity.process_error %}<p class="note">{{ crate::locale::tr("ui.activity.processes_error") }}</p>

@@ -35,7 +35,7 @@ askama の include は呼び出し側の変数を見るので、`{% let 名前 =
 
 | テンプレート | 渡す変数 |
 | --- | --- |
-| `status_badge.html` | `badge_class`（空なら中立）、`badge_label` |
+| `status_badge.html` | `badge_class`、`badge_label`。枠付きの `.badge` は `status-warn` / `status-fail` だけで、正常・中立は `.state-quiet`（枠なしの文字。`status-ok` は緑の文字） |
 | `error_badge.html` | `badge_label`（長いエラー文。折り返す） |
 | `repo_link.html` | `link_href`（`Option`）、`link_title`、`link_name` |
 | `run_row.html` | `r`、`show_repo` |
