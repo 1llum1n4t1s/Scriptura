@@ -5,3 +5,8 @@
 - 指示: `settings_frame` の `Merging` 行で、指す親文書（無ければルートに最も近い親文書）のその位置へ中身を移し、相対リンクを直し、案内を消し、ファイルを 0 バイトにするよう伝える（削除・改名・作成はさせない）。上限を超えそうなら分割せず文書内で縮めさせる（`Limits` 行と追い修正の文も同じ）。
 - 削除: worker（追い修正を含む）が誤りなく終わり分割先の拒否も無いときだけ、Rust が許可パスの統合元のうち、変更前に通常ファイルとしてあり、中身が空白だけ（先頭の BOM 1 つを除く。`kinds::is_blank` を検査と共通）になり、同じ種類の親文書のどれかが変わったものを削除し（空になった親フォルダーも消す）、同じ commit に入れる。
 - 検査（`check_documents`）: 統合元に中身が残れば `UnmergedSplitFile`（宛先は許可パスで最も浅い同じ種類の親文書。`AGENTS.override.md` は宛先にしない。親が無ければ検査しない。読めないものは残りとみなす）、消えた・空の統合元への案内が残れば `StaleMergeLink`。どちらもソフト違反。統合元が消えたか空になったのに同じ種類の親文書がどれも変わっていなければハード違反（`maint.merge_parent_unchanged`、出力を破棄）。
+
+## 大文字小文字の整列
+
+- 保守の開始時（`poll_repository_reported`）に、git の `core.ignorecase` が true なら分割先・統合元を実在するフォルダーの大文字小文字へそろえる（`kinds::align_dir_cases`。正本は index のフォルダー名、index に無い階層は FS で補う。各階層で同名が無く大小違いがちょうど 1 つのときだけ置き換える）。既存の `Docs/` に `docs/<id>` で書くと git が `Docs/<id>` として登録し、`--literal-pathspecs` の commit が失敗するため。
+- 既定の名前（`README.md` など、CHANGELOG・カスタムの固定パス）で見つけた文書も実在の名前（`Readme.md` など）を対象のパスにする（`kinds::actual_file_path` / `align_path_case`）。同じ理由で status・add・commit が空振りするため。
