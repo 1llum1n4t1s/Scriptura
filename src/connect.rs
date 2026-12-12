@@ -1461,6 +1461,7 @@ mod tests {
         let missing = scratch_settings(None);
         assert_eq!(migrate_old_stop_registration_at(&missing, &exe), None);
         assert!(!missing.exists());
+        let _ = fs::remove_dir_all(missing.parent().unwrap());
         // 自分の Stop hook が無い（他ツールだけ）。--remove 済みの設定も戻さない。
         for value in [
             json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bun other-tool.ts"}]}]}}),
@@ -1693,6 +1694,8 @@ mod tests {
         let real = scratch_settings(Some(&original));
         let link = real.with_file_name("link.json");
         if !make_file_link(&link, &real) {
+            // リンクを作れない環境（Windows の開発者モード OFF など）でも一時フォルダーを残さない。
+            let _ = fs::remove_dir_all(real.parent().unwrap());
             return;
         }
         let mut next = original.clone();
@@ -1715,6 +1718,7 @@ mod tests {
         let dir = scratch_settings(None);
         let link = dir.with_file_name("link.json");
         if !make_file_link(&link, &dir.with_file_name("missing.json")) {
+            let _ = fs::remove_dir_all(dir.parent().unwrap());
             return;
         }
         let original = json!({});
