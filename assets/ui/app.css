@@ -308,7 +308,7 @@ details.panel[open] > summary { margin-bottom: 16px; }
 form.stack, .panel > .stack, details.panel > .stack { max-width: 760px; }
 /* 文書の種類の表は器いっぱいに広げる（狭い画面では .table-wrap の横スクロールに落ちる）。 */
 form.stack.kinds-form { max-width: none; }
-.panel, .heading > *, .overview-grid > *, .pair > * { min-width: 0; }
+.panel, .heading > *, .overview-grid > * { min-width: 0; }
 .heading { flex-wrap: wrap; }
 .heading .actions { margin-top: 0; }
 h3 { font-family: var(--font-display); font-size: 16px; font-weight: 600; letter-spacing: .02em; font-feature-settings: "palt"; margin: 20px 0 8px; }
@@ -332,7 +332,6 @@ td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 .doc-targets { display: flex; flex-direction: column; gap: 12px; }
 .doc-targets:has(input[name=use_default]:checked) .doc-choices { display: none; }
 /* 文書の共通設定: 言語と上限を並べる。 */
-.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; align-items: start; }
 .row { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
 /* 保守履歴: 絞り込みと行ごとの詳細。 */
 .filter-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0; }

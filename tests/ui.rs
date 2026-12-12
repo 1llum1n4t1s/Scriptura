@@ -1338,9 +1338,9 @@ async fn kind_form_shows_builtin_defaults_as_placeholders_without_saving_them() 
     assert!(!log.contains(r#"name="k.changelog.max_chars""#), "{log}");
     let common = fx.get("/settings/documents").await;
     assert!(
-        common
+        !common
             .body
-            .contains(r#"name="max_bytes" inputmode="numeric" value="" placeholder="上限なし""#),
+            .contains(r#"name="max_bytes""#),
         "{}",
         common.body
     );
@@ -1419,21 +1419,6 @@ async fn kinds_are_edited_and_user_text_is_escaped() {
     assert!(!list.contains("<script>alert"));
     // askama の自動エスケープ（数値参照）を通っている。
     assert!(list.contains("&#60;script&#62;alert(1)&#60;/script&#62;"));
-    // 検証に通らない値は 400 で書かない（全体の上限は 1 以上の数）。
-    let rev = fx.revision();
-    let r = fx
-        .post(
-            "/settings/documents",
-            &[
-                ("revision", &rev),
-                ("documents", "AGENTS.md"),
-                ("max_chars", "0"),
-            ],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert!(r.body.contains("1 以上の整数"), "{}", r.body);
-    assert_eq!(fx.revision(), rev);
     // 全項目を空にすると定義ごと消える（上限の空欄は上限なし）。DESIGN の 3000 は残る。
     let r = save_kind_fields(
         &fx,
@@ -1918,8 +1903,6 @@ async fn saving_every_form_unchanged_keeps_config_bytes() {
     c.defaults.exclude = vec!["secret/**".into(), "*.pem".into()];
     c.defaults.instructions = "日本語で書く".into();
     c.defaults.language = Some("en".into());
-    c.defaults.max_chars = Some(3000);
-    c.defaults.max_bytes = Some(40000);
     c.watch.folders = vec![fx.base.to_string_lossy().into_owned()];
     c.watch.exclude = vec![fx.base.join("skip").to_string_lossy().into_owned()];
     c.watch.branches = vec!["main".into(), "release".into()];
@@ -2612,17 +2595,17 @@ async fn language_note_appears_only_with_a_global_language() {
     assert!(kind_row(&body, "new").contains("language-note"));
 }
 
-/// 全体の上限があるときは、表に実効値と注記を添える（種類ごとの欄の値は設定ファイルのまま）。
+/// 廃止した全体の上限（`[defaults]`）が設定ファイルに残っていても、種類の表は種類ごとの値だけを見せる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kinds_table_shows_the_effective_limits_when_global_limits_are_set() {
+async fn kinds_table_ignores_retired_global_limits() {
     let fx = Fx::new().await;
     let mut c = Config::initial();
     c.defaults.max_chars = Some(4321);
     config::save_to(&fx.store.config_file, &c).unwrap();
     let page = fx.get(KINDS_TAB).await;
     let table = page.body.split("kinds-table").nth(1).unwrap();
-    assert!(table.contains("kind-effective"), "{table}");
-    assert!(table.contains("4321"), "{table}");
+    assert!(!table.contains("kind-effective"), "{table}");
+    assert!(!table.contains("4321"), "{table}");
     assert!(table.contains(r#"name="k.agents.max_chars""#), "{table}");
 }
 
@@ -2672,7 +2655,7 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     }
     assert!(page.body.contains(r#"action="/settings/documents""#));
     assert!(!page.body.contains("既定で対象"));
-    // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 上限 → 共通指示 → 除外。
+    // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 共通指示 → 除外（上限の欄は無い）。
     // 本文の中だけを見る（左レールの言語の選択欄 name="language" を数えない）。
     let main = page.body.find("<main").unwrap();
     let at = |needle: &str| {
@@ -2683,8 +2666,6 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     let order = [
         r#"name="documents""#,
         r#"name="language""#,
-        r#"name="max_chars""#,
-        r#"name="max_bytes""#,
         r#"name="instructions""#,
         r#"name="exclude""#,
     ];
@@ -2696,7 +2677,6 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     for name in [
         "documents",
         "language",
-        "max_chars",
         "instructions",
         "exclude",
     ] {
@@ -5214,8 +5194,29 @@ async fn document_language_is_a_global_dropdown_and_not_a_per_kind_field() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn global_limits_apply_to_every_kind_except_changelog() {
+async fn common_settings_have_no_limits_and_saving_clears_retired_global_limits() {
     let fx = Fx::new().await;
+    let mut c = Config::initial();
+    c.defaults.max_chars = Some(3000);
+    c.defaults.max_bytes = Some(40000);
+    config::save_to(&fx.store.config_file, &c).unwrap();
+    // 共通の設定に上限の欄は無い。
+    let page = fx.get("/settings/documents?tab=common").await;
+    assert!(!page.body.contains(r#"name="max_chars""#), "{}", page.body);
+    assert!(!page.body.contains(r#"name="max_bytes""#), "{}", page.body);
+    // 残っている全体の上限は使わない（種類ごとの値だけが効く）。
+    let resolve = |config: &Config, id: &str| {
+        scriptura::kinds::resolve_kind(
+            config,
+            &scriptura::config::Document::try_from(id.to_string()).unwrap(),
+        )
+        .unwrap()
+    };
+    let before = fx.config();
+    assert_eq!(resolve(&before, "readme").max_chars, None);
+    assert_eq!(resolve(&before, "design").max_bytes, None);
+    assert_eq!(resolve(&before, "agents").max_chars, Some(3000));
+    // 送られてきた上限の値は無視し、保存で残っていた全体の上限を消す。
     let rev = fx.revision();
     let r = fx
         .post(
@@ -5223,27 +5224,16 @@ async fn global_limits_apply_to_every_kind_except_changelog() {
             &[
                 ("revision", rev.as_str()),
                 ("documents", "AGENTS.md"),
-                ("max_chars", "3000"),
-                ("max_bytes", "40000"),
+                ("max_chars", "1234"),
+                ("max_bytes", "5678"),
             ],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    let config = fx.config();
-    assert_eq!(config.defaults.max_chars, Some(3000));
-    let resolve = |id: &str| {
-        scriptura::kinds::resolve_kind(
-            &config,
-            &scriptura::config::Document::try_from(id.to_string()).unwrap(),
-        )
-        .unwrap()
-    };
-    assert_eq!(resolve("readme").max_chars, Some(3000));
-    assert_eq!(resolve("design").max_bytes, Some(40000));
-    // AGENTS のバイト数も丸めず、設定した値のまま使う。
-    assert_eq!(resolve("agents").max_bytes, Some(40000));
-    // CHANGELOG は対象外。
-    assert_eq!(resolve("changelog").max_chars, None);
+    let after = fx.config();
+    assert_eq!(after.defaults.max_chars, None);
+    assert_eq!(after.defaults.max_bytes, None);
+    assert_eq!(after.kinds, Config::initial().kinds);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5338,7 +5328,6 @@ async fn changelog_limits_survive_saving_from_the_screen() {
             &[
                 ("revision", rev.as_str()),
                 ("documents", "AGENTS.md"),
-                ("max_chars", "3000"),
             ],
         )
         .await;
@@ -5692,13 +5681,13 @@ async fn kind_details_hold_effective_values_template_editor_and_delete_outside_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn documents_screen_groups_limits_in_the_common_tab() {
+async fn documents_common_tab_has_no_limit_fields() {
     let fx = Fx::new().await;
     let b = fx.get("/settings/documents").await.body;
     assert!(b.contains(r#"id="common""#) && !b.contains(r#"id="kinds""#));
     assert!(b.contains(r#"class="check-grid""#));
-    assert!(at(&b, r#"name="language""#) < at(&b, r#"name="max_chars""#));
-    assert!(at(&b, r#"name="max_bytes""#) < at(&b, r#"name="instructions""#));
+    assert!(!b.contains(r#"name="max_chars""#) && !b.contains(r#"name="max_bytes""#));
+    assert!(at(&b, r#"name="language""#) < at(&b, r#"name="instructions""#));
 }
 
 /// タブはリンクで、選んでいる側だけ `aria-current="page"`。選んだ節だけを表示し、無効な値は既定（共通）。

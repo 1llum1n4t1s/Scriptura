@@ -129,17 +129,17 @@ claude_path = ""                                # 空字串表示搜尋 PATH（�
 | `guidance` | 該文件的用途（自訂種類必填，最多 1000 個字元）。內建種類不可撰寫。 |
 | `create_if_missing` | 目標不存在時是否允許建立（內建種類為 true，自訂種類為 false）。為 false 時，目標不存在的期間，既不會出現在允許路徑中，也不會出現在提示詞中。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`。詳見後文。 |
-| `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。沒有該鍵即不設上限，AGENTS 也一樣。新建的 `config.toml` 會在 `[kinds.agents]` 與 `[kinds.design]` 中寫入 `max_chars = 3000`，管理介面中新建的自訂類型初始值也是 3000（既有設定維持其寫明的值）。 設定 `[defaults]` 中的 `max_chars` / `max_bytes`（「一般」畫面）後，除 CHANGELOG 外的所有文件使用相同上限，並優先於此處依類型設定的值。管理介面的類型編輯頁中，除 CHANGELOG 外的類型有最大字元數與最大位元組數欄位，留空儲存會刪除該鍵，即不設上限。 |
+| `max_chars` / `max_bytes` | 文件的上限（字元數與位元組數）。若兩者都指定，則兩者皆適用。沒有該鍵即不設上限，AGENTS 也一樣。新建的 `config.toml` 會在 `[kinds.agents]` 與 `[kinds.design]` 中寫入 `max_chars = 3000`，管理介面中新建的自訂類型初始值也是 3000（既有設定維持其寫明的值）。 上限只能依類型設定（`[defaults]` 中的 `max_chars` / `max_bytes` 已廢止，殘留時不使用，並在下次儲存時刪除）。管理介面的類型編輯頁中，除 CHANGELOG 外的類型有最大字元數與最大位元組數欄位，留空儲存會刪除該鍵，即不設上限。 |
 | `allow_split` | 是否允許把父文件中的細節移入拆分目錄。預設僅 `readme` 為關，`agents`、`design` 與自訂類型為開；不能用於 `changelog`。寫了此鍵的設定無法被 1.0.21 及更早版本讀取。 |
 | `split_dir` | 可將超出上限的細節移入的目錄（預設 `docs/<id>`；僅對 `allow_split` 為開且設定了 `max_chars` / `max_bytes` 的類型有效；不能用於 `changelog`）。每個檔案一個主題，最多 20 個。 |
-| `split_hint_percent` | 對超過上限（`max_chars` / `max_bytes` 之一）的這一比例、但仍未達到上限的文件，在達到上限之前就建議拆分（不屬於違規）。值為 50、60、70、80、90 與 0（不建議）；沒有該鍵時為 80，其他值視為設定錯誤。與沒有上限的類型、`allow_split` 為關的類型以及 `changelog` 無關。管理介面的類型編輯頁（CHANGELOG 除外）有下拉選單。寫了此鍵的設定無法被 1.0.22 及更早版本讀取。 |
+| `split_hint_percent` | 對超過上限（`max_chars` / `max_bytes` 之一）的這一比例、但仍未達到上限的文件，在達到上限之前就建議拆分（不屬於違規）。值為 50、60、70、80、90 與 0（不建議）；沒有該鍵時為 80，其他值視為設定錯誤。與沒有上限的類型、`allow_split` 為關的類型以及 `changelog` 無關。管理介面的類型編輯頁（CHANGELOG 除外）有下拉選單。寫了此鍵的設定無法被 1.0.22 及更早版本讀取。 對啟用拆分的類型，它也是把拆分檔案內容併回父文件的依據：父文件比該比例低 30 個百分點以上時（0 以 80 計），可以把拆分檔案的內容併回文件。 |
 | `instructions` | 額外的編輯指示（最多 2000 個字元）。它與 `[defaults] instructions`（所有種類共用）構成兩層，只會放進提示詞結尾的「來自使用者設定」區段。它們無法變更目標路徑、安全規則，或 commit 與 push 的處理方式。 |
 | `language` | 文件的語言（`ja` / `en-US` 等）。省略時會沿用既有文件的語言。這是所產生文件的語言，與畫面和輸出的語言無關（worker 的提示詞為英文，但 `language` 的行為不變）。 設定 `[defaults]` 中的 `language`（「一般」畫面的下拉選單）後，所有文件使用同一種語言，並優先於此處依類型設定的值；依類型的值可在各類型的頁面和類型列表的「詳細設定」中選擇。 |
 | `required_headings` | 維護後會檢查其是否存在的標題（最多 20 個）。 |
 | `timing` | 執行的時機。詳見後文。 |
 | `changelog` | CHANGELOG 設定（僅限 `changelog` 種類）。詳見後文。 |
 
-對於 `allow_split` 為關的類型，若已存在拆分檔案（所設的 `split_dir`，否則為 `docs/<id>` 正下方已追蹤的 `*.md`），下次維護會把它們合併回父文件並刪除拆分檔案。AGENTS 即使合併後很大也會合併。README 預設不再拆分；已拆分到 `docs/readme` 的 README 會在下次維護時合併。若要繼續拆分，請在 `[kinds.readme]` 中寫 `allow_split = true`。管理介面的類型編輯頁有「允許拆分」核取方塊，`docs list --json` / `docs show --json` 會輸出 `allowSplit`。
+對於 `allow_split` 為關的類型，若已存在拆分檔案（所設的 `split_dir`，否則為 `docs/<id>` 正下方已追蹤的 `*.md`），下次維護會把它們合併回父文件並刪除拆分檔案。AGENTS 即使合併後很大也會合併。README 預設不再拆分；已拆分到 `docs/readme` 的 README 會在下次維護時合併。若要繼續拆分，請在 `[kinds.readme]` 中寫 `allow_split = true`。管理介面的類型編輯頁有「允許拆分」核取方塊，`docs list --json` / `docs show --json` 會輸出 `allowSplit`。 對啟用拆分且有上限（`max_chars` / `max_bytes`）的類型，若父文件還有餘裕（比 `split_hint_percent` 低 30 個百分點以上；0 以 80 計），會提示 worker 把拆分檔案的內容併回父文件（併回後以低 10 個百分點為限）。被清空的拆分檔案會在下一次 commit 中刪除。若不改變父文件就清空或刪除拆分檔案，該次維護的輸出會被丟棄。
 
 **範本**只能指定為設定資料夾下的 `templates/<name>.md`（不允許儲存庫內的檔案與任意的絕對路徑；對 CHANGELOG 而言，`builtin` 是內嵌的 Keep a Changelog 範本）。執行時會檢查該檔案是否為一般檔案（不是連結）、不超過 16 KiB、為 UTF-8、不含換行與 tab 以外的控制字元、不含 `<<<`，且位於儲存庫之外；只要有任何一項檢查失敗，就不會啟動 worker、不會推進已處理位置，並略過該次執行（修正檔案後，會在下一次處理）。範本會在建立新文件時作為結構使用；對既有文件而言，則以既有的結構為優先。
 

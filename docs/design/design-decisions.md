@@ -13,6 +13,7 @@
 - **上限・必須見出しの違反で保守を止めず、再実行・分割・警告つき commit で完了させる**: 止めると HEAD が進んで以後保守されなくなるため。詳細は [limit-violation-handling.md](limit-violation-handling.md)。
 - **分割先の新規ファイル名は worker が内容に合わせて付け、Rust が形式と件数を検査する**: 固定の候補だと `section-NN.md` のような名前になるため。違反は権限モードに関係なく commit しない。詳細は [split-file-naming.md](split-file-naming.md)。
 - **分割は種類ごとの許可制（`allow_split`）にし、README は既定で分割しない。OFF の種類が既に分割済みなら親文書へ統合する**: README は 1 ファイルで読まれる文書で、詳細を別ファイルへ移すと読み手に届かないため。他の種類は既定で許す。AGENTS も、大きくても統合する。詳細は [split-dir-contract.md](../agents/split-dir-contract.md) と [split-merge-contract.md](../agents/split-merge-contract.md)。
+- **分割 ON の種類の寄せ戻しは、状態を持たない幅（基準 - 30 で開始、基準 - 10 が天井）で始め、空にした分割ファイルの削除は統合の 0 バイト化を流用する**: 上限を上げた後など、親文書に余裕があるのに分割ファイルが残るため。開始と天井の間に 20 ポイントの幅を取れば、記録なしで早めの分割（基準超え）と往復しない。worker は削除できない（restricted）ので、統合と同じく空にさせて Rust が消し、検査・削除・復元の経路を増やさない。親文書を変えない空化・直接削除は中身が失われるのでハード違反にする（分割先の挙動の変更）。戻した後の天井超えは Rust が強制しない（超えれば既存の違反と再実行・分割の経路が働く）。詳細は [split-merge-contract.md](../agents/split-merge-contract.md)。
 - **文書の上限は、利用者が書いた `max_chars` / `max_bytes` だけにする（隠れた上限を持たない）**: 上限を書いていない種類は、AGENTS も含めて上限なし。初期値と優先順位は [limit-violation-handling.md](limit-violation-handling.md)。
 - **保守履歴は「worker を起動した保守」と「失敗した回」だけを、結果と範囲だけで残す**: worker を起動せず失敗もしない回は残さない（同条件の失敗は 1 行にまとめる）。本文・差分は複製せず、パス・行数・範囲・コミット・理由だけ持つ。書き込みはベストエフォートにする。上限はリポジトリごと 200 件・全体 2,000 件。状態 DB の版は上げず表だけ足す。
 - **Git の読み取りの重複は、状態を変える操作を挟まない 1 つの連鎖の中だけで省く**: Windows の git 起動は約 40ms で、1 回の保守が数十回起動するため。共有は構造体・引数で明示し、グローバル・static のキャッシュは持たない。worker・commit・push・`restore`・fetch をまたぐ値と、安全確認の取り直しは省かない。失敗した取得は保持しない。

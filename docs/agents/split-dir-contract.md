@@ -11,4 +11,5 @@
 - 期限切れと拒否が重なったら checkpoint へ戻し、通知に `maint.split_name_invalid_no_retry`、追い修正の通知は `maint.fixup_timeout_reverted` にし、`worker_failed`・`worker_timed_out` で止める（同じ HEAD では自動で再実行しない）。
 - 読み込み: 編集できる既存の分割ファイルがあれば、`Splitting` 行で親文書の一部として扱うよう伝える（大きさに関係なく push に関係するものを読み、古い記述を直し、同じ記載指針を当てる）。直下の各 `.md` は親文書から相対パスで案内する（[split-link-check.md](split-link-check.md)）。
 - 早めの分割（`kinds::size_stage`）: 割合は `[kinds.<id>] split_hint_percent`（50・60・70・80・90、0 は提案しない、省略は 80 の `DEFAULT_SPLIT_HINT_PERCENT`、ほかは `kinds.split_hint_percent` で拒否。CHANGELOG には効かない。1.0.22 以前では未知キー）。`max_chars` か `max_bytes` の一方でも割合を超え（`n * 100 > 上限 * 割合`、u128。`SizeStage::OverHint`）上限未満なら `Early split` 行で検討を伝える（違反ではない）。上限ちょうど（`AtLimit`）と超過は `Splitting` 行だけ。`split_dir` を持たない種類と分割先へ何も置けない状態では出さない。
+- 寄せ戻し（`kinds::merge_back_room`）: 親文書が基準（`split_hint_percent`、0 は 80）の 30 ポイント以下なら、既存の分割ファイルの中身を親へ戻すよう `Merging back` 行で伝える（任意。式・天井・宛先・削除は [split-merge-contract.md](split-merge-contract.md)）。
 - 起動前の一覧に無いファイルは worker 作と区別できないため、保守中は分割先へファイルを置かない。

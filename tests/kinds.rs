@@ -17,6 +17,18 @@ fn invalid(text: &str) -> String {
     }
 }
 
+/// 廃止した全体の上限は種類の上限に使わない（種類ごとの値だけが効く。CHANGELOG も同じ）。
+#[test]
+fn retired_global_limits_do_not_change_kind_limits() {
+    let c = ok("schema = 4\n[defaults]\nmax_chars = 10\nmax_bytes = 20\n[kinds.design]\nmax_chars = 3000\n");
+    let resolve = |id: &str| {
+        kinds::resolve_kind(&c, &Document::try_from(id.to_string()).unwrap()).unwrap()
+    };
+    assert_eq!((resolve("design").max_chars, resolve("design").max_bytes), (Some(3000), None));
+    assert_eq!((resolve("readme").max_chars, resolve("readme").max_bytes), (None, None));
+    assert_eq!(resolve("changelog").max_chars, None);
+}
+
 /// カスタム種類 `architecture` を 1 つ定義し、`path` を対象パスにした設定。
 fn custom(path: &str) -> String {
     format!(
@@ -1749,7 +1761,7 @@ fn the_settings_frame_always_asks_for_links_to_split_dir_files() {
     for needle in [
         "Split directory links: every Markdown file directly under `docs/agents/`",
         "Before changing X, read docs/agents/x.md",
-        "create, rename or delete a file there, update these links in the same run",
+        "Whenever you create or rename a file there, or retire one by making it completely empty (zero bytes; the program deletes it, so do not delete it yourself), update these links in the same run.",
     ] {
         assert!(frame.contains(needle), "{needle}\n{frame}");
     }
@@ -2284,4 +2296,289 @@ fn fixup_prompt_tells_kinds_without_a_split_dir_to_condense_in_place() {
         !prompt.contains("Start by splitting right away"),
         "{prompt}"
     );
+}
+
+#[test]
+fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() {
+    let readme = |extra: &str| {
+        resolve(
+            &format!("[kinds.readme]\nallow_split = true\n{extra}"),
+            "\"README.md\"",
+        )
+        .remove(0)
+    };
+    let k = readme("max_chars = 100\n");
+    // 基準 80: 50% ちょうどまで開き、1 つ超えると閉じる。天井は 70%。
+    let room = kinds::merge_back_room(&k, 50, 9999).unwrap();
+    assert_eq!(
+        (room.percent, room.cap_percent, room.chars, room.bytes),
+        (50, 70, Some(20), None)
+    );
+    assert_eq!(kinds::merge_back_room(&k, 51, 0), None);
+    assert_eq!(kinds::merge_back_room(&k, 0, 0).unwrap().chars, Some(70));
+    // 設定のあるすべての上限が条件を満たすときだけ。一方が外れれば None。
+    let both = readme("max_chars = 100\nmax_bytes = 200\n");
+    let room = kinds::merge_back_room(&both, 50, 100).unwrap();
+    assert_eq!((room.percent, room.chars, room.bytes), (50, Some(20), Some(40)));
+    assert_eq!(kinds::merge_back_room(&both, 50, 101), None);
+    assert_eq!(kinds::merge_back_room(&both, 51, 100), None);
+    // 上限が 1 つも無い種類は範囲外。
+    assert_eq!(kinds::merge_back_room(&readme(""), 0, 0), None);
+    // 0（提案しない）は 80 で代用する。
+    let off = readme("max_chars = 100\nsplit_hint_percent = 0\n");
+    assert!(kinds::merge_back_room(&off, 50, 0).is_some());
+    assert_eq!(kinds::merge_back_room(&off, 51, 0), None);
+    // 50 は 20% まで開いて 40% が天井、90 は 60% まで開いて 80% が天井。
+    let low = readme("max_chars = 100\nsplit_hint_percent = 50\n");
+    let room = kinds::merge_back_room(&low, 20, 0).unwrap();
+    assert_eq!((room.cap_percent, room.chars), (40, Some(20)));
+    assert_eq!(kinds::merge_back_room(&low, 21, 0), None);
+    let high = readme("max_chars = 100\nsplit_hint_percent = 90\n");
+    let room = kinds::merge_back_room(&high, 60, 0).unwrap();
+    assert_eq!((room.cap_percent, room.chars), (80, Some(20)));
+    assert_eq!(kinds::merge_back_room(&high, 61, 0), None);
+    // 割り切れない上限は切り捨てた天井で数える（101 の 70% = 70.7 → 70）。
+    let odd = readme("max_chars = 101\n");
+    assert_eq!(kinds::merge_back_room(&odd, 40, 0).unwrap().chars, Some(30));
+    // u64 の最大でもあふれない。
+    let mut huge = readme("max_chars = 100\n");
+    huge.max_chars = Some(u64::MAX);
+    let room = kinds::merge_back_room(&huge, 0, 0).unwrap();
+    assert_eq!(room.chars, Some((u128::from(u64::MAX) * 70 / 100) as u64));
+    assert_eq!(kinds::merge_back_room(&huge, u64::MAX, 0), None);
+}
+
+/// 寄せ戻しの枠を作る小さな共通部品。README（上限 1000 文字）、本体の大きさ `n`、分割ファイル `children`。
+fn merge_back_frame(name: &str, extra: &str, parent: &str, children: &[(&str, usize)]) -> String {
+    let root = split_repo(name);
+    write(&root, "README.md", parent);
+    for (file, size) in children {
+        write(&root, file, &"x".repeat(*size));
+    }
+    commit_all(&root);
+    let kinds = resolve(
+        &format!("[kinds.readme]\nallow_split = true\nmax_chars = 1000\n{extra}"),
+        "\"README.md\"",
+    );
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    settings_frame(&root, &scope, &active, &[])
+}
+
+fn readme_of(links: &[&str], filler: usize) -> String {
+    let mut text = String::from("# 題\n");
+    for l in links {
+        text.push_str(&format!("[詳細]({l})\n"));
+    }
+    text.push_str(&"a".repeat(filler));
+    text
+}
+
+#[test]
+fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_split_files() {
+    let a = "docs/readme/a.md";
+    let b = "docs/readme/b.md";
+    let line = |frame: &str| {
+        frame
+            .lines()
+            .find(|l| l.starts_with("- Merging back:"))
+            .map(str::to_string)
+    };
+    // 余裕がある（500 文字以下）。天井は 70% = 700 文字。a は余裕に収まり、b は収まらない。
+    let parent = readme_of(&[a, b], 200);
+    let used = parent.chars().count();
+    let frame = merge_back_frame("mb-fits", "", &parent, &[(a, 300), (b, 700)]);
+    let merging = line(&frame).unwrap_or_else(|| panic!("{frame}"));
+    assert!(
+        merging.contains(&format!("README.md is at {}% of its limit", used * 100 / 1000)),
+        "{merging}"
+    );
+    for needle in [
+        "well under the 70% it may reach",
+        "into `docs/readme/`",
+        "; other files may come back whole too, smallest first, when the document reads better with them. ",
+        "Files that fit whole: docs/readme/a.md (300 characters, 300 bytes).",
+        &format!("README.md may grow by at most {} characters", 700 - used),
+        "at or below 70% of its limit",
+        "make the file completely empty (zero bytes); the program deletes it.",
+        "Do not delete or rename files there yourself",
+        "never empty a file before its content is in the document.",
+    ] {
+        assert!(merging.contains(needle), "{needle}\n{merging}");
+    }
+    assert!(!merging.contains("b.md ("), "{merging}");
+    assert!(!frame.contains("Early split"), "{frame}");
+    // どれも収まらなければ、その旨を書く。
+    let frame = merge_back_frame("mb-nofit", "", &parent, &[(a, 600), (b, 700)]);
+    assert!(
+        line(&frame)
+            .unwrap()
+            .contains("No whole file fits; move back only short rules or key points."),
+        "{frame}"
+    );
+    // 開始の割合（500 文字）を超えると出ない。
+    let big = readme_of(&[a], 600);
+    assert!(line(&merge_back_frame("mb-big", "", &big, &[(a, 10)])).is_none());
+    // 分割ファイルが無ければ出ない。
+    assert!(line(&merge_back_frame("mb-none", "", &parent, &[])).is_none());
+    // 上限の無い種類（分割先も無い）には出ない。
+    let root = split_repo("mb-unlimited");
+    write(&root, "README.md", &parent);
+    write(&root, a, "x");
+    commit_all(&root);
+    let kinds = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    assert!(line(&settings_frame(&root, &scope, &active, &[])).is_none());
+    // 早めの分割と同時には出ない（81% 以上は Early split だけ）。
+    let early = readme_of(&[a], 850);
+    let frame = merge_back_frame("mb-early", "", &early, &[(a, 10)]);
+    assert!(frame.contains("Early split"), "{frame}");
+    assert!(line(&frame).is_none(), "{frame}");
+}
+
+#[test]
+fn merging_back_uses_the_agents_wording_and_never_targets_the_override_file() {
+    let root = split_repo("mb-agents");
+    let agents = "# 規約\nBefore changing X, read docs/agents/x.md\n";
+    write(&root, "AGENTS.md", agents);
+    write(&root, "AGENTS.override.md", "# 個人用\n");
+    write(&root, "docs/agents/x.md", &"y".repeat(50));
+    write(&root, "docs/agents/y.md", "付き合い\n");
+    commit_all(&root);
+    let kinds = resolve("[kinds.agents]\nmax_chars = 1000\n", "\"AGENTS.md\"");
+    let scope = Scope {
+        agents: vec![root.join("AGENTS.md"), root.join("AGENTS.override.md")],
+        ..Scope::default()
+    };
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    let lines: Vec<&str> = frame
+        .lines()
+        .filter(|l| l.starts_with("- Merging back:"))
+        .collect();
+    // 行は AGENTS.md の 1 つだけ（AGENTS.override.md は宛先にしない）。案内の無い y.md も最も浅い AGENTS.md へ。
+    assert_eq!(lines.len(), 1, "{frame}");
+    let line = lines[0];
+    assert!(line.contains("AGENTS.md is at "), "{line}");
+    assert!(
+        line.contains("; keep per-topic details in their files. Files that fit whole: "),
+        "{line}"
+    );
+    assert!(
+        line.contains("docs/agents/x.md (50 characters, 50 bytes)")
+            && line.contains("docs/agents/y.md"),
+        "{line}"
+    );
+    assert!(!line.contains("smallest first"), "{line}");
+}
+
+#[test]
+fn emptied_split_files_need_their_links_removed_instead_of_a_split_link() {
+    let root = git_repo("mb-check");
+    write(
+        &root,
+        "README.md",
+        "# 題\n[あ](docs/readme/live.md)\n[空](./docs/readme/empty.md)\n[消](docs/readme/gone.md)\n",
+    );
+    write(&root, "docs/readme/live.md", "中身\n");
+    write(&root, "docs/readme/empty.md", "\u{feff} \n");
+    write(&root, "docs/readme/unlinked-empty.md", "");
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 1000\n",
+        "\"README.md\"",
+    );
+    let files: Vec<String> = [
+        "README.md",
+        "docs/readme/live.md",
+        "docs/readme/empty.md",
+        "docs/readme/gone.md",
+        "docs/readme/unlinked-empty.md",
+    ]
+    .map(String::from)
+    .to_vec();
+    let describe = |found: &[kinds::Violation]| -> Vec<String> {
+        found
+            .iter()
+            .map(|v| match v {
+                kinds::Violation::StaleMergeLink { path, file, .. } => format!("stale:{path}:{file}"),
+                kinds::Violation::MissingSplitLink { file, .. } => format!("missing:{file}"),
+                kinds::Violation::UnmergedSplitFile { file, .. } => format!("unmerged:{file}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    // 空の分割ファイルは案内を求められず、残った案内は消えた・空のものだけ指摘する。中身のある分割ファイルは
+    // 統合の対象ではない（寄せ戻しは任意）。
+    let found = kinds::check_documents(&root, &kinds, &files);
+    assert!(found.iter().all(|v| v.is_soft()));
+    assert_eq!(
+        describe(&found),
+        [
+            "stale:README.md:docs/readme/empty.md",
+            "stale:README.md:docs/readme/gone.md"
+        ]
+    );
+    // 案内を消せば違反は無い。
+    write(&root, "README.md", "# 題\n[あ](docs/readme/live.md)\n");
+    assert!(kinds::check_documents(&root, &kinds, &files).is_empty());
+    // 予約名の空ファイルは対象外で、従来どおり案内を求める。
+    write(&root, "docs/readme/AGENTS.md", "");
+    let mut with_reserved = files.clone();
+    with_reserved.push("docs/readme/AGENTS.md".into());
+    let missing: Vec<String> = describe(&kinds::check_documents(&root, &kinds, &with_reserved))
+        .into_iter()
+        .filter(|d| d.starts_with("missing:"))
+        .collect();
+    assert_eq!(missing, ["missing:docs/readme/AGENTS.md"]);
+    // 案内を直す追い修正の文は、消えたファイルの案内を消すよう伝える。
+    let prompt = kinds::fixup_prompt(
+        &kinds,
+        &[kinds::Violation::StaleMergeLink {
+            name: "README".into(),
+            path: "README.md".into(),
+            file: "docs/readme/empty.md".into(),
+        }],
+        &files,
+        &[],
+    );
+    assert!(
+        prompt.contains("README.md: it still links to `docs/readme/empty.md`"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn merging_back_never_offers_reserved_name_files_in_the_split_dir() {
+    let root = split_repo("mb-reserved");
+    write(
+        &root,
+        "README.md",
+        "# 題\n[a](docs/readme/a.md)\n[別](docs/readme/AGENTS.md)\n",
+    );
+    write(&root, "docs/readme/a.md", "中身\n");
+    write(&root, "docs/readme/AGENTS.md", "別の種類\n");
+    commit_all(&root);
+    let kinds = resolve(
+        "[kinds.readme]\nallow_split = true\nmax_chars = 1000\n",
+        "\"README.md\"",
+    );
+    let scope = Scope {
+        readme: vec![root.join("README.md")],
+        ..Scope::default()
+    };
+    let active: Vec<&ResolvedKind> = kinds.iter().collect();
+    let frame = settings_frame(&root, &scope, &active, &[]);
+    let line = frame
+        .lines()
+        .find(|l| l.starts_with("- Merging back:"))
+        .unwrap_or_else(|| panic!("{frame}"));
+    assert!(line.contains("docs/readme/a.md ("), "{line}");
+    assert!(!line.contains("AGENTS.md"), "{line}");
 }

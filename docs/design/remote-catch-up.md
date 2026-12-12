@@ -19,6 +19,7 @@
 - 確かめられたら（パスの `git status` が空）`discarded` つきの完了にし、`maint.remote_advanced_stashed`（stash の名前・sha・パス）で知らせる。履歴は `rejected`、位置は進む。
 - stash が失敗したら完了にせず `maint.publish_failed`（operation=`stash`）。記録だけできていれば `maint.stash_incomplete` で sha を知らせる。
 - `merge` が期限切れ・起動失敗なら結果が分からないので、stash せず `maint.git_stuck`（`.git/index.lock` の有無つき）で止める。
+- 記録と一致すれば stash せず捨てる: 退避する全パスの現在の内容が `after` と一致し（`maint.remote_advanced_stashed_edited` を出す比較と同じ。読めなければ不一致）、index が HEAD のままか作業ツリーと同じ（staged で変更なし）で、HEAD の内容が `before` と同じなら、次の push で作り直すので使われない stash を溜めないよう、出力のパスだけを変更前へ戻す（追跡済みは `git restore --source=HEAD --staged --worktree` を literal pathspec で。改行の変換で合わなければ HEAD の blob をそのまま書く。変更前に無い新規は index と実体を消す。`index_consistent_with_worktree` / `head_matches_before` / `discard_recorded_output`）。実行中の同時編集は記録との一致だけでは区別できないので「利用者の編集が無い」とは断定せず、`maint.remote_advanced_discarded` は「記録と一致した」と知らせる。パスの `git status` が空になったら `discarded` つきの完了にする（履歴は `rejected`、位置は進む）。戻せなければ完了にせず `maint.publish_failed`（operation=`restore`）。次のどれかなら常に stash のまま: 1 パスでも記録と違う・判定できない、同時編集の疑い（`concurrent`、記録の `concurrent` / `concurrent_suspect`。[concurrent-bypass-changes.md](concurrent-bypass-changes.md)）、引き継ぎのある回（`carried`。[head-change-carry-over.md](head-change-carry-over.md) の「引き継いだパスは HEAD の内容へ戻さない」）、HEAD の内容が `before` と違う。
 - `discard_outputs` は使わない（ハード違反の戻しだけが使う）。
 
 commit 後に push が拒否された場合は [own-commit-rebase.md](own-commit-rebase.md)。

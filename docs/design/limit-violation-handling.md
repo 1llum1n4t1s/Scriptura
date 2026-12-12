@@ -8,4 +8,4 @@
 
 ## 上限の初期値と優先順位
 
-既定の 3000 文字は、新しく作る `config.toml` の `[kinds.agents]`・`[kinds.design]` と、管理画面の種類の表の追加行で新しく作るカスタム種類の初期値として明示的に書き込む（README・CHANGELOG と既存の設定には書かない）。AGENTS の固定バイト数の検査は誤って入った隠れた上限で、撤去した。`[defaults]` の上限は種類ごとの上限より優先する。
+既定の 3000 文字は、新しく作る `config.toml` の `[kinds.agents]`・`[kinds.design]` と、管理画面の種類の表の追加行で新しく作るカスタム種類の初期値として明示的に書き込む（README・CHANGELOG と既存の設定には書かない）。AGENTS の固定バイト数の検査は誤って入った隠れた上限で、撤去した。上限は種類ごとにだけ設定する。`[defaults]` の `max_chars` / `max_bytes` は、全体の値が種類ごとの欄を黙って上書きし分かりにくかったため廃止した。既存の設定を壊れ扱いにしないよう読み込むが使わず、`config::update_in` の保存で消し、残っている間は doctor が `defaultsLimits`（info）で案内する。

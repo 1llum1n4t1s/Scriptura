@@ -488,23 +488,20 @@ impl Fixture {
             }
         }
     }
-    /// 出力が stash に退避されて完了になり（出力は消えず stash にある）、作業ツリーに文書の出力が残らず、
-    /// ローカルの HEAD は動いていない。stash には出力のパスだけが入る。
-    fn assert_output_stashed_for_remote(&self, head_before: &str, output: &str) {
+    /// 出力が記録どおり（利用者の編集なし）なので stash せず変更前へ戻して捨て、完了になる。stash は増えず、
+    /// 作業ツリーにも index にも出力が残らず、ローカルの HEAD は動いていない。
+    fn assert_output_discarded_for_remote(&self, head_before: &str) {
         let state = self.state();
         assert_eq!(state["phase"], "complete", "{state}");
         let message = state["discarded"].as_str().unwrap_or_default();
-        assert!(message.contains("stash") && message.contains("AGENTS.md"), "{state}");
+        assert!(message.contains("AGENTS.md") && message.contains("破棄"), "{state}");
+        assert!(!message.contains("stash に退避"), "{state}");
         assert!(state["commit"].is_null() || state["commit"] == "", "{state}");
         assert_eq!(self.agents_text(), "instructions");
         assert_eq!(self.head(), head_before);
-        // 取得で追跡ブランチを進めない（進めると、poll が次の保守を始められなくなる）。
         assert_eq!(self.git(&["rev-parse", "origin/main"]).trim(), head_before);
         assert_eq!(self.git(&["diff", "--cached", "--name-only"]), "");
-        assert_eq!(self.git(&["stash", "list"]).lines().count(), 1);
-        assert!(self.git(&["stash", "list"]).contains("Scriptura"));
-        assert_eq!(self.git(&["stash", "show", "--name-only", "stash@{0}"]).trim(), "AGENTS.md");
-        assert_eq!(self.git(&["show", "stash@{0}:AGENTS.md"]), output);
+        assert_eq!(self.git(&["stash", "list"]), "");
     }
     /// 別のクローンから、リモートへ 1 commit を push する（bot の自動マージ相当）。追跡ブランチは進まない。
     fn bot_push(&self, file: &str) {
@@ -537,7 +534,7 @@ fn a_remote_that_changed_an_allowed_document_the_worker_left_alone_stashes_the_o
     f.push_change("one");
     let head = f.head();
     f.maintain_after_setup(Some("README.md"), false);
-    f.assert_output_stashed_for_remote(&head, "worker output");
+    f.assert_output_discarded_for_remote(&head);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
 }
 
@@ -556,7 +553,7 @@ fn a_staged_record_is_stashed_without_leaving_anything_in_the_index() {
     let head = f.head();
     f.bot_push("AGENTS.md");
     let _ = f.maintain();
-    f.assert_output_stashed_for_remote(&head, "changed");
+    f.assert_output_discarded_for_remote(&head);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
 }
 
@@ -616,7 +613,7 @@ fn a_remote_that_touched_the_output_path_stashes_the_output() {
     f.push_change("one");
     let head = f.head();
     f.maintain_after_setup(Some("AGENTS.md"), false);
-    f.assert_output_stashed_for_remote(&head, "worker output");
+    f.assert_output_discarded_for_remote(&head);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
 }
 
@@ -627,7 +624,7 @@ fn a_remote_that_is_not_a_descendant_stashes_the_output() {
     f.push_change("one");
     let head = f.head();
     f.maintain_after_setup(None, true);
-    f.assert_output_stashed_for_remote(&head, "worker output");
+    f.assert_output_discarded_for_remote(&head);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
 }
 
@@ -641,7 +638,7 @@ fn a_fast_forward_blocked_by_local_changes_stashes_only_the_output_and_keeps_the
     fs::write(f.root.join("source.txt"), "local dirty").unwrap();
     f.maintain_after_setup(Some("source.txt"), false);
     // stash には出力のパスだけが入り、利用者の編集は作業ツリーに残る。
-    f.assert_output_stashed_for_remote(&head, "worker output");
+    f.assert_output_discarded_for_remote(&head);
     assert_eq!(fs::read_to_string(f.root.join("source.txt")).unwrap(), "local dirty");
 }
 
@@ -8946,4 +8943,208 @@ fn site_removal_does_not_pull_in_manual_documents() {
     assert_eq!(f.hook("Stop"), None);
     f.assert_changelog_deleted_and_pushed();
     assert_eq!(f.state()["kinds"], json!(["agents", "design"]));
+}
+
+// ---------------------------------------------------------------------------
+// 分割 ON の種類の寄せ戻し（空にした分割ファイルを Rust が消す）
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// 分割を許す README（上限 1000 文字）と、案内されている分割ファイル `docs/readme/a.md` を push した直後の環境。
+    fn merge_back_fixture(permission: Permission, edit: impl FnOnce(&mut Config)) -> Fixture {
+        let mut config = readme_limit_config(permission, 1000);
+        edit(&mut config);
+        let f = Fixture::with_config(Some(config));
+        f.commit_push_file("README.md", MERGE_README);
+        f.commit_push_file("docs/readme/a.md", MERGE_BODY);
+        f.hook("UserPromptSubmit");
+        f.push_change("later");
+        f
+    }
+}
+
+/// 最初の worker のプロンプトの `Merging back` 行。
+fn merging_back_line(f: &Fixture) -> String {
+    f.prompt_of_run(1)
+        .lines()
+        .find(|l| l.starts_with("- Merging back:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn an_emptied_split_file_is_deleted_and_committed_with_its_parent() {
+    for permission in BOTH {
+        let f = Fixture::merge_back_fixture(permission, |_| {});
+        let head = f.head();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "\u{feff} \n",
+        }]));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        // 1 回目のプロンプトに寄せ戻しの行と、収まる分割ファイルが入る。
+        let line = merging_back_line(&f);
+        assert!(
+            line.contains("README.md is at ") && line.contains("docs/readme/a.md ("),
+            "{line}"
+        );
+        assert_ne!(f.head(), head);
+        let files = f.head_files();
+        assert!(
+            files.contains(&"README.md".to_string())
+                && files.contains(&"docs/readme/a.md".to_string()),
+            "{files:?}"
+        );
+        assert!(!f.root.join("docs/readme").exists());
+        assert_eq!(f.tracked("docs/readme"), "");
+        assert_eq!(f.git(&["status", "--porcelain"]), "");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete");
+        assert!(state.get("limit_warning").is_none(), "{state}");
+        assert!(state["after"]["docs/readme/a.md"].is_null());
+        assert_eq!(f.worker_runs(), 1);
+    }
+}
+
+#[test]
+fn an_emptied_split_file_without_a_parent_change_is_discarded() {
+    for permission in BOTH {
+        let f = Fixture::merge_back_fixture(permission, |_| {});
+        let head = f.head();
+        f.writes(json!([{f.merge_path("a.md"): ""}]));
+        f.hook("Stop");
+        assert_eq!(f.head(), head, "{permission:?}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+            MERGE_BODY
+        );
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        let discarded = state["discarded"].as_str().unwrap();
+        assert!(
+            discarded.contains("docs/readme/a.md") && discarded.contains("失われる"),
+            "{discarded}"
+        );
+    }
+}
+
+#[test]
+fn a_split_file_deleted_by_the_worker_without_a_parent_change_is_discarded() {
+    // 分割先の削除は、親文書を変えないと中身が失われるのでハード違反（挙動の変更。文書に明記）。
+    let f = Fixture::merge_back_fixture(Permission::Bypass, |_| {});
+    let head = f.head();
+    f.writes(json!([{f.merge_path("a.md"): null}]));
+    f.hook("Stop");
+    let state = f.state();
+    assert_eq!(f.head(), head, "{state}");
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert!(
+        state["discarded"]
+            .as_str()
+            .is_some_and(|d| d.contains("docs/readme/a.md")),
+        "{state}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+        MERGE_BODY
+    );
+}
+
+#[test]
+fn a_link_left_after_the_split_file_is_emptied_gets_a_fixup_then_the_file_is_deleted() {
+    for permission in BOTH {
+        let f = Fixture::merge_back_fixture(permission, |_| {});
+        f.writes(json!([
+            {
+                f.readme_path(): format!("{MERGE_README}{MERGE_BODY}"),
+                f.merge_path("a.md"): "",
+            },
+            {f.readme_path(): format!("# 題\n{MERGE_BODY}")},
+        ]));
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        assert_eq!(f.worker_runs(), 2);
+        let second = f.prompt_of_run(2);
+        assert!(
+            second.contains("README.md: it still links to `docs/readme/a.md`"),
+            "{second}"
+        );
+        assert!(!f.root.join("docs/readme").exists());
+        assert_eq!(f.tracked("docs/readme"), "");
+        assert!(f.state().get("limit_warning").is_none());
+    }
+}
+
+#[test]
+fn new_or_reserved_name_split_files_are_never_deleted() {
+    for permission in BOTH {
+        // 別の種類の組み込み名と、今回作って空にした新規ファイルは、空でも消さない。
+        {
+            let f = Fixture::merge_back_fixture(permission, |_| {});
+            f.commit_push_file("docs/readme/AGENTS.md", "別の種類\n");
+            f.push_change("again");
+            f.writes(json!([{
+                f.readme_path(): format!("# 題\n{MERGE_BODY}\n[AGENTS](docs/readme/AGENTS.md)\n"),
+                f.merge_path("a.md"): "",
+                f.merge_path("AGENTS.md"): "",
+                f.merge_path("install-guide.md"): "",
+            }]));
+            f.hook("Stop");
+            let state = f.state();
+            assert_eq!(state["phase"], "complete", "{permission:?} {state}");
+            assert!(!f.root.join("docs/readme/a.md").exists());
+            for kept in ["AGENTS.md", "install-guide.md"] {
+                assert!(f.root.join("docs/readme").join(kept).exists(), "{kept}");
+            }
+        }
+        // 利用者が変更中のものと未追跡のものは、そもそも編集対象に入らず、そのまま残る。
+        let f = Fixture::merge_back_fixture(permission, |_| {});
+        f.commit_push_file("docs/readme/b.md", "B\n");
+        f.push_change("again");
+        fs::write(f.root.join("docs/readme/b.md"), "B を編集中\n").unwrap();
+        fs::write(f.root.join("docs/readme/c.md"), "").unwrap();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "",
+        }]));
+        f.hook("Stop");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{permission:?} {state}");
+        assert!(state["before"].get("docs/readme/b.md").is_none());
+        assert!(!f.root.join("docs/readme/a.md").exists());
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/b.md")).unwrap(),
+            "B を編集中\n"
+        );
+        assert!(f.root.join("docs/readme/c.md").exists());
+    }
+}
+
+#[test]
+fn a_deleted_split_file_is_restored_when_another_hard_violation_discards_the_output() {
+    for permission in BOTH {
+        let f = Fixture::merge_back_fixture(permission, |c| {
+            c.defaults.documents = vec![Document::Readme, Document::Changelog];
+        });
+        f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+        f.push_change("changelog");
+        let head = f.head();
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}"),
+            f.merge_path("a.md"): "",
+            f.changelog_path(): KAC_CHANGELOG.replace("- 初版", "- 初版!"),
+        }]));
+        f.hook("Stop");
+        assert_eq!(f.head(), head, "{permission:?}");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{state}");
+        assert!(state["discarded"].is_string(), "{state}");
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/readme/a.md")).unwrap(),
+            MERGE_BODY
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("README.md")).unwrap(),
+            MERGE_README
+        );
+    }
 }

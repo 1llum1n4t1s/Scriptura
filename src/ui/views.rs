@@ -617,8 +617,6 @@ pub struct KindRow {
     /// 「詳細設定」を開いて描く（`?open=<id>`）。
     pub open: bool,
     pub limits: String,
-    /// 全体の上限（`[defaults]`）が効く行。欄は設定ファイル上の値のままで、実効値と注記を添える。
-    pub global_limits: bool,
     /// 全体の言語（`[defaults].language`）が設定されている（種類ごとの言語より優先する）。
     pub global_language: bool,
     pub template: String,
@@ -631,7 +629,7 @@ pub struct KindRow {
     pub form: KindForm,
 }
 
-/// 「設定 › 文書」タブ。上段は「すべての文書に共通の設定」（既定の対象・言語・上限・共通の指示・除外。
+/// 「設定 › 文書」タブ。上段は「すべての文書に共通の設定」（既定の対象・言語・共通の指示・除外。
 /// 1 フォーム・版つきの 1 回の保存）、下段は種類の一覧。
 #[derive(Template)]
 #[template(path = "ui/documents.html")]
@@ -640,8 +638,6 @@ pub struct DocumentsPage {
     pub revision: String,
     pub documents: Vec<Choice>,
     pub languages: Vec<Choice>,
-    pub max_chars: String,
-    pub max_bytes: String,
     pub ph_no_limit: String,
     pub instructions: String,
     pub instructions_max: usize,

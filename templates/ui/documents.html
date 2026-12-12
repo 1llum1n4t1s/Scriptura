@@ -16,16 +16,7 @@
       {% endfor %}</div>
       <p class="note">{{ crate::locale::tr("ui.documents.defaults_note") }}</p>
     </fieldset>
-    <div class="pair">
-      <label>{{ crate::locale::tr("ui.documents.language") }}<select name="language">{% for c in languages %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
-      <fieldset class="choices"><legend>{{ crate::locale::tr("ui.documents.limits") }}</legend>
-        <div class="row">
-          <label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="max_chars" inputmode="numeric" value="{{ max_chars }}" placeholder="{{ ph_no_limit }}"></label>
-          <label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="max_bytes" inputmode="numeric" value="{{ max_bytes }}" placeholder="{{ ph_no_limit }}"></label>
-        </div>
-        <p class="note">{{ crate::locale::tr("ui.documents.limits_note") }}</p>
-      </fieldset>
-    </div>
+    <label>{{ crate::locale::tr("ui.documents.language") }}<select name="language">{% for c in languages %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label>
     <label>{{ crate::locale::tr1("ui.documents.instructions", "max", instructions_max) }}<textarea name="instructions" rows="4" data-max="{{ instructions_max }}">{{ instructions }}</textarea><span class="counter" data-for="instructions"></span></label>
     <label>{{ crate::locale::tr("ui.documents.exclude") }}<textarea name="exclude" rows="3">{{ exclude }}</textarea></label>
     <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.common.save") }}</button></div>
@@ -41,7 +32,7 @@
       <tbody>
       {% for k in kinds %}<tr>
         <td><input type="hidden" name="k.{{ k.id }}.row" value="1">{% if k.is_new %}<div class="new-kind-id"><label>{{ k.name }}<input name="k.new.id" pattern="[a-z][a-z0-9\-]{0,31}" placeholder="architecture" autocomplete="off"></label><p class="note">{{ crate::locale::tr("ui.kind.id") }}</p></div>{% else %}{{ k.name }}{% if !k.builtin %} <span class="tag">{{ crate::locale::tr("cli.docs.custom") }}</span>{% endif %}{% if k.customized %} <span class="tag">{{ crate::locale::tr("ui.kinds.customized") }}</span>{% endif %}{% endif %}</td>
-        <td>{% if k.form.is_changelog %}{{ k.limits }}{% else %}<input type="hidden" name="k.{{ k.id }}.limits_field" value="1"><div class="cell-pair"><label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="k.{{ k.id }}.max_chars" inputmode="numeric" value="{{ k.form.max_chars }}" placeholder="{{ ph_no_limit }}"></label><label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="k.{{ k.id }}.max_bytes" inputmode="numeric" value="{{ k.form.max_bytes }}" placeholder="{{ ph_no_limit }}"></label></div>{% if k.global_limits %}<p class="note kind-effective">{{ k.limits }}<br>{{ crate::locale::tr("ui.kind.limits_note") }}</p>{% endif %}{% endif %}</td>
+        <td>{% if k.form.is_changelog %}{{ k.limits }}{% else %}<input type="hidden" name="k.{{ k.id }}.limits_field" value="1"><div class="cell-pair"><label>{{ crate::locale::tr("ui.kind.max_chars") }}<input name="k.{{ k.id }}.max_chars" inputmode="numeric" value="{{ k.form.max_chars }}" placeholder="{{ ph_no_limit }}"></label><label>{{ crate::locale::tr("ui.kind.max_bytes") }}<input name="k.{{ k.id }}.max_bytes" inputmode="numeric" value="{{ k.form.max_bytes }}" placeholder="{{ ph_no_limit }}"></label></div>{% endif %}</td>
         <td><select name="k.{{ k.id }}.timing_when" aria-label="{{ crate::locale::tr("ui.kind.summary_timing") }}">{% for c in k.form.timing_when %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></td>
         <td>{% if k.form.is_changelog %}-{% else %}<input type="hidden" name="k.{{ k.id }}.allow_split_field" value="1"><input type="hidden" name="k.{{ k.id }}.split_hint_field" value="1"><div class="cell-pair"><label class="checkbox"><input type="checkbox" name="k.{{ k.id }}.allow_split" value="1"{% if k.form.allow_split %} checked{% endif %}>{{ crate::locale::tr("ui.kind.allow_split") }}</label><label>{{ crate::locale::tr("ui.kind.split_hint") }}<select name="k.{{ k.id }}.split_hint_percent">{% for c in k.form.split_hint_percent %}<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>{% endfor %}</select></label></div>{% endif %}</td>
         <td>{% if k.template == "none" %}-{% else %}<code>{{ k.template }}</code>{% endif %}</td>

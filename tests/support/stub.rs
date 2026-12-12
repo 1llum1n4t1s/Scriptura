@@ -79,6 +79,11 @@ fn main() {
             };
             for (path, value) in writes.as_object().unwrap() {
                 let target = PathBuf::from(path);
+                // null は、そのファイルを worker が消した動作（空の親フォルダーは残す）。
+                if value.is_null() {
+                    let _ = fs::remove_file(target);
+                    continue;
+                }
                 if let Some(p) = target.parent() {
                     fs::create_dir_all(p).unwrap();
                 }

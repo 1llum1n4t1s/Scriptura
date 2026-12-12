@@ -26,7 +26,7 @@ Other commands (`--json` except `ui`): `watch list|add|remove|exclude|branches`,
 
 `config.toml` in `%LOCALAPPDATA%\Scriptura`, `~/Library/Application Support/Scriptura` or `~/.config/scriptura` (override: `SCRIPTURA_CONFIG` / `SCRIPTURA_HOME`), never from a repository. Broken or too-new settings mean "do nothing". Saves are `schema = 4` (`[watch]` `folders` / `exclude` / `branches`), with history in the state folder; schemas 1-3 are converted on load and their repository registrations are dropped, so run `scriptura watch add --path <folder>` after updating.
 
-`[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `split_hint_percent` (0 or 50/60/70/80/90; default 80), `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns. Configs with `split_hint_percent` need 1.0.23+, and those with `skip_sites` or `sites` need 1.2.6+.
+`[kinds.<id>]` sets `paths`, `guidance`, `template`, limits, `allow_split` (off for README), `split_dir`, `split_hint_percent` (0 or 50/60/70/80/90; default 80; also the basis for merging split files back into a roomy parent document, where 0 counts as 80), `instructions`, `language`, `required_headings` and `[timing]` (`when`, `paths`, `min_interval_hours`). Sensitive files (`.env*`, keys, `.git/config`) are denied to the worker under `restricted`; `exclude` adds patterns. Configs with `split_hint_percent` need 1.0.23+, and those with `skip_sites` or `sites` need 1.2.6+.
 
 The admin UI (`scriptura ui`, `127.0.0.1` only, 9 languages) edits settings, history and diagnostics.
 

@@ -2110,9 +2110,6 @@ fn kind_rows(state: &AppState, cur: &Current, open: Option<&str>) -> Vec<KindRow
                 open: open == Some(k.id()),
                 limits: limits_text(&k),
                 global_language,
-                global_limits: !form.is_changelog
-                    && (cur.config.defaults.max_chars.is_some()
-                        || cur.config.defaults.max_bytes.is_some()),
                 template: template_text(&k.template),
                 customized: cur.config.kinds.contains_key(k.id()),
                 resolved: resolved_summary(&cur.config, k.id()),
@@ -2135,7 +2132,6 @@ fn kind_rows(state: &AppState, cur: &Current, open: Option<&str>) -> Vec<KindRow
             open: open == Some(NEW_KIND_ROW),
             limits: String::new(),
             global_language,
-            global_limits: false,
             template: "none".to_string(),
             customized: false,
             resolved: Vec::new(),
@@ -2166,8 +2162,6 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQ
         revision: cur.revision.to_string(),
         documents: document_choices(&cur.config, &cur.config.defaults.documents),
         languages: document_language_choices(cur.config.defaults.language.as_deref()),
-        max_chars: num_text(cur.config.defaults.max_chars),
-        max_bytes: num_text(cur.config.defaults.max_bytes),
         ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
         instructions: cur.config.defaults.instructions.clone(),
         instructions_max: kinds::INSTRUCTIONS_MAX_CHARS,
@@ -2186,8 +2180,6 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQ
 struct DocumentDefaults {
     documents: Vec<Document>,
     language: Option<String>,
-    max_chars: Option<u64>,
-    max_bytes: Option<u64>,
     instructions: String,
     exclude: Vec<String>,
 }
@@ -2196,8 +2188,6 @@ struct DocumentDefaults {
 fn apply_document_defaults(c: &mut Config, v: DocumentDefaults) -> Result<(), String> {
     c.defaults.documents = v.documents;
     c.defaults.language = v.language;
-    c.defaults.max_chars = v.max_chars;
-    c.defaults.max_bytes = v.max_bytes;
     c.defaults.instructions = v.instructions;
     c.defaults.exclude = v.exclude;
     Ok(())
@@ -2221,19 +2211,9 @@ pub async fn documents_save(
         Ok(d) => d,
         Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
     };
-    let max_chars = match parse_limit(&form, "max_chars", crate::t!("ui.kind.max_chars")) {
-        Ok(v) => v,
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-    };
-    let max_bytes = match parse_limit(&form, "max_bytes", crate::t!("ui.kind.max_bytes")) {
-        Ok(v) => v,
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
-    };
     let values = DocumentDefaults {
         documents,
         language: form.text("language"),
-        max_chars,
-        max_bytes,
         instructions: normalized(&form, "instructions").unwrap_or_default(),
         exclude: lines_of(form.get("exclude")),
     };

@@ -4072,7 +4072,14 @@ fn merge_kind_of<'a>(kinds: &'a [ResolvedKind], relative: &str) -> Option<&'a Re
         .iter()
         .find(|k| crate::kinds::is_merge_child(k, &lower))
 }
-/// `paths` のうち、`kind` の親文書（統合元を除く、同じ種類の文書）。
+/// 相対パスが空にして消せる分割ファイル（統合元、または分割 ON の種類の分割先の直下の Markdown）なら、その種類。
+fn removable_kind_of<'a>(kinds: &'a [ResolvedKind], relative: &str) -> Option<&'a ResolvedKind> {
+    let lower = relative.replace('\\', "/").to_lowercase();
+    kinds
+        .iter()
+        .find(|k| crate::kinds::is_removable_child(k, &lower))
+}
+/// `paths` のうち、`kind` の親文書（統合元・分割先の直下を除く、同じ種類の文書）。
 fn merge_parents<'a>(
     kinds: &[ResolvedKind],
     kind: &ResolvedKind,
@@ -4082,6 +4089,7 @@ fn merge_parents<'a>(
         .into_iter()
         .filter(|p| {
             merge_kind_of(kinds, p).is_none()
+                && !crate::kinds::is_split_child(kind, &p.replace('\\', "/").to_lowercase())
                 && crate::kinds::kind_of_path(kinds, p).is_some_and(|k| k.id() == kind.id())
         })
         .collect()
@@ -4252,7 +4260,7 @@ fn remove_merged_files(root: &Path, kinds: &[ResolvedKind], state: &Value, allow
         document_hash(root, p).is_ok_and(|v| Some(&json!(v)) != state["before"].get(p.as_str()))
     };
     for relative in allowed {
-        let Some(kind) = merge_kind_of(kinds, relative) else {
+        let Some(kind) = removable_kind_of(kinds, relative) else {
             continue;
         };
         let target = root.join(relative);
@@ -4284,7 +4292,7 @@ fn merge_parent_unchanged(
     let lost: Vec<&str> = editable
         .iter()
         .filter(|p| {
-            merge_kind_of(kinds, p).is_some_and(|kind| {
+            removable_kind_of(kinds, p).is_some_and(|kind| {
                 let target = root.join(p);
                 (fs::symlink_metadata(&target).is_err() || blank_regular_file(&target))
                     && recorded_changed(state, "after", p)
@@ -4761,9 +4769,97 @@ fn discard_all_outputs(
     }
     kept
 }
+/// 各パスの index が、HEAD のまま（stage していない）か作業ツリーと同じ（stage 済みで、その後の変更が無い）か。
+/// 一部だけ stage したなど、どちらでもなければ偽（利用者の操作が混ざる可能性があるので stash に回す）。
+fn index_consistent_with_worktree(root: &Path, targets: &[String]) -> bool {
+    targets.iter().all(|p| {
+        let diff = |cached: bool| {
+            let mut args = vec!["--literal-pathspecs", "diff", "--name-only", "-z"];
+            if cached {
+                args.push("--cached");
+            }
+            args.extend(["--", p.as_str()]);
+            run_git(root, &args)
+        };
+        diff(true) == Some(vec![]) || diff(false) == Some(vec![])
+    })
+}
+/// 変更前から存在したパスについて、HEAD の内容が記録の変更前（`before`）と同じか。違えば HEAD へ戻しても
+/// 変更前にならない（戻しを始める前に確かめ、違うなら stash に回す）。読めなければ偽。
+fn head_matches_before(root: &Path, state: &Value, targets: &[String]) -> bool {
+    targets.iter().all(|p| {
+        let Some(before) = state["before"].get(p.as_str()).filter(|v| !v.is_null()) else {
+            return true;
+        };
+        run_git(root, &["cat-file", "blob", &format!("HEAD:{p}")])
+            .is_some_and(|data| json!(hash(&data)) == *before)
+    })
+}
+/// 記録どおりの出力のパスを変更前へ戻す（追跡済みは HEAD から index と作業ツリーを、新規ファイルは index と
+/// 実体を消す）。ほかのパスには触れない。対象の `git status` が空になったときだけ真。改行の変換で変更前と
+/// 違う内容になったら、HEAD の blob をそのまま書く（`discard_outputs` と同じ）。
+fn discard_recorded_output(root: &Path, state: &Value, targets: &[String]) -> bool {
+    for p in targets {
+        let existed = state["before"].get(p.as_str()).is_some_and(|v| !v.is_null());
+        if existed {
+            let args = [
+                "--literal-pathspecs",
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                p.as_str(),
+            ];
+            let before = &state["before"][p.as_str()];
+            if run_git(root, &args).is_none()
+                || !matches_before(root, p, before) && !restore_blob_bytes(root, p, before)
+            {
+                return false;
+            }
+        } else {
+            let tracked = run_git(
+                root,
+                &["--literal-pathspecs", "ls-files", "--error-unmatch", "--", p],
+            )
+            .is_some();
+            if tracked
+                && run_git(
+                    root,
+                    &["--literal-pathspecs", "rm", "-q", "-f", "--cached", "--", p],
+                )
+                .is_none()
+            {
+                return false;
+            }
+            let target = root.join(p);
+            if fs::symlink_metadata(&target).is_ok() && fs::remove_file(&target).is_err() {
+                return false;
+            }
+            if let Some(parent) = target.parent()
+                && parent != root
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+    let mut left = vec![
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ];
+    left.extend(targets.iter().map(String::as_str));
+    run_git(root, &left) == Some(vec![])
+}
 /// リモートが進んで追いつけなかったときの終わり方。出力のパスだけを stash に退避し（出力は消さない。利用者の
 /// 他の未コミットの編集は入れない）、記録を完了にして stash とパスを知らせる。作業ツリーには残さない。stash が
-/// 失敗した（退避できていない）ときは完了にせず止める。履歴は `rejected`。
+/// 失敗した（退避できていない）ときは完了にせず止める。履歴は `rejected`。ただし `concurrent` でなく、全パスの
+/// 内容が記録（`after`）と一致し index も整合するときは、stash せず変更前へ戻して捨てる（実行中の同時編集は
+/// 記録との一致だけでは区別できないため、引き継ぎのある回・同時作業の疑い（`concurrent` / `concurrent_suspect`）・
+/// HEAD が変更前と違う場合は stash のまま。`maint.remote_advanced_discarded`。戻せなければ完了にせず止める）。
 ///
 /// `concurrent` は、許可文書以外の同時変更（Bypass）があった保守で、対象文書への同時編集が疑われたための退避
 /// （通知の文言だけが変わる）。
@@ -4823,6 +4919,40 @@ fn stash_for_advanced_remote(
             })
             .cloned()
             .collect();
+        // 記録と一致する（実行中の同時編集は区別できない）なら、次の push で作り直すので stash せず捨てる。
+        // 同時編集の疑い（`concurrent`・同時作業の記録・`concurrent_suspect`）と、HEAD の内容へ戻さない引き継ぎ
+        // のある回、HEAD が変更前と違う場合は、従来どおり stash する。
+        if !concurrent
+            && edited.is_empty()
+            && carried_paths(state).is_empty()
+            && concurrent_paths(state).is_empty()
+            && state["concurrent_suspect"] != json!(true)
+            && head_matches_before(root, state, &targets)
+            && index_consistent_with_worktree(root, &targets)
+        {
+            if !discard_recorded_output(root, state, &targets) {
+                return fail(
+                    path,
+                    state,
+                    crate::t!("maint.publish_failed", operation = "restore"),
+                );
+            }
+            let message = crate::t!(
+                "maint.remote_advanced_discarded",
+                paths = targets.join(crate::t!("list.separator"))
+            )
+            .to_string();
+            if let Some(m) = state.as_object_mut() {
+                m.remove("index");
+            }
+            state["after"] = state["before"].clone();
+            state["discarded"] = json!(message);
+            push_note(state, message);
+            state["phase"] = json!("complete");
+            state["error"] = Value::Null;
+            save_publication(path, state)?;
+            return Ok(None);
+        }
         let stash_ref = |root: &Path| rt(root, &["rev-parse", "-q", "--verify", "refs/stash"]);
         let before_stash = stash_ref(root);
         let mut args = vec![
@@ -6899,6 +7029,7 @@ mod catch_up_tests {
     fn stash_notes(recorded_matches: bool) -> String {
         let dir = repo(if recorded_matches { "same" } else { "edited" });
         let old = super::document_hash(&dir, "AGENTS.md").unwrap();
+        let old_hash = old.clone();
         fs::write(dir.join("AGENTS.md"), "changed").unwrap();
         let recorded = if recorded_matches {
             super::document_hash(&dir, "AGENTS.md").unwrap()
@@ -6910,7 +7041,7 @@ mod catch_up_tests {
         fs::create_dir_all(&state_dir).unwrap();
         let mut state = json!({
             "head": git(&dir, &["rev-parse", "HEAD"]),
-            "before": {}, "after": {"AGENTS.md": recorded}
+            "before": {"AGENTS.md": old_hash}, "after": {"AGENTS.md": recorded}
         });
         let result = super::stash_for_advanced_remote(
             &state_dir.join("publication.json"),
@@ -6932,6 +7063,152 @@ mod catch_up_tests {
         // 通知の数（退避の通知 1 件に、違うパスの通知が加わるかどうか）。
         assert_eq!(same, "1");
         assert_eq!(edited, "2");
+    }
+
+    /// 保守の記録（`before` / `after`）を、現在の作業ツリーの内容から作る（`before` は HEAD の内容）。
+    fn record(dir: &std::path::Path, head_files: &[&str], changed: &[&str]) -> serde_json::Value {
+        let mut before = serde_json::Map::new();
+        let after = serde_json::Map::new();
+        for f in changed {
+            let old = if head_files.contains(f) {
+                json!(super::hash(git(dir, &["show", &format!("HEAD:{f}")]).as_bytes()))
+            } else {
+                serde_json::Value::Null
+            };
+            before.insert((*f).to_owned(), old);
+        }
+        json!({"head": git(dir, &["rev-parse", "HEAD"]), "before": before, "after": after})
+    }
+
+    /// 記録の `after` を現在の内容で埋め、出力を退避・破棄する。戻り値は（結果, 状態）。
+    fn run_stash(dir: &std::path::Path, mut state: serde_json::Value, paths: &[&str], concurrent: bool) -> serde_json::Value {
+        for p in paths {
+            let hash = super::document_hash(dir, p).unwrap();
+            state["after"][*p] = json!(hash);
+        }
+        let state_dir = std::env::temp_dir().join(format!("scriptura-discard-{}-{}", paths.join("_"), std::process::id()));
+        fs::create_dir_all(&state_dir).unwrap();
+        let changed: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        let result = super::stash_for_advanced_remote(&state_dir.join("publication.json"), &mut state, dir, &changed, concurrent);
+        let _ = fs::remove_dir_all(&state_dir);
+        assert!(matches!(result, Ok(None)));
+        state
+    }
+
+    #[test]
+    fn output_that_matches_the_record_is_discarded_without_a_stash_and_other_changes_stay() {
+        let dir = repo("discard");
+        // 先に、利用者の別の stash がある（不変のまま残る）。
+        fs::write(dir.join("B1.md"), "other").unwrap();
+        git(&dir, &["stash", "push", "-m", "someone else"]);
+        let stash_before = git(&dir, &["rev-parse", "refs/stash"]);
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        fs::write(dir.join("B1.md"), "user edit").unwrap();
+        fs::write(dir.join("new.md"), "new output").unwrap();
+        let state = record(&dir, &["AGENTS.md"], &["AGENTS.md", "new.md"]);
+        let state = run_stash(&dir, state, &["AGENTS.md", "new.md"], false);
+        let status = git(&dir, &["status", "--porcelain"]);
+        let agents = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        let stash_after = git(&dir, &["rev-parse", "refs/stash"]);
+        let new_exists = dir.join("new.md").exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete");
+        assert!(state["discarded"].as_str().unwrap().contains("AGENTS.md"));
+        assert_eq!(stash_before, stash_after);
+        assert_eq!(agents, "a");
+        assert!(!new_exists);
+        assert_eq!(status, "M B1.md");
+    }
+
+    #[test]
+    fn a_staged_output_that_matches_the_record_is_discarded_from_the_index_too() {
+        let dir = repo("discard-staged");
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        fs::write(dir.join("new.md"), "new output").unwrap();
+        git(&dir, &["add", "AGENTS.md", "new.md"]);
+        let state = record(&dir, &["AGENTS.md"], &["AGENTS.md", "new.md"]);
+        let state = run_stash(&dir, state, &["AGENTS.md", "new.md"], false);
+        let status = git(&dir, &["status", "--porcelain"]);
+        let stashes = git(&dir, &["stash", "list"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete");
+        assert_eq!(status, "");
+        assert_eq!(stashes, "");
+    }
+
+    #[test]
+    fn one_path_that_differs_from_the_record_stashes_everything_as_before() {
+        let dir = repo("discard-differs");
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        fs::write(dir.join("B1.md"), "worker b").unwrap();
+        let mut state = record(&dir, &["AGENTS.md", "B1.md"], &["AGENTS.md", "B1.md"]);
+        // B1.md だけ、記録のあとに利用者が書き換えた。
+        state["after"]["B1.md"] = json!(super::document_hash(&dir, "B1.md").unwrap());
+        fs::write(dir.join("B1.md"), "user edited after the record").unwrap();
+        let state_dir = std::env::temp_dir().join(format!("scriptura-discard-differs-{}", std::process::id()));
+        fs::create_dir_all(&state_dir).unwrap();
+        state["after"]["AGENTS.md"] = json!(super::document_hash(&dir, "AGENTS.md").unwrap());
+        let changed = vec!["AGENTS.md".to_owned(), "B1.md".to_owned()];
+        let result = super::stash_for_advanced_remote(&state_dir.join("publication.json"), &mut state, &dir, &changed, false);
+        let names = git(&dir, &["stash", "show", "--name-only", "stash@{0}"]);
+        let status = git(&dir, &["status", "--porcelain"]);
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&state_dir));
+        assert!(matches!(result, Ok(None)));
+        assert!(state["discarded"].as_str().unwrap().contains("stash"));
+        assert_eq!(names.lines().count(), 2, "{names}");
+        assert_eq!(status, "");
+    }
+
+    #[test]
+    fn a_concurrent_edit_suspicion_is_stashed_even_when_the_record_matches() {
+        let dir = repo("discard-concurrent");
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        let state = record(&dir, &["AGENTS.md"], &["AGENTS.md"]);
+        let state = run_stash(&dir, state, &["AGENTS.md"], true);
+        let names = git(&dir, &["stash", "show", "--name-only", "stash@{0}"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete");
+        assert_eq!(names, "AGENTS.md");
+    }
+
+    /// 記録の `state` に印を足して、記録と一致する出力でも stash になることを確かめる。
+    fn assert_stashed_with(name: &str, mark: impl FnOnce(&mut serde_json::Value)) {
+        let dir = repo(name);
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        let mut state = record(&dir, &["AGENTS.md"], &["AGENTS.md"]);
+        mark(&mut state);
+        let state = run_stash(&dir, state, &["AGENTS.md"], false);
+        let names = git(&dir, &["stash", "show", "--name-only", "stash@{0}"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete");
+        assert_eq!(names, "AGENTS.md");
+    }
+
+    #[test]
+    fn carried_or_concurrent_outputs_and_a_moved_before_are_stashed_even_when_the_record_matches() {
+        // 引き継いだ出力は HEAD の内容へ戻さない。
+        assert_stashed_with("carried", |s| s["carried"] = json!(["AGENTS.md"]));
+        // 同時作業（許可文書以外の変更）や許可文書への同時編集の疑いがあれば、記録との一致を信用しない。
+        assert_stashed_with("concurrent-paths", |s| s["concurrent"] = json!(["src/x.rs"]));
+        assert_stashed_with("suspect", |s| s["concurrent_suspect"] = json!(true));
+        // HEAD の内容が変更前の記録と違えば、戻しても変更前にならない。
+        assert_stashed_with("moved-before", |s| {
+            s["before"]["AGENTS.md"] = json!(super::hash(b"different"));
+        });
+    }
+
+    #[test]
+    fn a_partly_staged_output_is_not_discarded() {
+        let dir = repo("discard-partial");
+        fs::write(dir.join("AGENTS.md"), "worker").unwrap();
+        git(&dir, &["add", "AGENTS.md"]);
+        fs::write(dir.join("AGENTS.md"), "worker then more").unwrap();
+        let state = record(&dir, &["AGENTS.md"], &["AGENTS.md"]);
+        let state = run_stash(&dir, state, &["AGENTS.md"], false);
+        let stashes = git(&dir, &["stash", "list"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete");
+        assert_eq!(stashes.lines().count(), 1);
     }
 
     #[test]

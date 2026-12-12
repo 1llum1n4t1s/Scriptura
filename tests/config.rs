@@ -714,6 +714,36 @@ fn update_in_always_saves_a_legacy_file_as_schema_four_with_a_backup() {
     assert_eq!(std::fs::read(&store2.config_file).unwrap(), before);
 }
 
+/// 廃止した全体の上限（`[defaults] max_chars / max_bytes`）は壊れ扱いにせず読み、どの保存でも消す。
+#[test]
+fn retired_global_limits_are_read_but_removed_on_every_save() {
+    let c = ok("schema = 4\n[defaults]\nmax_chars = 0\nmax_bytes = 10\n");
+    assert_eq!((c.defaults.max_chars, c.defaults.max_bytes), (Some(0), Some(10)));
+    let dir = tmp("retired-limits");
+    let store = Store::new(dir.join("config.toml"), dir.join("state"));
+    let text = "schema = 4\n[defaults]\nmax_chars = 3000\nmax_bytes = 40000\n";
+    std::fs::write(&store.config_file, text).unwrap();
+    // 何も変えない更新でも消して保存し、消す前の内容を履歴へ 1 件退避する。
+    let updated = update_in(&store, None, |_, _| Ok(())).unwrap();
+    assert!(updated.saved);
+    let backup = updated.backup.expect("変更前の内容を退避する");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), text);
+    let saved = std::fs::read_to_string(&store.config_file).unwrap();
+    assert!(!saved.contains("max_chars") && !saved.contains("max_bytes"), "{saved}");
+    // 2 回目は消すものが無いので保存しない。
+    let again = update_in(&store, None, |_, _| Ok(())).unwrap();
+    assert!(!again.saved);
+    assert_eq!(history_in(&store).unwrap().len(), 1);
+    // 関数が値を入れても、保存では消える。
+    update_in(&store, None, |c, _| {
+        c.defaults.max_chars = Some(5);
+        Ok(())
+    })
+    .unwrap();
+    let saved = std::fs::read_to_string(&store.config_file).unwrap();
+    assert!(!saved.contains("max_chars"), "{saved}");
+}
+
 #[test]
 fn history_entries_in_the_old_format_are_converted_when_read() {
     let dir = tmp("legacy-history");

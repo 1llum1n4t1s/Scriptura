@@ -369,6 +369,21 @@ fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value>
             ),
         )
     }];
+    // 廃止した全体の上限が残っていれば、使っていないことと種類ごとの設定を案内する。
+    let retired: Vec<&str> = [
+        ("defaults.max_chars", config.defaults.max_chars),
+        ("defaults.max_bytes", config.defaults.max_bytes),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|_| name))
+    .collect();
+    if !retired.is_empty() {
+        items.push(item(
+            "defaultsLimits",
+            "info",
+            crate::t!("doctor.defaults_limits_ignored", fields = retired.join(", ")),
+        ));
+    }
 
     // 上限と現在の大きさ、CHANGELOG の保守とリリース作業の併用。
     let mut over: Vec<String> = Vec::new();

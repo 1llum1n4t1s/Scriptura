@@ -450,15 +450,7 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
             base.backfill_max_commits = c.backfill_max_commits.unwrap_or(base.backfill_max_commits);
         }
     }
-    // 全体設定の上限は、種類ごとの（旧）設定より優先する（CHANGELOG は上限を持たない）。
-    if kind.document != Document::Changelog {
-        if let Some(n) = config.defaults.max_chars {
-            kind.max_chars = Some(n);
-        }
-        if let Some(n) = config.defaults.max_bytes {
-            kind.max_bytes = Some(n);
-        }
-    }
+    // 上限は種類ごとの設定だけで決まる（廃止した `[defaults]` の上限は使わない）。
     // 全体設定の言語は、種類ごとの（旧）設定より優先する。
     if global_language.is_some() {
         kind.language = global_language;
@@ -1563,6 +1555,15 @@ fn merge_name_ok(rel: &str) -> bool {
     stem != "agents.override" && !SPLIT_RESERVED_STEMS.contains(&stem)
 }
 
+/// 相対パス（小文字・`/` 区切り）が、空にして消せる分割ファイルか。統合元・分割先の直下の Markdown のうち、
+/// 組み込みの対象名（AGENTS・AGENTS.override・DESIGN・README・CHANGELOG）の文書を除く。統合の削除・検査と、
+/// 分割 ON の種類の寄せ戻しの削除・検査はすべてこの判定を通る。
+pub fn is_removable_child(kind: &ResolvedKind, lower_rel: &str) -> bool {
+    (dir_child(kind.merge_dir.as_deref(), lower_rel)
+        || dir_child(kind.split_dir.as_deref(), lower_rel))
+        && merge_name_ok(lower_rel)
+}
+
 fn dir_child(dir: Option<&str>, lower_rel: &str) -> bool {
     dir.is_some_and(|d| {
         lower_rel
@@ -1947,7 +1948,7 @@ pub fn check_documents(root: &Path, kinds: &[ResolvedKind], files: &[String]) ->
     problems.extend(
         kinds
             .iter()
-            .filter(|k| k.merge_dir.is_some())
+            .filter(|k| k.merge_dir.is_some() || k.split_dir.is_some())
             .flat_map(|kind| merge_problems(root, kinds, kind, files)),
     );
     problems
@@ -1959,9 +1960,10 @@ pub fn is_blank(data: &[u8]) -> bool {
     std::str::from_utf8(data).is_ok_and(|t| t.trim().is_empty())
 }
 
-/// 統合元の保守後検査（1 種類分）。`files` にある統合元のうち、中身が残るものは `UnmergedSplitFile`
-/// （宛先は `files` の中で最も浅い同じ種類の親文書。無ければ直せないので検査しない）。無い・空になった
-/// ものは、`files` にある同じ種類の文書に案内が残っていれば `StaleMergeLink`。
+/// 統合元・空にして消せる分割ファイルの保守後検査（1 種類分）。`files` にある統合元のうち、中身が残るものは
+/// `UnmergedSplitFile`（統合元を持つ種類だけ。宛先は `files` の中で最も浅い同じ種類の親文書。無ければ直せ
+/// ないので検査しない）。無い・空になったもの（分割先のファイルを含む）は、`files` にある同じ種類の文書に
+/// 案内が残っていれば `StaleMergeLink`。
 fn merge_problems(
     root: &Path,
     kinds: &[ResolvedKind],
@@ -1971,7 +1973,9 @@ fn merge_problems(
     let parents: Vec<&String> = files
         .iter()
         .filter(|f| {
-            !is_merge_child(kind, &f.to_lowercase())
+            let lower = f.to_lowercase();
+            !is_merge_child(kind, &lower)
+                && !is_split_child(kind, &lower)
                 && kind_of_path(kinds, f).is_some_and(|k| k.id() == kind.id())
         })
         .collect();
@@ -1987,7 +1991,7 @@ fn merge_problems(
     let mut out = Vec::new();
     for file in files
         .iter()
-        .filter(|f| is_merge_child(kind, &f.to_lowercase()))
+        .filter(|f| is_removable_child(kind, &f.to_lowercase()))
     {
         let filled = match fs::symlink_metadata(root.join(file)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1998,11 +2002,14 @@ fn merge_problems(
             _ => true,
         };
         if filled {
-            out.push(Violation::UnmergedSplitFile {
-                name: name.clone(),
-                path: (*dest).clone(),
-                file: file.clone(),
-            });
+            // 分割 ON の種類の中身ある分割ファイルは普通の状態（寄せ戻しは任意）。統合の残りではない。
+            if kind.merge_dir.is_some() {
+                out.push(Violation::UnmergedSplitFile {
+                    name: name.clone(),
+                    path: (*dest).clone(),
+                    file: file.clone(),
+                });
+            }
             continue;
         }
         let texts = texts.get_or_insert_with(|| {
@@ -2134,7 +2141,14 @@ fn split_link_problems(
     };
     let children: Vec<&String> = files
         .iter()
-        .filter(|f| is_split_child(kind, &f.to_lowercase()) && is_plain_file(root, f))
+        .filter(|f| {
+            let lower = f.to_lowercase();
+            is_split_child(kind, &lower)
+                && is_plain_file(root, f)
+                // 空にした分割ファイルは消えるので案内を求めない（残った案内は `StaleMergeLink`）。
+                && !(is_removable_child(kind, &lower)
+                    && fs::read(root.join(f)).is_ok_and(|d| is_blank(&d)))
+        })
         .collect();
     let docs: BTreeSet<&String> = tracked.iter().chain(files).filter(same_kind).collect();
     let texts: Vec<(&String, String)> = if children.is_empty() {
@@ -2217,6 +2231,59 @@ pub fn size_stage(kind: &ResolvedKind, chars: u64, bytes: u64) -> SizeStage {
     } else {
         SizeStage::Within
     }
+}
+
+/// 寄せ戻しを始める余裕の幅（基準の割合からの差、ポイント）。
+pub const MERGE_BACK_TRIGGER_GAP: u32 = 30;
+/// 寄せ戻しで親文書が届いてよい天井の幅（基準の割合からの差、ポイント）。
+pub const MERGE_BACK_CAP_GAP: u32 = 10;
+
+/// 分割 ON の種類の親文書に、分割ファイルの中身を戻せる余裕。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeBackRoom {
+    /// 今の大きさ（上限に対する割合の最大、切り捨て）。
+    pub percent: u32,
+    /// 戻した後に超えないようにする天井（上限に対する割合）。
+    pub cap_percent: u32,
+    /// 天井までに増やせる文字数（`max_chars` のある種類だけ）。
+    pub chars: Option<u64>,
+    /// 天井までに増やせるバイト数（`max_bytes` のある種類だけ）。
+    pub bytes: Option<u64>,
+}
+
+/// 文字数 `chars`・バイト数 `bytes` の親文書が、寄せ戻しの余裕を持つか。基準は `split_hint_percent`
+/// （0 のときは `DEFAULT_SPLIT_HINT_PERCENT`）の `b` で、設定のあるすべての上限が `n * 100 <= 上限 * (b - 30)`
+/// のときだけ余裕がある。天井は `b - 10` %。上限が 1 つも無い種類、条件を満たさないときは None。
+/// 状態は持たない（開始が基準 - 30、天井が基準 - 10 の幅でヒステリシスになる）。u128 で比べ、あふれない。
+pub fn merge_back_room(kind: &ResolvedKind, chars: u64, bytes: u64) -> Option<MergeBackRoom> {
+    let base = if kind.split_hint_percent == 0 {
+        DEFAULT_SPLIT_HINT_PERCENT
+    } else {
+        kind.split_hint_percent
+    };
+    let trigger = u128::from(base.saturating_sub(MERGE_BACK_TRIGGER_GAP));
+    let cap_percent = base.saturating_sub(MERGE_BACK_CAP_GAP);
+    let mut percent = 0u128;
+    let mut any = false;
+    let mut room = |n: u64, max: Option<u64>| -> Result<Option<u64>, ()> {
+        let Some(m) = max else { return Ok(None) };
+        let (n, m) = (u128::from(n), u128::from(m));
+        if m == 0 || n * 100 > m * trigger {
+            return Err(());
+        }
+        any = true;
+        percent = percent.max(n * 100 / m);
+        let cap = m * u128::from(cap_percent) / 100;
+        Ok(Some(u64::try_from(cap.saturating_sub(n)).unwrap_or(u64::MAX)))
+    };
+    let chars = room(chars, kind.max_chars).ok()?;
+    let bytes = room(bytes, kind.max_bytes).ok()?;
+    any.then_some(MergeBackRoom {
+        percent: u32::try_from(percent).unwrap_or(u32::MAX),
+        cap_percent,
+        chars,
+        bytes,
+    })
 }
 
 /// 違反を直すための再実行用プロンプト（worker が読む文なので英語に固定）。
@@ -2360,6 +2427,104 @@ fn merging_line(
     ))
 }
 
+/// 分割 ON の種類の `Merging back` 行（worker が読む文なので英語に固定）。余裕のある親文書ごとに 1 行。
+/// `parents` は（相対パス, 本文, 文字数）、`split` は既存の分割ファイル。各分割ファイルの宛先は、それを案内する
+/// 最も浅い親文書（どれも案内しなければ最も浅い親文書。`merge_problems` の宛先と同じ規則）で、宛先が余裕の
+/// ある親文書のときだけその行に入る。入れる分割ファイルが無ければ行を出さない。
+fn merging_back_lines(
+    root: &Path,
+    kind: &ResolvedKind,
+    dir: &str,
+    parents: &[(String, Vec<u8>, u64)],
+    split: &[String],
+) -> Vec<String> {
+    if split.is_empty() {
+        return Vec::new();
+    }
+    let depth = |rel: &str| (rel.matches('/').count(), rel.len());
+    let texts: Vec<(&String, Option<String>)> = parents
+        .iter()
+        .map(|(rel, data, _)| {
+            let text = String::from_utf8(data.clone())
+                .ok()
+                .map(|t| t.to_lowercase().replace('\\', "/"));
+            (rel, text)
+        })
+        .collect();
+    let Some(shallowest) = parents.iter().map(|(rel, ..)| rel).min_by_key(|r| depth(r)) else {
+        return Vec::new();
+    };
+    // 分割ファイル → (宛先, 文字数, バイト数)。読めない・UTF-8 でないものは戻す候補にしない。
+    let mut children: Vec<(&String, &String, u64, u64)> = Vec::new();
+    for child in split {
+        // 予約名（別の種類の組み込み文書の名前）は、空にしても Rust が消さないので戻す候補にしない。
+        if !is_removable_child(kind, &child.to_lowercase()) {
+            continue;
+        }
+        let Ok(data) = fs::read(root.join(child)) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(data) else {
+            continue;
+        };
+        let dest = texts
+            .iter()
+            .filter(|(rel, t)| t.as_ref().is_some_and(|t| links_to_split_file(rel, t, child)))
+            .map(|(rel, _)| *rel)
+            .min_by_key(|r| depth(r))
+            .unwrap_or(shallowest);
+        children.push((dest, child, text.chars().count() as u64, text.len() as u64));
+    }
+    let mut out = Vec::new();
+    for (rel, data, chars) in parents {
+        let Some(room) = merge_back_room(kind, *chars, data.len() as u64) else {
+            continue;
+        };
+        let mut fits: Vec<(u64, u64, &String)> = children
+            .iter()
+            .filter(|(dest, _, c, b)| {
+                *dest == rel
+                    && room.chars.is_none_or(|r| *c <= r)
+                    && room.bytes.is_none_or(|r| *b <= r)
+            })
+            .map(|(_, child, c, b)| (*c, *b, *child))
+            .collect();
+        if !children.iter().any(|(dest, ..)| *dest == rel) {
+            continue;
+        }
+        fits.sort();
+        let kind_rule = if kind.document == Document::Agents {
+            "; keep per-topic details in their files."
+        } else {
+            "; other files may come back whole too, smallest first, when the document reads better with them."
+        };
+        let fit_text = if fits.is_empty() {
+            "No whole file fits; move back only short rules or key points.".to_string()
+        } else {
+            format!(
+                "Files that fit whole: {}.",
+                fits.iter()
+                    .map(|(c, b, f)| format!("{f} ({c} characters, {b} bytes)"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let mut grow = Vec::new();
+        if let Some(c) = room.chars {
+            grow.push(format!("{c} characters"));
+        }
+        if let Some(b) = room.bytes {
+            grow.push(format!("{b} bytes"));
+        }
+        let (pct, cap) = (room.percent, room.cap_percent);
+        out.push(format!(
+            "- Merging back: {rel} is at {pct}% of its limit, well under the {cap}% it may reach, so some content split out into `{dir}/` can come back to it. Move back rules and key points that apply to all work if you find them in the split files you read, and bring back whole split files that are short or mostly repeat the document when that makes it easier to read{kind_rule} {fit_text} In total, {rel} may grow by at most {}, so that it stays at or below {cap}% of its limit; if moving something back is not clearly better, leave it. For each file you bring back whole, put its content where its pointer was, rewrite relative links and image paths in the moved part so they resolve from {rel}'s folder, remove the pointer, and then make the file completely empty (zero bytes); the program deletes it. Do not delete or rename files there yourself, and never empty a file before its content is in the document.",
+            grow.join(" and ")
+        ));
+    }
+    out
+}
+
 /// 種類の表示名（カスタムは id とパスを併記する）。プロンプト・メッセージ用。
 pub fn display_name(kind: &ResolvedKind) -> String {
     match &kind.document {
@@ -2420,6 +2585,8 @@ pub fn settings_frame_with(
             }
             let mut now = Vec::new();
             let mut early: Vec<String> = Vec::new();
+            // 寄せ戻しの宛先を決めるための親文書（AGENTS.override.md を除く）の相対パス・本文・文字数。
+            let mut parents: Vec<(String, Vec<u8>, u64)> = Vec::new();
             for file in scope.files(&kind.document) {
                 if let Ok(data) = fs::read(file) {
                     let rel = crate::maintenance::safe_relative(root, file)
@@ -2429,6 +2596,9 @@ pub fn settings_frame_with(
                         early.push(rel.clone());
                     }
                     now.push(format!("{rel} is {chars} characters, {} bytes", data.len()));
+                    if !rel.to_lowercase().ends_with("agents.override.md") {
+                        parents.push((rel, data, chars as u64));
+                    }
                 }
             }
             let current = if now.is_empty() {
@@ -2491,6 +2661,7 @@ pub fn settings_frame_with(
                         early.join(", ")
                     ));
                 }
+                lines.extend(merging_back_lines(root, kind, dir, &parents, &split));
             }
         }
         if kind.merge_dir.is_some() {
@@ -2505,7 +2676,7 @@ pub fn settings_frame_with(
                 String::new()
             };
             lines.push(format!(
-                "- Split directory links: every Markdown file directly under `{dir}/` must be linked by its relative path from one of this kind's documents, preferably the one closest to the repository root.{pointer} Whenever you create, rename or delete a file there, update these links in the same run. The program checks this after maintenance."
+                "- Split directory links: every Markdown file directly under `{dir}/` must be linked by its relative path from one of this kind's documents, preferably the one closest to the repository root.{pointer} Whenever you create or rename a file there, or retire one by making it completely empty (zero bytes; the program deletes it, so do not delete it yourself), update these links in the same run. The program checks this after maintenance."
             ));
         }
         if let Some(lang) = &kind.language {

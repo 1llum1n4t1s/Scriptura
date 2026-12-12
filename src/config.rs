@@ -306,8 +306,8 @@ pub struct Defaults {
     /// （新規作成は日本語）。種類ごとの `language` より優先する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// 文書の最大文字数・最大バイト数。全種類に共通（CHANGELOG を除く）。
-    /// 設定すると、種類ごとの（旧）`max_chars` / `max_bytes` より優先する。
+    /// 廃止した全体の上限。既存の設定を壊れ扱いにしないよう読み込むだけで使わず、
+    /// `update_in` の保存で消す（上限は種類ごとの `max_chars` / `max_bytes` だけで決まる）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -526,14 +526,6 @@ impl Config {
         }
         check_globs("defaults.exclude", &self.defaults.exclude)?;
         kinds::validate_instructions("defaults.instructions", &self.defaults.instructions)?;
-        for (name, value) in [
-            ("defaults.max_chars", self.defaults.max_chars),
-            ("defaults.max_bytes", self.defaults.max_bytes),
-        ] {
-            if value == Some(0) {
-                return Err(crate::t!("kinds.at_least_one", field = name));
-            }
-        }
         if let Some(l) = &self.defaults.language
             && !kinds::valid_language(l)
         {
@@ -1157,6 +1149,9 @@ pub fn update_in<T>(
     // ③ 変更と検証。
     let mut config = original.clone();
     let value = f(&mut config, existed).map_err(UpdateError::Rejected)?;
+    // 廃止した全体の上限は、どの保存でも消す（使わない値を設定ファイルに残さない）。
+    config.defaults.max_chars = None;
+    config.defaults.max_bytes = None;
     config.validate().map_err(UpdateError::Invalid)?;
     // 旧形式のファイルは、内容が同じでも必ず schema 3 で保存し直す（変換結果を確定させる）。
     if existed && legacy.is_none() && config == original {

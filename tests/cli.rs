@@ -2089,8 +2089,17 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             config::Document::Changelog,
             config::Document::Custom("architecture".into()),
         ];
+        // 廃止した全体の上限は使わず、doctor で種類ごとの設定を案内する。
+        c.defaults.max_chars = Some(1);
     });
     let v = fx.run(&["doctor", "--json"]).json();
+    assert_eq!(item(&v, "defaultsLimits")["status"], "info");
+    assert!(
+        item(&v, "defaultsLimits")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("defaults.max_chars")
+    );
     let kinds = item(&v, "kinds");
     assert_eq!(kinds["status"], "ok");
     assert!(
