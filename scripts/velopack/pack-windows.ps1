@@ -1,5 +1,5 @@
 # Scriptura の Windows 版 Setup（Velopack、ユーザー単位、%LOCALAPPDATA%\ScripturaApp へ導入）を梱包する。
-# 実行環境: Windows x64（PowerShell 7+、Rust、Velopack CLI vpk 1.2.161）。手元または GitHub Actions（windows-latest）。
+# 実行環境: Windows x64（PowerShell 7+、Rust、Velopack CLI vpk の最新安定版。本スクリプトが解決して導入する）。手元または GitHub Actions（windows-latest）。
 # 配信先: Cloudflare R2 バケット scriptura-updates の直下（公開 URL https://scriptura-updates.kagayoi.com）。
 #
 # 出力（packages\）は自動更新の更新元として R2 へ置く一式（Setup・releases.win.json・full nupkg など）。
@@ -48,10 +48,37 @@ for ($folder = $work; $null -ne $folder; $folder = $folder.Parent) {
         throw "The work path contains a reparse point: $($folder.FullName)"
     }
 }
+# Velopack (vpk) は常に最新安定版を使う: NuGet から実行時に最新 (プレリリース除く) を解決して pin する。
+$vpkVersion = (Invoke-RestMethod 'https://api.nuget.org/v3-flatcontainer/vpk/index.json' -TimeoutSec 30).versions |
+    Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
+if (!$vpkVersion) {
+    throw 'Could not resolve the latest stable vpk version from NuGet.'
+}
+Write-Host "vpk latest stable: $vpkVersion"
+# velopack crate と vpk CLI の版が食い違うと nupkg・更新形式の互換が崩れる恐れがあるため、一致を照合する。
+$cargoToml = Get-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'Cargo.toml') -Raw
+if ($cargoToml -notmatch '(?m)^velopack\s*=\s*\{[^}]*version\s*=\s*"=?([^"]+)"') {
+    throw 'Could not read the velopack crate version from Cargo.toml.'
+}
+if ($Matches[1] -ne $vpkVersion) {
+    throw "The velopack crate ($($Matches[1])) and the latest stable vpk ($vpkVersion) differ. Update the velopack crate to the latest stable version (and re-check src/app_update/trust.rs against the new nupkg layout) and re-run."
+}
+# 版が違えば uninstall してから指定版を入れる。
+$installedVpk = dotnet tool list --global |
+    Select-String -Pattern '^vpk\s+' |
+    ForEach-Object { ($_.Line -split '\s+')[1] } |
+    Select-Object -First 1
+if ($installedVpk -ne $vpkVersion) {
+    if ($installedVpk) {
+        dotnet tool uninstall --global vpk
+    }
+    dotnet tool install --global vpk --version $vpkVersion
+}
 # GitHub Actions では vpk が色付け用のエスケープシーケンスを出し、`\b` の照合が外れるため取り除いてから比べる。
-$vpkHelp = (vpk --help | Out-String) -replace "`e\[[0-9;]*m", ''
-if ($vpkHelp -notmatch '\bVelopack CLI 1\.2\.161\b') {
-    throw 'Velopack CLI 1.2.161 is required.'
+$vpkHelp = (vpk --help 2>&1 | Out-String) -replace "`e\[[0-9;]*m", ''
+if ($vpkHelp -notmatch "\bVelopack CLI $([regex]::Escape($vpkVersion))\b") {
+    Write-Host $vpkHelp
+    throw "Velopack CLI $vpkVersion could not start."
 }
 
 $signing = @()

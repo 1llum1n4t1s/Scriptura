@@ -62,7 +62,7 @@ jobs:
     environment: r2-release
     timeout-minutes: 60
     env:
-      # vpk 1.2.161 は新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
+      # vpk は新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
     defaults:
       run:
@@ -89,17 +89,13 @@ jobs:
           git checkout --detach FETCH_HEAD
           if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checked-out commit differs from the pushed commit.' }
 
-      - name: Prepare Rust and Velopack CLI
+      - name: Prepare Rust
         run: |
           $ErrorActionPreference = 'Stop'
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
           rustup target add x86_64-pc-windows-msvc
-          # scripts/velopack/pack-windows.ps1 が要求する固定版。
-          dotnet tool install --global vpk --version 1.2.161
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $help = (vpk --help 2>&1 | Out-String) -replace "`e\[[0-9;]*m", ''
-          if ($help -notmatch '\bVelopack CLI 1\.2\.161\b') { Write-Host $help; throw 'vpk 1.2.161 could not start.' }
+          # Velopack CLI (vpk) は scripts/velopack/pack-windows.ps1 が NuGet の最新安定版を解決して導入・照合する。
 
       - name: Decide the mode (publish or dryrun) from the ref
         # 入力値ではなく ref で決める。タグ v<Cargo.toml の版> は publish、dryrun/<任意> ブランチからの workflow_dispatch は dryrun、
@@ -272,7 +268,7 @@ jobs:
     env:
       # 動作要件（macOS 11 以降）を満たすよう、リンクと最低 OS の版を固定する。
       MACOSX_DEPLOYMENT_TARGET: '11.0'
-      # vpk 1.2.161 を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
+      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -391,7 +387,7 @@ jobs:
             printf 'DOTNET_CLI_HOME=%s/dotnet-home\nNUGET_PACKAGES=%s/nuget\n' "$root" "$root"
           } >> "$GITHUB_ENV"
 
-      - name: Install Velopack CLI 1.2.161 into the work folder
+      - name: Install the latest stable Velopack CLI into the work folder
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
@@ -412,11 +408,14 @@ jobs:
             printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
           fi
           echo "DOTNET_ROOT=$DOTNET_ROOT"
-          dotnet tool install vpk --version 1.2.161 --tool-path "$CI_ROOT/tools/vpk"
+          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
+          vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
+          echo "vpk latest stable: $vpk_version"
+          dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
           printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
           # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
           help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-          grep -q 'Velopack CLI 1\.2\.161' <<<"$help" || { printf '%s\n' "$help"; exit 1; }
+          grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
 
       - name: Check PowerShell, the R2 transfer code, and Gatekeeper
         if: env.PUBLISHED != 'true'
@@ -577,7 +576,7 @@ jobs:
       run:
         shell: bash
     env:
-      # vpk 1.2.161 を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
+      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -693,7 +692,7 @@ jobs:
             printf 'DOTNET_CLI_HOME=%s/dotnet-home\nNUGET_PACKAGES=%s/nuget\n' "$root" "$root"
           } >> "$GITHUB_ENV"
 
-      - name: Install Velopack CLI 1.2.161 and squashfs-tools
+      - name: Install the latest stable Velopack CLI and squashfs-tools
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
@@ -715,11 +714,14 @@ jobs:
             printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
           fi
           echo "DOTNET_ROOT=$DOTNET_ROOT"
-          dotnet tool install vpk --version 1.2.161 --tool-path "$CI_ROOT/tools/vpk"
+          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
+          vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
+          echo "vpk latest stable: $vpk_version"
+          dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
           printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
           # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
           help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-          grep -q 'Velopack CLI 1\.2\.161' <<<"$help" || { printf '%s\n' "$help"; exit 1; }
+          grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
           # vpk は Linux 上では外部の mksquashfs で squashfs を作る。
           if ! command -v mksquashfs >/dev/null; then
             sudo apt-get update -qq

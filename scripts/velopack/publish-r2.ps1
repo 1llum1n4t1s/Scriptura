@@ -6,7 +6,7 @@
 #
 # 実行環境: PowerShell 7.2+（Windows の手元、または GitHub Actions の windows-latest・macos-15・ubuntu-24.04・
 # ubuntu-24.04-arm。release-velopack.yml の 4 つの job がそれぞれ自分のチャネルを配信する）。.NET 同梱の HttpClient だけを使う。
-# 方式は同じ Velopack 1.2.161 で R2 配信している Remnifold / Skilvella / Shisui / Edictora に合わせる
+# 方式は同じ Velopack で R2 配信している Remnifold / Skilvella / Shisui / Edictora に合わせる
 # （同梱の R2Distribution.Common.ps1 / R2Transfer.Core.cs は同一のコピー。Node.js・Wrangler 不要）。
 # - バケット直下へ置く（プレフィックスなし。Scriptura は Velopack 専用のバケットで、他の配信物と共存しない）。
 # - 版付きの成果物（*.nupkg、版番号を含む名前）は「新規作成のみ」で配信し、既存オブジェクトを上書きしない。

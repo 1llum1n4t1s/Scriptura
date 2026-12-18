@@ -2,7 +2,8 @@
 
 一般向けは Velopack の Setup（ユーザー単位・管理者不要・Certum 署名、R2 から自動更新・既定 ON）。共通仕様は `D:\Dev\APP-DISTRIBUTION.md`、参考実装は Remnifold。
 
-- 恒久の契約（初回配信後に変えない）: packId `ScripturaApp`、フィード `https://scriptura-updates.kagayoi.com`、Velopack CLI 1.2.161 と crate `velopack = "=1.2.161"`（`default-features = false`）、主実行ファイル `scriptura(.exe)`。
+- 恒久の契約（初回配信後に変えない）: packId `ScripturaApp`、フィード `https://scriptura-updates.kagayoi.com`、crate `velopack = "=1.2.161"`（`default-features = false`）、主実行ファイル `scriptura(.exe)`。
+- **vpk CLI の版**: 固定しない。梱包スクリプト（`pack-windows.ps1`）と配信 CI が NuGet の最新安定版（プレリリース除く）を解決して入れる。crate の版と一致しなければ梱包を止める（`pack-macos.sh` / `pack-linux.sh` は Cargo.toml の crate の版と同じ vpk を要求し、CI が入れた最新安定版と食い違えば止まる）。止まったら crate を最新安定版へ更新して再実行する。`src/app_update/trust.rs` は vpk 1.2.161 の nupkg の形（Linux は `lib/app/` 直下に AppImage がちょうど 1 つ、macOS は nupkg 内の公証チケットなど）を前提にしているため、vpk（と crate）を最新安定版へ上げたときは、新しい nupkg の形が前提から変わっていないかを再確認する。
 - **多プロセス型**: Windows の適用は導入先の他プロセスを強制終了するため、適用はログオン時とパネルのインストールだけ。`main()` の最初で `app_update::startup()` が自動適用を切り、フック引数を処理して終了コード 0 で終わる。
 - 確認・取得は `hook` の本処理の後に同期で 1 回（`app_update::after_hook`）。条件は Velopack 管理下・`SCRIPTURA_WORKER` != 1・`auto_update` ON・成功／失敗時刻とも 24 時間経過・`app-update.lock` の try-lock。出力は `app-update.log` だけ。`update --check` は間引かない。
 - `update-apply`（ログオン時）: 登録確認 → `auto_update` → 確認・取得（失敗しても取得済みの分は適用）→ `app-update.lock` を依頼まで持つ → 保留の有無 → 適用中の印 → 他プロセス確認（強制終了しない）→ 署名者検証 → 再起動なしで適用。ロック・印・他プロセスで進めなければ `busy`。署名者検証は、Windows は全 PE が CN `Open Source Developer Yuichiro Shinozaki` の有効な Authenticode（主実行ファイルと updater が 1 つずつ）、macOS は codesign + spctl、Linux は所有者・権限と AppImage 1 つ。不一致は `untrusted`・終了コード 2。
