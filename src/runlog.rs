@@ -9,7 +9,7 @@
 //! - `STATE_SCHEMA_VERSION` は上げない（表を `CREATE TABLE IF NOT EXISTS` で足すだけ）。
 //! - feature `ui` に依存しない（保守エンジンが書き、管理画面が読む）。
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS maintenance_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_root TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 1, origin TEXT NOT NULL, mode TEXT NOT NULL, base_commit TEXT NOT NULL DEFAULT '', target_commit TEXT NOT NULL, outcome TEXT NOT NULL, result_commit TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '{}', message TEXT); CREATE INDEX IF NOT EXISTS maintenance_runs_repo ON maintenance_runs(repo_root, id);";
@@ -231,34 +231,37 @@ pub fn load_filtered_from(
         )
         .map_err(err)?;
     let mut rows = stmt
-        .query_map(params![
-            repo,
-            before,
-            limit as i64 + 1,
-            i64::from(attention_only),
-            ATTENTION_OUTCOMES[0],
-            ATTENTION_OUTCOMES[1],
-            ATTENTION_OUTCOMES[2],
-            ATTENTION_OUTCOMES[3]
-        ], |r| {
-            let detail: String = r.get(10)?;
-            Ok(Row {
-                id: r.get(0)?,
-                attempts: r.get(4)?,
-                run: Run {
-                    repo_root: r.get(1)?,
-                    started_at: r.get(2)?,
-                    finished_at: r.get(3)?,
-                    origin: r.get(5)?,
-                    base_commit: r.get(6)?,
-                    target_commit: r.get(7)?,
-                    outcome: r.get(8)?,
-                    result_commit: r.get(9)?,
-                    detail: serde_json::from_str(&detail).unwrap_or_default(),
-                    message: r.get(11)?,
-                },
-            })
-        })
+        .query_map(
+            params![
+                repo,
+                before,
+                limit as i64 + 1,
+                i64::from(attention_only),
+                ATTENTION_OUTCOMES[0],
+                ATTENTION_OUTCOMES[1],
+                ATTENTION_OUTCOMES[2],
+                ATTENTION_OUTCOMES[3]
+            ],
+            |r| {
+                let detail: String = r.get(10)?;
+                Ok(Row {
+                    id: r.get(0)?,
+                    attempts: r.get(4)?,
+                    run: Run {
+                        repo_root: r.get(1)?,
+                        started_at: r.get(2)?,
+                        finished_at: r.get(3)?,
+                        origin: r.get(5)?,
+                        base_commit: r.get(6)?,
+                        target_commit: r.get(7)?,
+                        outcome: r.get(8)?,
+                        result_commit: r.get(9)?,
+                        detail: serde_json::from_str(&detail).unwrap_or_default(),
+                        message: r.get(11)?,
+                    },
+                })
+            },
+        )
         .map_err(err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
@@ -280,11 +283,7 @@ pub fn load(repo: Option<&str>, before: Option<i64>, limit: usize) -> Page {
 /// 複数のリポジトリそれぞれの最新 `limit` 件（順序は `repos` と同じ）。状態 DB は 1 回だけ開く。
 /// DB が無い・読めないときは、どれも空。
 pub fn load_each(repos: &[&str], limit: usize) -> Vec<Page> {
-    let path = crate::maintenance::state_db_path();
-    let db = path
-        .is_file()
-        .then(|| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok())
-        .flatten();
+    let db = crate::maintenance::open_state_db_readonly();
     repos
         .iter()
         .map(|repo| {
@@ -302,12 +301,7 @@ pub fn load_filtered(
     limit: usize,
     attention_only: bool,
 ) -> Page {
-    let path = crate::maintenance::state_db_path();
-    if !path.is_file() {
-        return Page::default();
-    }
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .ok()
+    crate::maintenance::open_state_db_readonly()
         .and_then(|db| load_filtered_from(&db, repo, before, limit, attention_only).ok())
         .unwrap_or_default()
 }

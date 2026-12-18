@@ -6,7 +6,7 @@
 //! - 行を処理するのは `maintenance` の hook（ロックを持つ側）。ここは表の読み書きだけを持ち、保守は呼ばない。
 //! - `STATE_SCHEMA_VERSION` は上げない（表を `CREATE TABLE IF NOT EXISTS` で足すだけ）。表を作れなくても保守は止めない。
 //! - 管理画面は [`load`]（読み取り専用。DB・表が無ければ作らず空）だけを使う。
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS poll_queue (repo_root TEXT PRIMARY KEY, root TEXT NOT NULL, cwd TEXT NOT NULL, generation INTEGER NOT NULL, enqueued_at REAL NOT NULL, updated_at REAL NOT NULL, deadline_at REAL NOT NULL, waiter_pid INTEGER, waiter_started INTEGER, attempts INTEGER NOT NULL DEFAULT 0, last_message TEXT);";
 
@@ -150,11 +150,7 @@ pub fn purge_stale(db: &Connection, now: f64) {
 
 /// 管理画面用: 全行を読み取り専用で返す。状態 DB・表が無ければ作らずに空を返す。
 pub fn load() -> Vec<Entry> {
-    let path = crate::maintenance::state_db_path();
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Some(db) = crate::maintenance::open_state_db_readonly() else {
         return Vec::new();
     };
     list(&db)

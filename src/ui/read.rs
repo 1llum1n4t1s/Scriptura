@@ -4,7 +4,7 @@
 // 伴うので使わない）。publication は JSON を読むだけ。どれも読めなければ空を返す（画面は「記録なし」）。
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
 use serde_json::Value;
 
 use crate::{maintenance, timing};
@@ -49,14 +49,10 @@ pub fn unix_text(secs: f64) -> String {
 
 /// リポジトリの処理済み位置を読む（読み取り専用。DB が無ければ空）。
 pub fn cursors(root: &Path) -> Vec<Cursor> {
-    let path = maintenance::state_db_path();
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let Some(key) = timing::repo_key(root) else {
+    let Some(db) = maintenance::open_state_db_readonly() else {
         return Vec::new();
     };
-    let Ok(db) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Some(key) = timing::repo_key(root) else {
         return Vec::new();
     };
     let Ok(mut stmt) = db.prepare(

@@ -270,9 +270,7 @@ pub fn list() -> Vec<Activity> {
     let mut found: Vec<Activity> = json_files(&dir())
         .iter()
         .filter_map(|path| read(path))
-        .filter(|record| {
-            matches!(probe(record.pid), Probe::Running(started) if started.id == record.process_started)
-        })
+        .filter(|record| is_running(record.pid, record.process_started))
         .collect();
     found.sort_by(|a, b| {
         (a.started_at, a.pid, &a.repo_root).cmp(&(b.started_at, b.pid, &b.repo_root))

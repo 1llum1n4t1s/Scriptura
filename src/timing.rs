@@ -37,7 +37,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::{GlobSet, GlobSetBuilder};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 
 use crate::config::{Document, When};
 use crate::kinds::ResolvedKind;
@@ -352,15 +352,11 @@ pub fn record_kind_runs(
 /// 表示用（`docs list`・管理画面）: 状態 DB を読み取り専用で開いて、リポジトリの種類別最終完了を読む。
 /// DB・表が無い、リポジトリを解決できない、読めない場合は空（作成も書き込みもしない）。
 pub fn read_kind_runs(root: &Path) -> BTreeMap<String, KindRun> {
-    let path = crate::maintenance::state_db_path();
-    if !path.is_file() {
+    let Some(db) = crate::maintenance::open_state_db_readonly() else {
         return BTreeMap::new();
-    }
+    };
     let Some(key) = repo_key(root) else {
         return BTreeMap::new();
     };
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .ok()
-        .and_then(|db| load_kind_runs(&db, &key).ok())
-        .unwrap_or_default()
+    load_kind_runs(&db, &key).ok().unwrap_or_default()
 }
