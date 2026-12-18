@@ -15,7 +15,8 @@
 //!   スレッドにしないのは、hook のプロセスが終わるとスレッドも途中で消えるため。
 //! - 適用は、ログオン時の `update-apply`（[`update_apply`]）と、利用者が管理画面の「更新をインストール」を押したとき
 //!   （[`panel_install`]）だけ。どちらも [`apply_pending`] で、導入先に他のプロセスが無いことを確かめ、署名者を検証してから
-//!   適用する（`update-apply` は再起動なし。管理画面は応答の後に終了し、常駐なら更新器が新しい版を起動する）。
+//!   適用する（`update-apply` は、ログオン時の常駐が ON のときだけ、入れ替えの後に更新器が新しい版の常駐を
+//!   起動する（[`resident_restart_args`]）。OFF なら再起動しない。管理画面は応答の後に終了し、常駐なら更新器が新しい版を起動する）。
 //! - Claude Code への登録（settings.json の hook）とログオン時の適用の登録は、全 OS で
 //!   [`registration`] が状態ファイル（`setup-registration.json`）とあわせて行う。Windows では Velopack の
 //!   フック（install / updated / uninstall）からも呼び、いずれも必ず終了コード 0 で終える。macOS・Linux には
@@ -23,6 +24,11 @@
 //!   `uninstall-setup --apply` で行う（[`uninstall_setup`]）。
 //! - Remnifold と違い、Scriptura には MCP も CLI 呼び出しも無い。登録は `connect` が
 //!   settings.json を直接編集するだけなので、CLI の時間制限の仕組みは持たない。
+//!
+//! # packId
+//! 本番の packId は `ScripturaApp`。`Scriptura` は使えない（`%LOCALAPPDATA%\Scriptura` が config.toml と状態の置き場で、
+//! Velopack の導入先 `%LOCALAPPDATA%\<packId>` と衝突し、アンインストールで消えるため）。実際の処理は manifest の
+//! id（[`SetupContext::app_id`]）を使い、定数としては持たない（E2E のテスト用 packId でも本番名の Run 値などを書かないため）。
 //!
 //! # 保存先
 //! 設定（`auto_update`）と確認・失敗時刻は、状態フォルダー（`paths::state_dir()`）の `app-update.json` に置く。
@@ -54,22 +60,17 @@ use velopack::{
 mod logon;
 pub(crate) mod processes;
 // 登録の要否の判定と状態の読み書き（全 OS 共通）。
-pub mod registration;
+mod registration;
 mod trust;
 
-/// 本番の packId。`Scriptura` は使えない（`%LOCALAPPDATA%\Scriptura` が config.toml と状態の置き場で、
-/// Velopack の導入先 `%LOCALAPPDATA%\<packId>` と衝突し、アンインストールで消えるため）。
-/// 実際の処理は manifest の id（[`SetupContext::app_id`]）を使う。E2E のテスト用 packId でも本番名の
-/// Run 値などを書かないようにするため、この定数は表示と既定値の説明にだけ使う。
-pub const PACK_ID: &str = "ScripturaApp";
 /// 本番の更新元（バケット直下）。`releases.<channel>.json` と `*-full.nupkg` をここから配信する。
-pub const FEED_URL: &str = "https://scriptura-updates.kagayoi.com";
+const FEED_URL: &str = "https://scriptura-updates.kagayoi.com";
 /// 設定・確認時刻を保存するファイル名（状態フォルダー直下）。
-pub const SETTINGS_FILE: &str = "app-update.json";
+const SETTINGS_FILE: &str = "app-update.json";
 /// プロセス間の排他に使うファイル名（状態フォルダー直下）。
-pub const LOCK_FILE: &str = "app-update.lock";
+const LOCK_FILE: &str = "app-update.lock";
 /// 診断用の小さなログ（hook やログオン時の起動はコンソールを持たないため、結果はこのファイルで確かめる）。
-pub const LOG_FILE: &str = "app-update.log";
+const LOG_FILE: &str = "app-update.log";
 /// ログがこの大きさを超えたら作り直す。
 const LOG_LIMIT: u64 = 64 * 1024;
 /// 更新の適用中を示す印のファイル名（状態フォルダー直下）。
@@ -79,7 +80,13 @@ const APPLYING_TTL_SECS: u64 = 600;
 /// 印として読むファイルの最大バイト数。
 const APPLYING_MAX_BYTES: u64 = 4096;
 /// 前回の確認（成功・失敗のどちらも）からこの時間が過ぎるまでは、ネットワークへ出ない。
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 設定ファイルのキー名（`parse_settings` と書き込みで共有する）。
+const AUTO_UPDATE_KEY: &str = "auto_update";
+const LAST_CHECKED_KEY: &str = "last_checked_at";
+const LAST_FAILED_KEY: &str = "last_failed_at";
+/// ログオン時に管理画面を常駐させるかのキー。未設定は true（既定 ON）。
+const TRAY_AUTOSTART_KEY: &str = "tray_autostart";
 
 // ───────────────────────── 共通の小さな補助 ─────────────────────────
 
@@ -94,20 +101,24 @@ pub(crate) fn scriptura_home() -> Option<PathBuf> {
 
 /// 自動更新の設定と、前回の確認・失敗時刻。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutoUpdateSettings {
+struct AutoUpdateSettings {
     /// 確認・取得と、ログオン時の適用を自動で行うか。未設定は `true`（既定 ON）。キー名は `auto_update`。
-    pub auto_update: bool,
+    auto_update: bool,
+    /// ログオン時に管理画面を常駐させるか。未設定は `true`（既定 ON）で、利用者が明示的に false を保存したときだけ
+    /// OFF（ファイルが無い・壊れている・型が違うときは ON）。キー名は `tray_autostart`。
+    tray_autostart: bool,
     /// 前回の確認に成功した時刻（UNIX 秒）。
-    pub last_checked_at: Option<u64>,
+    last_checked_at: Option<u64>,
     /// 前回の確認に失敗した時刻（UNIX 秒）。失敗しても 24 時間は再試行しない（頻繁に起動する hook が
     /// ネットワークの不調のたびに通信しないため）。
-    pub last_failed_at: Option<u64>,
+    last_failed_at: Option<u64>,
 }
 
 impl Default for AutoUpdateSettings {
     fn default() -> Self {
         Self {
             auto_update: true,
+            tray_autostart: true,
             last_checked_at: None,
             last_failed_at: None,
         }
@@ -116,29 +127,37 @@ impl Default for AutoUpdateSettings {
 
 /// JSON から設定を作る。壊れた JSON・型の違う項目は項目ごとに既定値へ戻し、決して失敗しない
 /// （更新機能の不調で hook を止めないため）。
-pub fn parse_settings(bytes: &[u8]) -> AutoUpdateSettings {
+fn parse_settings(bytes: &[u8]) -> AutoUpdateSettings {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return AutoUpdateSettings::default();
     };
     AutoUpdateSettings {
         auto_update: value
-            .get("auto_update")
+            .get(AUTO_UPDATE_KEY)
             .and_then(Value::as_bool)
             .unwrap_or(true),
-        last_checked_at: value.get("last_checked_at").and_then(Value::as_u64),
-        last_failed_at: value.get("last_failed_at").and_then(Value::as_u64),
+        tray_autostart: value
+            .get(TRAY_AUTOSTART_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        last_checked_at: value.get(LAST_CHECKED_KEY).and_then(Value::as_u64),
+        last_failed_at: value.get(LAST_FAILED_KEY).and_then(Value::as_u64),
+    }
+}
+
+/// 通常ファイルだけを読む。無い・読めない・リンクやフォルダーのときは None（状態の読み取りの共通の入口）。
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read(path).ok(),
+        _ => None,
     }
 }
 
 /// 状態フォルダーから設定を読む。無い・読めない・通常ファイルでない場合は既定値。
-pub fn load_settings(state_dir: &Path) -> AutoUpdateSettings {
-    let path = state_dir.join(SETTINGS_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => fs::read(&path)
-            .map(|bytes| parse_settings(&bytes))
-            .unwrap_or_default(),
-        _ => AutoUpdateSettings::default(),
-    }
+fn load_settings(state_dir: &Path) -> AutoUpdateSettings {
+    read_regular(&state_dir.join(SETTINGS_FILE))
+        .map(|bytes| parse_settings(&bytes))
+        .unwrap_or_default()
 }
 
 /// 設定ファイルの 1 項目だけを書き換える。ファイルにある他のキー（利用者が足した項目を含む）は保つ。
@@ -162,27 +181,10 @@ fn record_value(state_dir: &Path, key: &str, value: Value) -> Result<(), String>
 
 // ───────────────────────── 管理画面の常駐（ログオン時の起動） ─────────────────────────
 
-/// 設定ファイル（`app-update.json`）の、ログオン時に管理画面を常駐させるかのキー。未設定は true（既定 ON）。
-const TRAY_AUTOSTART_KEY: &str = "tray_autostart";
-
-/// 状態フォルダーから、ログオン時の常駐の設定を読む（読むだけ）。既定は ON で、利用者が明示的に false を
-/// 保存したときだけ OFF（ファイルが無い・壊れている・型が違うときは既定の ON）。
-fn load_tray_autostart(state_dir: &Path) -> bool {
-    let path = state_dir.join(SETTINGS_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| value.get(TRAY_AUTOSTART_KEY).and_then(Value::as_bool))
-            .unwrap_or(true),
-        _ => true,
-    }
-}
-
 /// ログオン時に管理画面を常駐させる設定。Setup 版でなければ None（自動起動は Setup 版だけの機能）。
 pub fn tray_autostart() -> Option<bool> {
     locate()?;
-    Some(load_tray_autostart(&paths::state_dir()))
+    Some(load_settings(&paths::state_dir()).tray_autostart)
 }
 
 /// ログオン時の常駐を切り替える。戻り値は値が変わったか。Setup 版でなければ、状態フォルダーに触れずに断る
@@ -195,7 +197,7 @@ pub fn set_tray_autostart(on: bool) -> Result<bool, String> {
     let Some(_lock) = try_lock(&state_dir) else {
         return Err(crate::t!("setup.busy").into());
     };
-    let before = load_tray_autostart(&state_dir);
+    let before = load_settings(&state_dir).tray_autostart;
     record_value(&state_dir, TRAY_AUTOSTART_KEY, json!(on))?;
     Ok(before != on)
 }
@@ -228,6 +230,17 @@ fn record_time(state_dir: &Path, key: &str, now: u64) -> Result<(), String> {
     record_value(state_dir, key, json!(now))
 }
 
+/// 確認の結果の時刻を記録する（成功なら `last_checked_at`、失敗なら `last_failed_at`。どちらも 24 時間の間引きに数える）。
+/// 記録の失敗は無視する（確認の結果を記録のために変えない）。
+fn record_attempt(state_dir: &Path, succeeded: bool) {
+    let key = if succeeded {
+        LAST_CHECKED_KEY
+    } else {
+        LAST_FAILED_KEY
+    };
+    let _ = record_time(state_dir, key, now_unix());
+}
+
 /// 現在時刻（UNIX 秒）。時計が 1970 年より前の異常値でも 0 として扱う。
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -237,7 +250,7 @@ pub fn now_unix() -> u64 {
 
 /// 前回の時刻から 24 時間以上たったか。未記録と、未来の時刻（時計の巻き戻し・手編集）は「時期」とみなす
 /// （永久に確認しなくなるのを避けるため）。
-pub fn is_due(last: Option<u64>, now: u64) -> bool {
+fn is_due(last: Option<u64>, now: u64) -> bool {
     match last {
         None => true,
         Some(last) if last > now => true,
@@ -246,7 +259,7 @@ pub fn is_due(last: Option<u64>, now: u64) -> bool {
 }
 
 /// 自動で確認・取得をするべきか。ON で、成功時刻と失敗時刻の両方が 24 時間より前のときだけ真。
-pub fn should_check(settings: &AutoUpdateSettings, now: u64) -> bool {
+fn should_check(settings: &AutoUpdateSettings, now: u64) -> bool {
     settings.auto_update
         && is_due(settings.last_checked_at, now)
         && is_due(settings.last_failed_at, now)
@@ -416,6 +429,22 @@ fn write_marker(state_dir: &Path, root: &Path, to: &str) -> std::io::Result<()> 
 fn remove_own_marker(state_dir: &Path, to: &str) {
     if read_marker(state_dir).is_some_and(|m| m.pid == std::process::id() && m.to == to) {
         let _ = fs::remove_file(state_dir.join(APPLYING_FILE));
+    }
+}
+
+/// 書いた印の後始末。Drop で自分の印を消す（途中の失敗・早期 return・panic の巻き戻しでも残さない）。
+/// 適用の依頼に成功したときだけ `keep` を立て、印を更新器の入れ替えまで残す。
+struct OwnMarker<'a> {
+    state_dir: &'a Path,
+    to: &'a str,
+    keep: bool,
+}
+
+impl Drop for OwnMarker<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_own_marker(self.state_dir, self.to);
+        }
     }
 }
 
@@ -628,7 +657,7 @@ pub fn uninstall_setup(apply: bool) -> Value {
 
 /// 確認・取得の結果（`update --check` の出力に使う安定した語）。
 #[derive(Debug, PartialEq, Eq)]
-pub enum CheckOutcome {
+enum CheckOutcome {
     /// 新しい版を取得した（適用は次回ログオン）。
     Downloaded(String),
     /// 最新版を使っている。
@@ -638,8 +667,7 @@ pub enum CheckOutcome {
 }
 
 /// 確認・取得を 1 回行う。新版があれば取得だけして、適用はしない。
-fn check_and_download() -> Result<CheckOutcome, String> {
-    let manager = manager()?;
+fn check_and_download(manager: &UpdateManager) -> Result<CheckOutcome, String> {
     let check = manager
         .check_for_updates()
         .map_err(|error| format!("update check failed: {error}"))?;
@@ -658,17 +686,12 @@ fn check_and_download() -> Result<CheckOutcome, String> {
 
 /// ロックを持った状態で確認・取得し、結果の時刻を記録する（成功・失敗のどちらも 24 時間の間引きに数える）。
 fn checked_cycle(state_dir: &Path, label: &str) -> Result<CheckOutcome, String> {
-    let result = check_and_download();
+    let result = manager().and_then(|manager| check_and_download(&manager));
+    // 失敗した時刻も記録し、24 時間は再試行しない。現行版で動き続ける。
+    record_attempt(state_dir, result.is_ok());
     match &result {
-        Ok(outcome) => {
-            let _ = record_time(state_dir, "last_checked_at", now_unix());
-            log_line(state_dir, &format!("{label}: {outcome:?}"));
-        }
-        Err(error) => {
-            // 失敗した時刻も記録し、24 時間は再試行しない。現行版で動き続ける。
-            let _ = record_time(state_dir, "last_failed_at", now_unix());
-            log_line(state_dir, &format!("{label} failed: {error}"));
-        }
+        Ok(outcome) => log_line(state_dir, &format!("{label}: {outcome:?}")),
+        Err(error) => log_line(state_dir, &format!("{label} failed: {error}")),
     }
     result
 }
@@ -840,15 +863,13 @@ fn apply_pending(
         );
         return Err("could not record the update in progress".into());
     }
-    let others = match processes::others_in(&root, std::process::id()) {
-        Ok(others) => others,
-        Err(error) => {
-            remove_own_marker(state_dir, &pending.Version);
-            return Err(error.to_string());
-        }
+    let mut marker = OwnMarker {
+        state_dir,
+        to: &pending.Version,
+        keep: false,
     };
+    let others = processes::others_in(&root, std::process::id()).map_err(|e| e.to_string())?;
     if !others.is_empty() {
-        remove_own_marker(state_dir, &pending.Version);
         log_line(
             state_dir,
             &format!(
@@ -860,11 +881,9 @@ fn apply_pending(
     }
     let package = locator.get_packages_dir().join(&pending.FileName);
     if !package.is_file() {
-        remove_own_marker(state_dir, &pending.Version);
         return Err("The pending update package is missing.".into());
     }
     if let Err(error) = trust::verify_package(&package) {
-        remove_own_marker(state_dir, &pending.Version);
         log_line(state_dir, &format!("{label}: refused: {error}"));
         return Ok(ApplyOutcome::Untrusted(error.to_string()));
     }
@@ -879,12 +898,14 @@ fn apply_pending(
         restart_args.is_some(),
         restart_args.unwrap_or_default(),
     ) {
-        remove_own_marker(state_dir, &pending.Version);
+        // 印を消してから呼び出し元の後始末（引き継ぎ鍵の撤回）へ進む順序を保つ。
+        drop(marker);
         if let Some(hooks) = hooks {
             (hooks.failed)();
         }
         return Err(format!("update apply failed: {error}"));
     }
+    marker.keep = true;
     log_line(state_dir, &format!("{label}: applying {}", pending.Version));
     Ok(ApplyOutcome::Applied(pending.Version.clone()))
 }
@@ -924,7 +945,7 @@ pub fn panel_check() -> PanelCheck {
     });
     match checked {
         Ok(check) => {
-            let _ = record_time(&state_dir, "last_checked_at", now_unix());
+            record_attempt(&state_dir, true);
             match check {
                 UpdateCheck::UpdateAvailable(info) => {
                     let version = info.TargetFullRelease.Version.clone();
@@ -938,7 +959,7 @@ pub fn panel_check() -> PanelCheck {
             }
         }
         Err(error) => {
-            let _ = record_time(&state_dir, "last_failed_at", now_unix());
+            record_attempt(&state_dir, false);
             log_line(&state_dir, &format!("panel-check failed: {error}"));
             PanelCheck::Failed
         }
@@ -984,23 +1005,11 @@ pub fn panel_install(
             return PanelInstall::Failed;
         }
     };
-    let fetched = manager
-        .check_for_updates()
-        .map_err(|error| format!("update check failed: {error}"))
-        .and_then(|check| match check {
-            UpdateCheck::UpdateAvailable(info) => manager
-                .download_updates(&info, None)
-                .map_err(|error| format!("update download failed: {error}")),
-            _ => Ok(()),
-        });
-    match &fetched {
-        Ok(()) => {
-            let _ = record_time(&state_dir, "last_checked_at", now_unix());
-        }
-        Err(error) => {
-            let _ = record_time(&state_dir, "last_failed_at", now_unix());
-            log_line(&state_dir, &format!("panel-install failed: {error}"));
-        }
+    // 確認・取得に失敗しても、取得済みの更新があれば続けて適用する（結果は時刻の記録と、更新が無いときの失敗の判定に使う）。
+    let fetched = check_and_download(&manager);
+    record_attempt(&state_dir, fetched.is_ok());
+    if let Err(error) = &fetched {
+        log_line(&state_dir, &format!("panel-install failed: {error}"));
     }
     let Some(pending) = manager.get_update_pending_restart() else {
         return if fetched.is_err() {
@@ -1063,7 +1072,7 @@ pub fn update_command(action: UpdateAction) -> Result<Value, String> {
                 return Err(crate::t!("setup.busy").into());
             };
             let before = load_settings(&state_dir).auto_update;
-            record_value(&state_dir, "auto_update", json!(on))?;
+            record_value(&state_dir, AUTO_UPDATE_KEY, json!(on))?;
             Ok(json!({
                 "ok": true,
                 "action": "auto",
@@ -1158,7 +1167,7 @@ pub fn setup_status() -> Value {
         // 常駐に対応するのは Setup 版の Windows・macOS だけ（それ以外では常に false。既定は ON）。
         "trayAutostart": context.is_some()
             && cfg!(any(windows, target_os = "macos"))
-            && load_tray_autostart(&state_dir),
+            && settings.tray_autostart,
         "lastCheckedAt": settings.last_checked_at,
         "lastFailedAt": settings.last_failed_at,
         "pendingVersion": context.as_ref().and_then(|_| pending_version()),
@@ -1208,7 +1217,7 @@ pub fn doctor_items(plugin_enabled: bool, own_hook: bool) -> Vec<Value> {
             "setupHook",
             "warn",
             match state.claude.as_deref() {
-                Some("failed") => crate::t!("setup.doctor_hook_failed"),
+                Some(registration::FAILED) => crate::t!("setup.doctor_hook_failed"),
                 _ => crate::t!("setup.doctor_hook_missing"),
             },
         ));
@@ -1271,12 +1280,12 @@ pub fn welcome(first_run: bool) -> bool {
         )
     );
     match state.claude.as_deref() {
-        Some("registered") if scan.own_hook => println!(
+        Some(registration::REGISTERED) if scan.own_hook => println!(
             "{}",
             crate::t!("setup.welcome_registered", path = settings_path.display())
         ),
-        Some("plugin") => println!("{}", crate::t!("setup.welcome_plugin")),
-        Some("failed") => println!("{}", crate::t!("setup.welcome_failed")),
+        Some(registration::PLUGIN) => println!("{}", crate::t!("setup.welcome_plugin")),
+        Some(registration::FAILED) => println!("{}", crate::t!("setup.welcome_failed")),
         _ => println!("{}", crate::t!("setup.welcome_missing")),
     }
     if scan.plugin_enabled && scan.own_hook {
@@ -1384,10 +1393,52 @@ mod tests {
     }
 
     #[test]
+    fn marker_guard_removes_only_its_own_marker_unless_kept() {
+        let dir = scratch();
+        let file = dir.join(APPLYING_FILE);
+        let root = Path::new("C:/Apps/ScripturaApp");
+        write_marker(&dir, root, "1.0.2").unwrap();
+        drop(OwnMarker {
+            state_dir: &dir,
+            to: "1.0.2",
+            keep: false,
+        });
+        assert!(!file.exists(), "dropped without keep removes the marker");
+        write_marker(&dir, root, "1.0.2").unwrap();
+        drop(OwnMarker {
+            state_dir: &dir,
+            to: "1.0.2",
+            keep: true,
+        });
+        assert!(file.is_file(), "a kept marker stays for the updater");
+        // 別の版の印は、keep でなくても消さない。
+        drop(OwnMarker {
+            state_dir: &dir,
+            to: "9.9.9",
+            keep: false,
+        });
+        assert!(file.is_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recording_an_attempt_uses_the_success_or_failure_key() {
+        let dir = scratch();
+        record_attempt(&dir, true);
+        let settings = load_settings(&dir);
+        assert!(settings.last_checked_at.is_some());
+        assert_eq!(settings.last_failed_at, None);
+        record_attempt(&dir, false);
+        assert!(load_settings(&dir).last_failed_at.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn tray_autostart_is_on_unless_explicitly_false() {
         let dir = scratch();
         // 無い・壊れた JSON・型違い・キー無しは true（既定 ON）。
-        assert!(load_tray_autostart(&dir));
+        let tray = |dir: &Path| load_settings(dir).tray_autostart;
+        assert!(tray(&dir));
         for body in [
             "{",
             "{}",
@@ -1396,15 +1447,15 @@ mod tests {
             r#"{"tray_autostart":0}"#,
         ] {
             fs::write(dir.join(SETTINGS_FILE), body).unwrap();
-            assert!(load_tray_autostart(&dir), "{body}");
+            assert!(tray(&dir), "{body}");
         }
         // 明示的な false だけが OFF（既存の利用者の選択を保つ）。記録は他のキーを保つ。
         fs::write(dir.join(SETTINGS_FILE), r#"{"auto_update":false}"#).unwrap();
         record_value(&dir, TRAY_AUTOSTART_KEY, json!(false)).unwrap();
-        assert!(!load_tray_autostart(&dir));
+        assert!(!tray(&dir));
         assert!(!load_settings(&dir).auto_update);
         record_value(&dir, TRAY_AUTOSTART_KEY, json!(true)).unwrap();
-        assert!(load_tray_autostart(&dir));
+        assert!(tray(&dir));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1487,6 +1538,7 @@ mod tests {
         let now = 1_000_000;
         let due = AutoUpdateSettings {
             auto_update: true,
+            tray_autostart: true,
             last_checked_at: Some(now - day),
             last_failed_at: Some(now - day),
         };

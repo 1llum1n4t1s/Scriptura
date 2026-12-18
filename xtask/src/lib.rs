@@ -12,7 +12,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -168,9 +168,8 @@ pub fn stage(root: &Path, target: Option<&str>, binary: Option<&Path>) -> Result
     })?;
     set_executable(&dest)?;
     // コピー後に元と先をバイト比較して、途中切れや書き込み失敗を検出する。
-    let a = fs::read(&src).map_err(|e| format!("{} を読めません: {e}", src.display()))?;
-    let b = fs::read(&dest).map_err(|e| format!("{} を読めません: {e}", dest.display()))?;
-    if a != b {
+    // 全体を読み込まず、ストリーミングで SHA-256 を比べる（バイト列が同じなら同じ値になる）。
+    if sha256_file(&src)? != sha256_file(&dest)? {
         return Err(format!(
             "コピー後の検証に失敗しました（内容不一致）: {}",
             dest.display()
@@ -321,17 +320,15 @@ pub fn package(root: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
                 .unix_permissions(*mode);
             zw.start_file(rel.as_str(), opts)
                 .map_err(|e| format!("zip エントリ {rel} を開始できません: {e}"))?;
-            let data = fs::read(abs).map_err(|e| format!("{} を読めません: {e}", abs.display()))?;
-            zw.write_all(&data)
+            let mut source =
+                fs::File::open(abs).map_err(|e| format!("{} を読めません: {e}", abs.display()))?;
+            std::io::copy(&mut source, &mut zw)
                 .map_err(|e| format!("zip エントリ {rel} を書けません: {e}"))?;
         }
         zw.finish()
             .map_err(|e| format!("zip を完了できません: {e}"))?;
     }
-    if zip_path.exists() {
-        fs::remove_file(&zip_path)
-            .map_err(|e| format!("既存の {} を置き換えられません: {e}", zip_path.display()))?;
-    }
+    // 既存の zip は rename が置き換える（Windows の std も既存ファイルを置き換える）。
     fs::rename(&tmp_path, &zip_path)
         .map_err(|e| format!("{} へ改名できません: {e}", zip_path.display()))?;
     let digest = sha256_file(&zip_path)?;

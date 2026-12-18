@@ -20,7 +20,7 @@ Scriptura 會在你 push 到自己的儲存庫之後，於背景維護 `AGENTS.m
 
 - **自動註冊**：安裝時（Windows 為安裝 hook；macOS 與 Linux 為安裝後第一次不帶參數的啟動），Claude Code `settings.json` 中的 hook 會被指向 Setup 版的執行檔。只會取代 Scriptura 自己的 hook（指向舊版單機安裝 `%LOCALAPPDATA%\Programs\Scriptura\bin\scriptura.exe` 的 hook 會被換成 Setup 版的，舊檔案不會被刪除）。在 Windows 上，hook 以 exec 形式登錄（`command` 為以 `/` 分隔的絕對路徑，`args` 為 `["hook"]`），因此沒有 Git Bash 也能啟動（需要 Claude Code 2.1.139 或更新版本）；Windows 上舊形式的登錄會在更新時自動取代。在 macOS 與 Linux 上，hook 仍是 shell 指令（`"<路徑>" hook`），適用於任何版本的 Claude Code，既有的登錄不會被改寫。
 - **避免與外掛程式重複**：若 `settings.json` 的 `enabledPlugins` 中啟用了 `scriptura@*`，Setup 版就不會註冊到 `settings.json`（否則維護會執行兩次）。請擇一：繼續使用外掛程式，或停用外掛程式並改用 Setup 版。停用之後，會在不帶參數的啟動或下一次登入時自動完成註冊。
-- **自動更新（預設開啟）**：hook 的維護結束後，最多每天檢查一次是否有新版本（成功與失敗都以 24 小時為間隔節流），並且只下載。**只會在登入時套用**：登入時執行的 `scriptura update-apply`（Windows 為 HKCU Run 值 `<packId> Update`；macOS 為 LaunchAgent `com.kagayoi.<packId>.update`；Linux 為 XDG autostart 項目 `com.kagayoi.<packId>.update.desktop`）會確認沒有任何 Scriptura hook 或管理介面正在執行，並檢查簽署者，然後在不重新啟動的情況下套用更新。只要有任何一個正在執行，它就什麼都不做，並把更新留到下次登入（因此維護進行中的 hook 絕不會被中止）。 也可以在需要時用管理介面中的「安裝更新」（見下文）手動套用。更新正在套用期間，不會開始 hook 的維護、`run-now` 與自動的更新檢查。
+- **自動更新（預設開啟）**：hook 的維護結束後，最多每天檢查一次是否有新版本（成功與失敗都以 24 小時為間隔節流），並且只下載。**只會在登入時套用**：登入時執行的 `scriptura update-apply`（Windows 為 HKCU Run 值 `<packId> Update`；macOS 為 LaunchAgent `com.kagayoi.<packId>.update`；Linux 為 XDG autostart 項目 `com.kagayoi.<packId>.update.desktop`）會確認沒有任何 Scriptura hook 或管理介面正在執行，並檢查簽署者，然後套用更新（不會重新啟動；但在 Windows 與 macOS 上，若開啟了登入時常駐，更新程式會在替換完成後啟動新版本的常駐介面）。只要有任何一個正在執行，它就什麼都不做，並把更新留到下次登入（因此維護進行中的 hook 絕不會被中止）。 也可以在需要時用管理介面中的「安裝更新」（見下文）手動套用。更新正在套用期間，不會開始 hook 的維護、`run-now` 與自動的更新檢查。
 - 狀態存放於狀態資料夾（詳見後文）：`app-update.json`（`auto_update` 與最近的檢查／失敗時間）、`app-update.log`（診斷用）、`setup-registration.json`（註冊結果）。
 
 ```powershell

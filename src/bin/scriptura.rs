@@ -36,7 +36,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         // ログオン時に起動する（HKCU Run・LaunchAgent・XDG autostart）。保留中の更新を、導入先で他の
-        // Scriptura が動いていないときだけ、署名者を検証してから再起動なしで適用する。結果は JSON 1 行。
+        // Scriptura が動いていないときだけ、署名者を検証してから適用する（再起動はしない。ログオン時の常駐が ON なら、
+        // 入れ替えの後に更新器が新しい版の常駐を起動する）。結果は JSON 1 行。
         // 適用を依頼しなかったときは、設定（Setup 版の `ui --autostart on`）に従って管理画面の常駐を起動する。
         Some("update-apply") => match app_update::update_apply() {
             Ok(outcome) => {

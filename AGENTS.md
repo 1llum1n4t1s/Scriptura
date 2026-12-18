@@ -42,6 +42,7 @@ cargo nextest run --locked --features test-support --profile quiescence   # 他�
 cargo build --release
 cargo build --release --no-default-features
 cargo build --release --features update-feed-test   # Setup 版の隔離 E2E 用（配布しない）
+cargo test --locked --manifest-path xtask/Cargo.toml   # 配布用の同梱・zip 作成ツール
 git diff --check
 ```
 

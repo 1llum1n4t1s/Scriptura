@@ -57,5 +57,5 @@ jobs:
       - name: Check the build without the management screen
         run: cargo check --locked --no-default-features --bin scriptura
 
-      - name: Check the xtask packaging tool
-        run: cargo check --locked --manifest-path xtask/Cargo.toml
+      - name: Test the xtask packaging tool
+        run: cargo test --locked --manifest-path xtask/Cargo.toml

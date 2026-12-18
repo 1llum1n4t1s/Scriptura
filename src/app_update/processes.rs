@@ -69,49 +69,63 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
 
 #[cfg(windows)]
 fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-            },
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle},
         },
     };
-    // SAFETY: Win32 の列挙 API。構造体は dwSize を設定して渡し、ハンドルは必ず閉じる。
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = Vec::new();
-        // パスの受け皿は全プロセスで使い回す（毎回 64KB を確保しない）。
-        let mut buffer = vec![0u16; 32 * 1024];
-        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
-        while more {
-            let pid = entry.th32ProcessID;
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !handle.is_null() {
-                let mut length = buffer.len() as u32;
-                if QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) != 0 {
-                    found.push((
-                        pid,
-                        PathBuf::from(OsString::from_wide(&buffer[..length as usize])),
-                    ));
-                }
-                CloseHandle(handle);
+    use windows_sys::Win32::System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    };
+    // SAFETY: 戻り値は CreateToolhelp32Snapshot が返したハンドル（失敗は INVALID_HANDLE_VALUE）で、
+    // 所有権は OwnedHandle へ移り、Drop で閉じる。
+    let snapshot = unsafe {
+        HandleOrInvalid::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
+    };
+    let snapshot = OwnedHandle::try_from(snapshot).map_err(|_| std::io::Error::last_os_error())?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // パスの受け皿は全プロセスで使い回す（毎回 64KB を確保しない）。
+    let mut buffer = vec![0u16; 32 * 1024];
+    // SAFETY: snapshot は有効なスナップショットで、entry は dwSize を設定した初期化済みの構造体。
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        let pid = entry.th32ProcessID;
+        // SAFETY: 戻り値は OpenProcess が返したハンドル（失敗は null）で、所有権は OwnedHandle へ移る。
+        let handle = unsafe {
+            HandleOrNull::from_raw_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))
+        };
+        if let Ok(handle) = OwnedHandle::try_from(handle) {
+            let mut length = buffer.len() as u32;
+            // SAFETY: handle は有効で、buffer は length 個の u16 を書き込める領域。
+            let queried = unsafe {
+                QueryFullProcessImageNameW(
+                    handle.as_raw_handle(),
+                    0,
+                    buffer.as_mut_ptr(),
+                    &mut length,
+                )
+            } != 0;
+            if queried {
+                found.push((
+                    pid,
+                    PathBuf::from(OsString::from_wide(&buffer[..length as usize])),
+                ));
             }
-            more = Process32NextW(snapshot, &mut entry) != 0;
         }
-        CloseHandle(snapshot);
-        Ok(found)
+        // SAFETY: snapshot は有効で、entry は初期化済み。
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
+    Ok(found)
 }
 
 /// Linux: AppImage `root`（AppImage 本体のパス）から動いている、`own_pid` とその祖先以外のプロセスの ID。
@@ -124,19 +138,11 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
     let target = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let excluded = ancestors(own_pid);
     let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let Ok(entry) = entry else { continue };
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
+    for pid in proc_pids()? {
         if excluded.contains(&pid) {
             continue;
         }
-        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+        let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
             continue;
         };
         let Some(appimage) = environ_value(&environ, b"APPIMAGE") else {
@@ -149,13 +155,21 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
         }
         // AppImage のランタイム（exe が AppImage 本体）は数えない。exe が読めないもの（終了の途中など）は、
         // `APPIMAGE` が一致している以上、安全側に数える。
-        let runtime = std::fs::read_link(entry.path().join("exe"))
+        let runtime = std::fs::read_link(format!("/proc/{pid}/exe"))
             .is_ok_and(|exe| std::fs::canonicalize(&exe).unwrap_or(exe) == target);
         if !runtime {
             found.push(pid);
         }
     }
     Ok(found)
+}
+
+/// `/proc` 直下の、数字だけの名前のフォルダー（プロセス ID）を列挙する。読めない項目は読み飛ばし、
+/// `/proc` 自体を列挙できなければ Err。
+#[cfg(target_os = "linux")]
+fn proc_pids() -> std::io::Result<impl Iterator<Item = u32>> {
+    Ok(std::fs::read_dir("/proc")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok()))
 }
 
 /// `pid` 自身と、その祖先（`/proc/<pid>/stat` の PPid を init の手前まで辿る）の ID。読めなくなった所で止める。
@@ -195,10 +209,17 @@ pub fn environ_value<'a>(environ: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// 空白や括弧を含みうるため、最後の `)` の後ろから数える。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parent_pid(stat: &[u8]) -> Option<u32> {
+    // 残りは「 <状態> <PPid> ...」。
+    stat_after_name(stat)?.nth(1)?.parse().ok()
+}
+
+/// `/proc/<pid>/stat` の実行名（括弧で囲まれた 2 番目の項目）より後ろの項目を、空白区切りで返す
+/// （先頭は 3 番目の項目の状態）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_after_name(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
     let close = stat.iter().rposition(|byte| *byte == b')')?;
     let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    // 残りは「 <状態> <PPid> ...」。
-    rest.split_ascii_whitespace().nth(1)?.parse().ok()
+    Some(rest.split_ascii_whitespace())
 }
 
 /// macOS は libproc（libSystem に含まれる）で全プロセスの ID と実行ファイルのパスを得る。
@@ -301,24 +322,11 @@ pub(crate) fn same_image_pids() -> std::io::Result<Vec<u32>> {
                 .into_iter()
                 .filter(|pid| same_name(*pid))
                 .collect(),
-            None => {
-                let mut found = Vec::new();
-                for entry in std::fs::read_dir("/proc")? {
-                    let Ok(entry) = entry else { continue };
-                    let Some(pid) = entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|n| n.parse::<u32>().ok())
-                    else {
-                        continue;
-                    };
-                    if std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| exe == own_exe)
-                    {
-                        found.push(pid);
-                    }
-                }
-                found
-            }
+            None => proc_pids()?
+                .filter(|pid| {
+                    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == own_exe)
+                })
+                .collect(),
         };
         if !found.contains(&own_pid) {
             found.push(own_pid);
@@ -330,57 +338,60 @@ pub(crate) fn same_image_pids() -> std::io::Result<Vec<u32>> {
 /// `pid` の生存と開始時刻を調べる（読み取りだけ。終了済みのプロセスのゾンビは `Gone` とする）。
 #[cfg(windows)]
 pub(crate) fn probe(pid: u32) -> Probe {
+    use std::os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME},
+        Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE},
         System::Threading::{
             GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         },
     };
-    /// GetExitCodeProcess が実行中のプロセスに返す値（STILL_ACTIVE）。
-    const STILL_ACTIVE: u32 = 259;
-    /// ERROR_INVALID_PARAMETER。存在しない PID を OpenProcess に渡したときのエラー。
-    const NO_SUCH_PROCESS: i32 = 87;
-    // SAFETY: ハンドルは取得できたときだけ使い、必ず閉じる。出力は初期化済みの構造体へ書かせる。
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return if std::io::Error::last_os_error().raw_os_error() == Some(NO_SUCH_PROCESS) {
-                Probe::Gone
-            } else {
-                Probe::Unknown
-            };
-        }
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(handle, &mut code) != 0;
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
+    // SAFETY: 戻り値は OpenProcess が返したハンドル（失敗は null）で、所有権は OwnedHandle へ移り、Drop で閉じる。
+    let handle = unsafe {
+        HandleOrNull::from_raw_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))
+    };
+    let Ok(handle) = OwnedHandle::try_from(handle) else {
+        // 存在しない PID を OpenProcess に渡すと ERROR_INVALID_PARAMETER になる。
+        return if std::io::Error::last_os_error().raw_os_error()
+            == Some(ERROR_INVALID_PARAMETER as i32)
+        {
+            Probe::Gone
+        } else {
+            Probe::Unknown
         };
-        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        let timed = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
-        CloseHandle(handle);
-        if !alive || !timed {
-            return Probe::Unknown;
-        }
-        if code != STILL_ACTIVE {
-            return Probe::Gone;
-        }
-        // FILETIME は 1601-01-01 からの 100ns 単位。UNIX 時刻へは 11,644,473,600 秒ずらす。
-        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        Probe::Running(Started {
-            id: ticks,
-            unix_secs: (ticks / 10_000_000).saturating_sub(11_644_473_600),
-        })
+    };
+    let raw = handle.as_raw_handle();
+    let mut code = 0u32;
+    // SAFETY: raw は有効なハンドルで、出力は初期化済みの変数へ書かせる。
+    let alive = unsafe { GetExitCodeProcess(raw, &mut code) } != 0;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: raw は有効なハンドルで、出力は初期化済みの構造体へ書かせる。
+    let timed =
+        unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    drop(handle);
+    if !alive || !timed {
+        return Probe::Unknown;
     }
+    // GetExitCodeProcess が実行中のプロセスに返す値は STILL_ACTIVE。
+    if code != STILL_ACTIVE as u32 {
+        return Probe::Gone;
+    }
+    // FILETIME は 1601-01-01 からの 100ns 単位。UNIX 時刻へは 11,644,473,600 秒ずらす。
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Probe::Running(Started {
+        id: ticks,
+        unix_secs: (ticks / 10_000_000).saturating_sub(11_644_473_600),
+    })
 }
 
 /// Linux の `/proc/<pid>/stat` から、状態（1 文字）と開始時刻（起動からのクロック刻み。22 番目の項目）を取り出す。
 /// 実行名（2 番目）は括弧で囲まれ空白や括弧を含みうるため、最後の `)` の後ろから数える。
 #[cfg(target_os = "linux")]
 fn stat_state_and_start(stat: &[u8]) -> Option<(char, u64)> {
-    let close = stat.iter().rposition(|byte| *byte == b')')?;
-    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    let mut fields = rest.split_ascii_whitespace();
+    let mut fields = stat_after_name(stat)?;
     let state = fields.next()?.chars().next()?;
     // 状態は 3 番目の項目。開始時刻の 22 番目までは、さらに 18 個先。
     Some((state, fields.nth(18)?.parse().ok()?))

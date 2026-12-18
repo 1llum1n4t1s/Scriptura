@@ -101,16 +101,35 @@ pub fn verify_package(package: &Path) -> Result<()> {
     }
 }
 
+/// 名前が、書き出し先で曖昧になるか。区切りの `\`、ドライブの `:`、`..`、絶対パスは、正規のパッケージには
+/// 現れないため、見つかればパッケージごと拒否する（3 つの OS の検査で共通）。
+fn ambiguous(name: &str) -> bool {
+    name.contains(['\\', ':']) || name.starts_with('/') || name.split('/').any(|part| part == "..")
+}
+
+/// 開いた nupkg と、その全エントリの（名前, 展開後のサイズ）。
+type PackageListing = (zip::ZipArchive<std::fs::File>, Vec<(String, u64)>);
+
+/// nupkg（zip）を開き、全エントリの名前とサイズ（展開前に読める値）を返す。
+/// 開けなければ、どの OS でも同じ文言のエラーにする。
+fn open_package(package: &Path) -> Result<PackageListing> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(package)?)
+        .map_err(|_| anyhow::anyhow!("The update package is not a readable archive."))?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index)?;
+        entries.push((entry.name()?.into_owned(), entry.size()));
+    }
+    Ok((archive, entries))
+}
+
 /// Linux の nupkg の名前を確かめる。曖昧な名前はパッケージごと拒否し、`lib/app/` 直下の AppImage が
 /// ちょうど1つあることを要求する（vpk 1.2.161 の Linux の nupkg の形。UpdateNix はこれを取り出して置き換える）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn linux_package_names(names: &[String]) -> Result<()> {
     let mut appimages = 0;
     for name in names {
-        if name.contains(['\\', ':'])
-            || name.starts_with('/')
-            || name.split('/').any(|part| part == "..")
-        {
+        if ambiguous(name) {
             bail!("The update package has an entry name that is not allowed.");
         }
         if let Some(file) = name.strip_prefix("lib/app/")
@@ -167,12 +186,8 @@ mod linux {
                 );
             }
         }
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(package)?)
-            .map_err(|_| anyhow::anyhow!("The update package is not a readable archive."))?;
-        let mut names = Vec::with_capacity(archive.len());
-        for index in 0..archive.len() {
-            names.push(archive.by_index_raw(index)?.name()?.into_owned());
-        }
+        let (_, entries) = open_package(package)?;
+        let names: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
         linux_package_names(&names)
     }
 }
@@ -184,10 +199,7 @@ mod linux {
 fn mac_package_names(entries: &[(String, u64)]) -> Result<u64> {
     let (mut main, mut updater, mut total) = (0, 0, 0u64);
     for (name, size) in entries {
-        if name.contains(['\\', ':'])
-            || name.starts_with('/')
-            || name.split('/').any(|part| part == "..")
-        {
+        if ambiguous(name) {
             bail!("The update package has an entry name that is not allowed.");
         }
         main += usize::from(name.eq_ignore_ascii_case(MAC_MAIN_EXE_ENTRY));
@@ -222,14 +234,7 @@ mod macos {
 
     pub fn verify_package(package: &Path, team_id: &str) -> Result<()> {
         // 名前とサイズを先に確かめる（展開前に、曖昧な名前と巨大な展開を拒否する）。
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(package)?)
-            .map_err(|_| anyhow::anyhow!("The update package is not a readable archive."))?;
-        let mut entries = Vec::with_capacity(archive.len());
-        for index in 0..archive.len() {
-            let entry = archive.by_index_raw(index)?;
-            entries.push((entry.name()?.into_owned(), entry.size()));
-        }
-        drop(archive);
+        let (_, entries) = open_package(package)?;
         if mac_package_names(&entries)? > MAX_EXTRACTED {
             bail!("The update package is too large.");
         }
@@ -379,10 +384,7 @@ fn package_pe_entries(names: &[String]) -> Result<Vec<usize>> {
     let (mut main, mut updater) = (0, 0);
     let mut entries = Vec::new();
     for (index, name) in names.iter().enumerate() {
-        if name.contains(['\\', ':'])
-            || name.starts_with('/')
-            || name.split('/').any(|part| part == "..")
-        {
+        if ambiguous(name) {
             bail!("The update package has an entry name that is not allowed.");
         }
         let lower = name.to_ascii_lowercase();
@@ -407,42 +409,28 @@ mod windows {
         os::windows::ffi::OsStrExt,
         ptr::{null, null_mut},
     };
-    use windows_sys::{
-        Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            Security::{
-                Cryptography::{
-                    CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ATTR_TYPE,
-                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-                    CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_CERT_INFO_PARAM, CertCloseStore,
-                    CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
-                    CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING,
-                    X509_ASN_ENCODING, szOID_COMMON_NAME,
-                },
-                WinTrust::{
-                    WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-                    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
-                },
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Security::{
+            Cryptography::{
+                CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ATTR_TYPE,
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+                CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_CERT_INFO_PARAM, CertCloseStore,
+                CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
+                CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING,
+                X509_ASN_ENCODING, szOID_COMMON_NAME,
+            },
+            WinTrust::{
+                WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
+                WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+                WTD_UI_NONE, WinVerifyTrust,
             },
         },
-        core::GUID,
-    };
-
-    /// WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}。
-    const GENERIC_VERIFY_V2: GUID = GUID {
-        data1: 0x00AA_C56B,
-        data2: 0xCD44,
-        data3: 0x11D0,
-        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
     };
 
     pub fn verify_package(package: &Path, expected_common_name: &str) -> Result<()> {
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(package)?)
-            .map_err(|_| anyhow::anyhow!("The update package is not a readable archive."))?;
-        let mut names = Vec::with_capacity(archive.len());
-        for index in 0..archive.len() {
-            names.push(archive.by_index_raw(index)?.name()?.into_owned());
-        }
+        let (mut archive, listing) = open_package(package)?;
+        let names: Vec<String> = listing.into_iter().map(|(name, _)| name).collect();
         let entries = package_pe_entries(&names)?;
         // 検査する実体は、検査のために取り出した私的な一時ファイル。検査後に必ず消す。
         for index in entries {
@@ -507,7 +495,7 @@ mod windows {
             data.dwUnionChoice = WTD_CHOICE_FILE;
             data.Anonymous.pFile = &mut file;
             data.dwStateAction = WTD_STATEACTION_VERIFY;
-            let mut action = GENERIC_VERIFY_V2;
+            let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
             let status = WinVerifyTrust(
                 INVALID_HANDLE_VALUE,
                 &mut action,

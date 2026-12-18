@@ -28,7 +28,7 @@
 //!   二重の解消は除く）。
 //!
 //! 複数のプロセスが同時に起動しても二重に登録しないよう、`setup-registration.lock` を try-lock する。
-use super::{SetupContext, log_line, logon, try_lock_named};
+use super::{SetupContext, log_line, logon, read_regular, try_lock_named};
 use crate::connect::{self, SetupRegistration};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -107,11 +107,9 @@ pub fn parse(bytes: &[u8]) -> State {
 }
 
 pub fn load(state_dir: &Path) -> State {
-    let path = state_dir.join(STATE_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => fs::read(&path).map(|b| parse(&b)).unwrap_or_default(),
-        _ => State::default(),
-    }
+    read_regular(&state_dir.join(STATE_FILE))
+        .map(|bytes| parse(&bytes))
+        .unwrap_or_default()
 }
 
 fn save(state_dir: &Path, state: &State) -> Result<(), String> {
