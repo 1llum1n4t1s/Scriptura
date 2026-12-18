@@ -88,7 +88,7 @@ const HOOK_ARGS: [&str; 1] = ["hook"];
 pub fn hook_program(executable: &Path) -> Result<String, String> {
     let path = executable.to_string_lossy().replace('\\', "/");
     if path.contains(['"', '$', '`', '\n', '\r', '\\']) {
-        return Err("The Scriptura executable path contains characters that cannot be used in a hook command.".into());
+        return Err(crate::t!("connect.hook_path_invalid").into());
     }
     Ok(path)
 }
@@ -241,7 +241,7 @@ fn read_lists(settings: &Value) -> Result<Vec<(&'static str, Vec<Value>)>, Strin
         .map(|event| match hooks.and_then(|h| h.get(*event)) {
             None => Ok((*event, Vec::new())),
             Some(Value::Array(items)) => Ok((*event, items.clone())),
-            Some(_) => Err(crate::t!("connect.event_not_array", event = *event).into()),
+            Some(_) => Err(crate::t!("connect.event_not_array", event = *event)),
         })
         .collect()
 }
@@ -606,9 +606,9 @@ pub fn migrate_old_stop_registration_at(path: &Path, executable: &Path) -> Optio
 fn read_settings(path: &Path) -> Result<Value, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| "Claude Code settings is not valid JSON; it was not changed.".to_string()),
+            .map_err(|_| crate::t!("connect.settings_invalid_json").to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(_) => Err("Claude Code settings could not be read.".into()),
+        Err(_) => Err(crate::t!("connect.settings_unreadable").into()),
     }
 }
 
@@ -621,7 +621,7 @@ fn settings_target(path: &Path) -> Result<PathBuf, String> {
         }
         Ok(_) => Ok(path.to_path_buf()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
-        Err(_) => Err("Claude Code settings could not be read.".into()),
+        Err(_) => Err(crate::t!("connect.settings_unreadable").into()),
     }
 }
 
@@ -667,8 +667,6 @@ fn write_settings(
     replace_settings(path, original, &bytes, Some(&backup))
 }
 
-const USAGE: &str = "Usage: scriptura connect claude-code [--apply] [--executable <absolute-path>] [--json] | scriptura connect claude-code --remove [--apply] [--json]";
-
 pub fn run(args: &[String]) -> Result<Value, String> {
     let mut apply = false;
     let mut remove = false;
@@ -686,14 +684,14 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                 let value = args
                     .get(index)
                     .filter(|v| !v.starts_with("--"))
-                    .ok_or("--executable requires a value.")?;
+                    .ok_or(crate::t!("connect.executable_requires_value"))?;
                 let path = PathBuf::from(value);
                 if !path.is_absolute() {
-                    return Err("--executable must be an absolute path.".into());
+                    return Err(crate::t!("connect.executable_not_absolute").into());
                 }
                 executable = Some(path);
             }
-            _ => return Err(USAGE.into()),
+            _ => return Err(crate::t!("connect.usage").into()),
         }
         index += 1;
     }
@@ -701,7 +699,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     if remove {
         // 解除は実行ファイルを必要としない（導入先が消えていても片付けられる）。
         if executable.is_some() {
-            return Err(USAGE.into());
+            return Err(crate::t!("connect.usage").into());
         }
         let mut settings = read_settings(&path)?;
         let before = settings.clone();
@@ -725,9 +723,9 @@ pub fn run(args: &[String]) -> Result<Value, String> {
         .or_else(crate::app_update::setup_executable)
         .unwrap_or_else(|| paths::app_executable(&paths::app_dir()));
     if !executable.is_file() {
-        return Err(format!(
-            "Scriptura is not installed at {}. Run scriptura install first.",
-            executable.display()
+        return Err(crate::t!(
+            "connect.not_installed",
+            path = executable.display()
         ));
     }
     let mut settings = read_settings(&path)?;
@@ -1508,7 +1506,7 @@ mod tests {
             format!("env {} hook", exe.to_string_lossy().replace('\\', "/")),
             "~/bin/scriptura hook".to_string(),
         ] {
-            let value = stop(&[command.clone()]);
+            let value = stop(std::slice::from_ref(&command));
             let path = scratch_settings(Some(&value));
             assert_eq!(
                 migrate_old_stop_registration_at(&path, &exe),

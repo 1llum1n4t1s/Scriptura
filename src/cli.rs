@@ -270,12 +270,6 @@ fn render_setup(setup: &Value) -> Vec<String> {
     lines
 }
 
-/// 設定の異常理由を 1 行にする。TOML パーサーの説明には設定ファイルの該当行の抜粋が続くため、
-/// 先頭行だけを使い、設定ファイルの内容を出力へ写さない。
-pub(crate) fn one_line(reason: &str) -> String {
-    reason.lines().next().unwrap_or("").trim().to_string()
-}
-
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
@@ -375,11 +369,12 @@ fn watch(p: &Parsed) -> R {
                     return Err(crate::t!(
                         "ops.config_invalid",
                         path = config::config_path().display(),
-                        reason = one_line(reason)
+                        reason = config::first_line(reason)
                     ));
                 }
             };
-            let mut out = json!({"ok": true, "action": "list", "configPath": config::config_path()});
+            let mut out =
+                json!({"ok": true, "action": "list", "configPath": config::config_path()});
             out["watch"] = watch_json(&watch);
             return Ok(out);
         }
@@ -478,7 +473,11 @@ fn status() -> Value {
     let snapshot = config::read();
     let (state, error, cfg) = match &snapshot.loaded {
         Loaded::Missing => ("missing", None, None),
-        Loaded::Invalid(reason) => ("invalid", Some(one_line(reason)), None),
+        Loaded::Invalid(reason) => (
+            "invalid",
+            Some(config::first_line(reason).to_string()),
+            None,
+        ),
         Loaded::Ok(c) => ("ok", None, Some(c)),
     };
     out["ok"] = json!(true);
@@ -501,10 +500,7 @@ fn status() -> Value {
         "model": worker.model,
         "effort": worker.effort,
         "timeoutSecs": worker.timeout_secs,
-        "permission": match worker.permission {
-            config::Permission::Restricted => "restricted",
-            config::Permission::Bypass => "bypass",
-        },
+        "permission": worker.permission,
         // パスだけ。認証情報は持たない。
         "claudePath": worker.claude_path,
     });
@@ -642,14 +638,6 @@ fn render_recover(v: &Value) -> String {
 // docs list / docs show（読み取り専用。設定・状態・リポジトリは書き換えない）
 // ---------------------------------------------------------------------------
 
-fn when_str(when: config::When) -> &'static str {
-    match when {
-        config::When::Push => "push",
-        config::When::Release => "release",
-        config::When::Manual => "manual",
-    }
-}
-
 fn unix_to_rfc3339(secs: f64) -> Value {
     chrono::DateTime::from_timestamp(secs as i64, 0)
         .map(|t| json!(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
@@ -684,7 +672,7 @@ fn kind_json(v: &ops::KindView, detail: bool) -> Value {
         "allowSplit": k.allow_split,
         "splitDir": k.split_dir,
         "timing": {
-            "when": when_str(k.timing.when),
+            "when": k.timing.when,
             "paths": k.timing.paths,
             "minIntervalHours": k.timing.min_interval_hours,
         },
@@ -712,19 +700,10 @@ fn kind_json(v: &ops::KindView, detail: bool) -> Value {
     }
     out["changelog"] = match &k.changelog {
         Some(c) => json!({
-            "format": match c.format {
-                config::ChangelogFormat::Existing => "existing",
-                config::ChangelogFormat::KeepAChangelog => "keep-a-changelog",
-            },
+            "format": c.format,
             "releaseTag": c.release_tag,
-            "onRelease": match c.on_release {
-                config::OnRelease::Promote => "promote",
-                config::OnRelease::Ignore => "ignore",
-            },
-            "backfill": match c.backfill {
-                config::Backfill::Tags => "tags",
-                config::Backfill::Off => "none",
-            },
+            "onRelease": c.on_release,
+            "backfill": c.backfill,
             "backfillMaxReleases": c.backfill_max_releases,
             "backfillMaxCommits": c.backfill_max_commits,
         }),
@@ -974,16 +953,9 @@ fn render_docs(v: &Value) -> String {
 
 /// 監視の範囲の人が読む形式（`watch` と `status` が共有する）。
 fn watch_lines(watch: &Value) -> Vec<String> {
-    let or_none = |value: &Value| {
-        if value.as_array().is_some_and(|a| a.is_empty()) {
-            crate::t!("cli.none").to_string()
-        } else {
-            list(value)
-        }
-    };
     vec![
-        crate::t!("cli.watch.folders_line", value = or_none(&watch["folders"])),
-        crate::t!("cli.watch.exclude_line", value = or_none(&watch["exclude"])),
+        crate::t!("cli.watch.folders_line", value = list(&watch["folders"])),
+        crate::t!("cli.watch.exclude_line", value = list(&watch["exclude"])),
         crate::t!(
             "cli.watch.branches_line",
             value = list(&watch["effectiveBranches"])
@@ -1002,17 +974,29 @@ fn render(command: &str, v: &Value) -> String {
                 ""
             };
             match text(v, "action") {
-                "add" => lines.push(crate::t!("cli.watch.added", path = path, unchanged = unchanged)),
-                "remove" => {
-                    lines.push(crate::t!("cli.watch.removed", path = path, unchanged = unchanged))
+                "add" => lines.push(crate::t!(
+                    "cli.watch.added",
+                    path = path,
+                    unchanged = unchanged
+                )),
+                "remove" => lines.push(crate::t!(
+                    "cli.watch.removed",
+                    path = path,
+                    unchanged = unchanged
+                )),
+                "exclude-add" => lines.push(crate::t!(
+                    "cli.watch.excluded",
+                    path = path,
+                    unchanged = unchanged
+                )),
+                "exclude-remove" => lines.push(crate::t!(
+                    "cli.watch.included",
+                    path = path,
+                    unchanged = unchanged
+                )),
+                "branches" => {
+                    lines.push(crate::t!("cli.watch.branches_done", unchanged = unchanged))
                 }
-                "exclude-add" => {
-                    lines.push(crate::t!("cli.watch.excluded", path = path, unchanged = unchanged))
-                }
-                "exclude-remove" => {
-                    lines.push(crate::t!("cli.watch.included", path = path, unchanged = unchanged))
-                }
-                "branches" => lines.push(crate::t!("cli.watch.branches_done", unchanged = unchanged)),
                 _ => {}
             }
             lines.extend(watch_lines(&v["watch"]));
@@ -1133,9 +1117,7 @@ fn render(command: &str, v: &Value) -> String {
             });
             lines.join("\n")
         }
-        "run-now" => match text(v, "outcome") {
-            _ => text(v, "message").to_string(),
-        },
+        "run-now" => text(v, "message").to_string(),
         "recover" => render_recover(v),
         "docs" => render_docs(v),
         _ => pretty(v),

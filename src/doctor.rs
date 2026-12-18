@@ -212,7 +212,7 @@ fn config_items(snapshot: &config::Snapshot) -> Vec<Value> {
             crate::t!(
                 "doctor.config_invalid",
                 path = path.display(),
-                reason = crate::cli::one_line(reason)
+                reason = config::first_line(reason)
             ),
         )],
         Loaded::Ok(c) => {
@@ -342,7 +342,7 @@ fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value>
             None => readable += 1,
             Some(message) => {
                 blocking |= !config.watch.folders.is_empty() && documents.contains(&doc);
-                problems.push(crate::cli::one_line(&message));
+                problems.push(config::first_line(&message).to_string());
             }
         }
     }
@@ -381,7 +381,10 @@ fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value>
         items.push(item(
             "defaultsLimits",
             "info",
-            crate::t!("doctor.defaults_limits_ignored", fields = retired.join(", ")),
+            crate::t!(
+                "doctor.defaults_limits_ignored",
+                fields = retired.join(", ")
+            ),
         ));
     }
 
@@ -396,17 +399,18 @@ fn kinds_items(config: Option<&config::Config>, known: &[PathBuf]) -> Vec<Value>
         .into_iter()
         .next()
         .unwrap_or_default();
+    let resolved = crate::kinds::resolve_kinds(config, documents);
     for root in known {
         if documents.contains(&Document::Changelog)
             && !config::resolve(&canonical, root, &branch).changelog_site
         {
             push_changelog.push(root.display().to_string());
         }
-        for kind in crate::kinds::resolve_kinds(config, documents) {
+        for kind in &resolved {
             if kind.max_chars.is_none() && kind.max_bytes.is_none() {
                 continue;
             }
-            for rel in crate::kinds::default_paths(&kind) {
+            for rel in crate::kinds::default_paths(kind) {
                 let path = root.join(&rel);
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;

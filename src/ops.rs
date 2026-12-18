@@ -116,8 +116,14 @@ fn contains_path(list: &[String], path: &str) -> bool {
 /// 監視の範囲が広がるか（`before` では対象外だったものが `after` で対象になりうるか）。
 /// フォルダーの追加・除外の解除・ブランチの追加が当たる。広がる保存の前には記録が要る。
 pub fn watch_expands(before: &Watch, after: &Watch) -> bool {
-    after.folders.iter().any(|p| !contains_path(&before.folders, p))
-        || before.exclude.iter().any(|p| !contains_path(&after.exclude, p))
+    after
+        .folders
+        .iter()
+        .any(|p| !contains_path(&before.folders, p))
+        || before
+            .exclude
+            .iter()
+            .any(|p| !contains_path(&after.exclude, p))
         || {
             let known = before.effective_branches();
             after
@@ -178,16 +184,14 @@ fn edit_watch(
         changed: updated.value,
         revision: updated.revision,
         watch: updated.config.watch,
-        legacy: updated.legacy.filter(|l| updated.saved && l.changed_behavior()),
+        legacy: updated
+            .legacy
+            .filter(|l| updated.saved && l.changed_behavior()),
     })
 }
 
 /// 監視するフォルダーを足す。実在するフォルダー（絶対パス）だけを受け付ける。登録済みなら変更なし。
-pub fn watch_add(
-    store: &Store,
-    path: &str,
-    expected: Option<&Revision>,
-) -> OpResult<WatchChanged> {
+pub fn watch_add(store: &Store, path: &str, expected: Option<&Revision>) -> OpResult<WatchChanged> {
     let stored = watch_path(path).map_err(UpdateError::Rejected)?;
     if !Path::new(&stored).is_dir() {
         return Err(UpdateError::Rejected(crate::t!(
@@ -248,14 +252,11 @@ pub fn excluded_by_parent(watch: &Watch, root: &str) -> Option<String> {
     rest.exclude
         .retain(|p| !keys.contains(&normalize_root(p, windows())));
     let canonical = rest.canonicalized();
-    canonical
-        .exclude
-        .into_iter()
-        .find(|base| {
-            let base_key = normalize_root(base, windows());
-            keys.iter()
-                .any(|key| *key != base_key && config::is_within(key, &base_key))
-        })
+    canonical.exclude.into_iter().find(|base| {
+        let base_key = normalize_root(base, windows());
+        keys.iter()
+            .any(|key| *key != base_key && config::is_within(key, &base_key))
+    })
 }
 
 /// `pause` の対（リポジトリのルートの除外を外す）。`root` 自身の除外項目を外した後も、親フォルダーの除外の
@@ -479,7 +480,7 @@ pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult
             return Err(UpdateError::Invalid(crate::t!(
                 "ops.restore_unreadable",
                 id = id,
-                reason = reason.lines().next().unwrap_or("").trim()
+                reason = config::first_line(&reason)
             )));
         }
         Loaded::Missing => {
@@ -610,7 +611,7 @@ pub fn run_now_reported(
             return Err(crate::t!(
                 "ops.run_config_invalid",
                 path = store.config_file.display(),
-                reason = reason.lines().next().unwrap_or("").trim()
+                reason = config::first_line(&reason)
             ));
         }
     };
@@ -741,7 +742,7 @@ fn template_view(
                 Ok(loaded) => TemplateState::Ok {
                     bytes: loaded.first().map_or(0, |t| t.body.len() as u64),
                 },
-                Err(message) => TemplateState::Error(crate::cli::one_line(&message)),
+                Err(message) => TemplateState::Error(config::first_line(&message).to_string()),
             };
             (spec.clone(), state)
         }
@@ -759,7 +760,7 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
             return Err(crate::t!(
                 "ops.config_invalid",
                 path = store.config_file.display(),
-                reason = reason.lines().next().unwrap_or("").trim()
+                reason = config::first_line(&reason)
             ));
         }
     };

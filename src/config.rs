@@ -398,9 +398,14 @@ impl Watch {
     /// 正規化できない監視フォルダー（存在しない・読めない）は落とす（一致なし）。除外は、正規化できなくても
     /// 入力の値のまま残す（落とすと除外が黙って外れ、保守する側に倒れるため）。
     pub fn canonicalized(&self) -> Self {
-        let canonical = |p: &String| fs::canonicalize(p).map(|p| crate::maintenance::path_string(&p));
+        let canonical =
+            |p: &String| fs::canonicalize(p).map(|p| crate::maintenance::path_string(&p));
         Self {
-            folders: self.folders.iter().filter_map(|p| canonical(p).ok()).collect(),
+            folders: self
+                .folders
+                .iter()
+                .filter_map(|p| canonical(p).ok())
+                .collect(),
             exclude: self
                 .exclude
                 .iter()
@@ -451,7 +456,7 @@ pub struct Config {
     pub kinds: BTreeMap<String, KindSettings>,
 }
 
-/// schema キーを省略したときの版。旧形式（schema 1）として読む。読み込みは変換の後に schema 3 を
+/// schema キーを省略したときの版。旧形式（schema 1）として読む。読み込みは変換の後に schema 4 を
 /// 入れてから型へ変えるので、この既定値が最終的な値になることはない。
 fn default_schema() -> u32 {
     MIN_SCHEMA
@@ -560,7 +565,10 @@ impl Config {
             validate_sites(&c.sites, &self.watch.folders)?;
         }
         if self.watch.branches.iter().any(|b| b.trim().is_empty()) {
-            return Err(crate::t!("config.branch_empty_name", field = "watch.branches"));
+            return Err(crate::t!(
+                "config.branch_empty_name",
+                field = "watch.branches"
+            ));
         }
         // 対象に挙げたカスタム種類は `[kinds.<id>]` の定義が必須（定義が無いと何を書く文書か不明）。
         for doc in &self.defaults.documents {
@@ -650,6 +658,9 @@ pub(crate) fn check_globs(field: &str, globs: &[String]) -> Result<(), String> {
 
 /// 読み込み結果。Invalid は「壊れている」ことを呼び出し側が表示できるよう理由を持つ。
 /// どちらの異常系も呼び出し側は off として扱うこと。
+// `Ok(Config)` を `Box` にすると、全呼び出し元（管理画面・テストを含む）のパターンが変わる。値は読み込みの
+// たびに 1 つ作って短時間だけ持つので、サイズ差は許す。
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
     Missing,
@@ -725,7 +736,7 @@ pub fn parse_with_notice(text: &str) -> (Loaded, Option<LegacyNotice>) {
 /// - schema 1・2 の `[consent]` と `mode` も取り除く。
 /// - defaults・worker・kinds など登録と無関係な部分は保つ。
 fn migrate_legacy(table: &mut toml::Table, from_schema: u32) -> Result<LegacyNotice, String> {
-    // 旧形式（schema 1・2）の同意と mode は、登録とともに捨てる（schema 3 では未知のキーとして拒否する）。
+    // 旧形式（schema 1・2）の同意と mode は、登録とともに捨てる（schema 3 以降では未知のキーとして拒否する）。
     if from_schema < 3 {
         table.remove("consent");
         if let Some(toml::Value::Table(defaults)) = table.get_mut("defaults") {
@@ -756,14 +767,16 @@ fn migrate_legacy(table: &mut toml::Table, from_schema: u32) -> Result<LegacyNot
 
 /// 指定ファイルから読む。存在しなければ Missing、読めない・壊れていれば Invalid。
 pub fn load_from(path: &Path) -> Loaded {
-    match fs::read(path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => parse(&text),
-            Err(_) => Loaded::Invalid(crate::t!("config.not_utf8").into()),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Loaded::Missing,
-        Err(e) => Loaded::Invalid(crate::t!("config.read_failed", error = e)),
+    match read_raw(path) {
+        Ok(bytes) => interpret(bytes.as_deref()).0,
+        Err(reason) => Loaded::Invalid(reason),
     }
+}
+
+/// エラー理由の先頭行だけを返す。TOML パーサーなどの説明には設定ファイルの該当行の抜粋が続くため、
+/// 利用者へ出す文言には先頭行だけを使い、ファイルの内容を出力へ写さない。
+pub fn first_line(reason: &str) -> &str {
+    reason.lines().next().unwrap_or("").trim()
 }
 
 /// 利用者の設定ファイル（paths::config_file）から読む。
@@ -832,11 +845,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// 利用者の設定ファイル（paths::config_file）へ保存する。
-pub fn save(config: &Config) -> io::Result<()> {
-    save_to(&paths::config_file(), config)
-}
-
 // ---------------------------------------------------------------------------
 // 設定の版・楽観的排他つきの更新・変更履歴（CLI・管理画面・自動移行で共通の書き込み経路）
 //
@@ -853,7 +861,7 @@ pub fn save(config: &Config) -> io::Result<()> {
 // - 変更が無ければ（保存内容が同じなら）退避も保存もしない。pause の繰り返しなどで履歴を増やさない。
 // - 退避するのはディスク上の生のバイト列そのもの（再シリアライズしない）。復元は「履歴を読む→検証→
 //   update（期待する版=現在の版）」で行うので、復元前の内容も履歴に残る。
-// - `save` / `save_to` は従来どおりロックを取らない（`update_in` の中から呼ぶため。ロックを取ると
+// - `save_to` は従来どおりロックを取らない（`update_in` の中から呼ぶため。ロックを取ると
 //   別接続の BEGIN IMMEDIATE で自分自身を待ってしまう）。
 // ---------------------------------------------------------------------------
 
@@ -985,7 +993,7 @@ fn read_raw(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// バイト列を `load_from` と同じ規則で解釈する（旧形式は変換した結果と、その要約）。
+/// バイト列を解釈する。旧形式は変換した結果と、その要約を返す（`load_from` も同じ規則を使う）。
 fn interpret(bytes: Option<&[u8]>) -> (Loaded, Option<LegacyNotice>) {
     match bytes {
         None => (Loaded::Missing, None),
@@ -1048,14 +1056,14 @@ impl std::fmt::Display for UpdateError {
         match self {
             UpdateError::Conflict { .. } => f.write_str(crate::t!("config.conflict")),
             // TOML パーサーの説明には設定ファイルの該当行の抜粋が続くため、先頭行だけを使い、
-            // 設定ファイルの内容を出力へ写さない（cli::one_line と同じ扱い）。
+            // 設定ファイルの内容を出力へ写さない（`first_line`）。
             UpdateError::Broken { path, reason } => write!(
                 f,
                 "{}",
                 crate::t!(
                     "config.broken",
                     path = path.display(),
-                    reason = reason.lines().next().unwrap_or("").trim()
+                    reason = first_line(reason)
                 )
             ),
             UpdateError::Rejected(m) | UpdateError::Invalid(m) | UpdateError::Io(m) => {
@@ -1153,7 +1161,7 @@ pub fn update_in<T>(
     config.defaults.max_chars = None;
     config.defaults.max_bytes = None;
     config.validate().map_err(UpdateError::Invalid)?;
-    // 旧形式のファイルは、内容が同じでも必ず schema 3 で保存し直す（変換結果を確定させる）。
+    // 旧形式のファイルは、内容が同じでも必ず schema 4 で保存し直す（変換結果を確定させる）。
     if existed && legacy.is_none() && config == original {
         drop(lock);
         return Ok(Updated {
@@ -1191,14 +1199,6 @@ pub fn update_in<T>(
         backup,
         legacy,
     })
-}
-
-/// 利用者の設定（`Store::current()`）を楽観的排他つきで変更する。
-pub fn update<T>(
-    expected: Option<&Revision>,
-    f: impl FnOnce(&mut Config, bool) -> Result<T, String>,
-) -> Result<Updated<T>, UpdateError> {
-    update_in(&Store::current(), expected, f)
 }
 
 /// 変更履歴 1 件。`id` はファイル名（`<UTC 時刻>-<版の先頭 12 桁>.toml`）。

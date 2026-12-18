@@ -6,9 +6,11 @@
 //   見る処理（対象パスの組み立て・テンプレート読み込み・上限と必須見出しの検査）。
 // - 検証は設定読み込み時（`Config::validate`）に行い、worker の許可パス・プロンプトに入る値が
 //   安全な形であることをここで保証する。違反した設定は丸ごと Invalid（何もしない側）に倒す。
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
@@ -147,8 +149,7 @@ pub fn builtin_kind(document: &Document) -> Option<ResolvedKind> {
     // 当たるときは持たない）。設定から解決した結果（`resolve_kind`）と同じにする。
     if !kind.allow_split && kind.document != Document::Changelog {
         let dir = default_split_dir(kind.id());
-        let sensitive = sensitive_matcher(&config::effective_exclude(&[]));
-        kind.merge_dir = (!is_sensitive(&sensitive, &format!("{dir}/x.md"))).then_some(dir);
+        kind.merge_dir = (!is_sensitive(&DEFAULT_SENSITIVE, &format!("{dir}/x.md"))).then_some(dir);
     }
     Some(kind)
 }
@@ -312,7 +313,10 @@ pub fn align_dir_cases(root: &Path, kinds: &mut [ResolvedKind]) -> bool {
     }
     let mut changed = false;
     for kind in kinds.iter_mut() {
-        for dir in [&mut kind.split_dir, &mut kind.merge_dir].into_iter().flatten() {
+        for dir in [&mut kind.split_dir, &mut kind.merge_dir]
+            .into_iter()
+            .flatten()
+        {
             let aligned = align_dir_with_index(root, dir, &tracked_dirs);
             if aligned != *dir {
                 *dir = aligned;
@@ -329,9 +333,19 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-/// 機密パターン（既定 + defaults.exclude の加算）の照合器。
-fn config_sensitive(config: &Config) -> GlobSet {
-    sensitive_matcher(&config::effective_exclude(&[&config.defaults.exclude]))
+/// 既定の機密パターンだけの照合器（一度だけ組み立てて使い回す）。
+static DEFAULT_SENSITIVE: LazyLock<GlobSet> =
+    LazyLock::new(|| sensitive_matcher(&config::effective_exclude(&[])));
+
+/// 機密パターン（既定 + defaults.exclude の加算）の照合器。加算が無ければ既定の照合器を借りる。
+fn config_sensitive(config: &Config) -> Cow<'static, GlobSet> {
+    if config.defaults.exclude.is_empty() {
+        Cow::Borrowed(&*DEFAULT_SENSITIVE)
+    } else {
+        Cow::Owned(sensitive_matcher(&config::effective_exclude(&[&config
+            .defaults
+            .exclude])))
+    }
 }
 
 /// `id` の種類の分割先 `dir` が、他の種類の対象パス・明示された分割先と重ならないか。
@@ -640,6 +654,47 @@ fn windows_reserved(segment: &str) -> bool {
         })
 }
 
+/// リポジトリ相対の安全なパス（対象パス・分割先の共通の形式検査）。検査の順は 長さ → 字種 → 相対 →
+/// 深さ → 各区切り（`.`・`..`・`.git`・Windows 予約名）。通れば `/` で区切った各区切りを返し、
+/// 落ちれば理由の文言（辞書の訳）を返す。長さの文言だけは呼び出し側で違う（上限が違うため）。
+fn check_safe_rel_path<'a>(
+    path: &'a str,
+    max_len: usize,
+    length_why: &'static str,
+    max_depth: Option<usize>,
+) -> Result<Vec<&'a str>, &'static str> {
+    if path.is_empty() || path.len() > max_len {
+        return Err(length_why);
+    }
+    // worker の許可規則（`Edit(./<path>)`）と `--allowedTools` の区切りを壊さないよう ASCII の安全字種だけ。
+    // 空白・カンマ・グロブ・括弧・バックスラッシュ・制御文字はここで落ちる。
+    if !path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
+        return Err(crate::t!("kinds.path_why_chars"));
+    }
+    if path.starts_with('/') || path.ends_with('/') || path.contains("//") {
+        return Err(crate::t!("kinds.path_why_relative"));
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if max_depth.is_some_and(|depth| segments.len() > depth) {
+        return Err(crate::t!("kinds.split_why_depth"));
+    }
+    for seg in &segments {
+        if matches!(*seg, "." | "..") {
+            return Err(crate::t!("kinds.path_why_dots"));
+        }
+        if seg.eq_ignore_ascii_case(".git") {
+            return Err(crate::t!("kinds.path_why_git"));
+        }
+        if seg.ends_with('.') || windows_reserved(seg) {
+            return Err(crate::t!("kinds.path_why_windows"));
+        }
+    }
+    Ok(segments)
+}
+
 /// カスタム種類の対象パスの検証（設定読み込み時）。`sensitive` は機密パターンの照合器。
 /// 種類間の重複は呼び出し側（`validate_kinds`）が見る。
 pub fn validate_custom_path(field: &str, path: &str, sensitive: &GlobSet) -> Result<(), String> {
@@ -651,32 +706,10 @@ pub fn validate_custom_path(field: &str, path: &str, sensitive: &GlobSet) -> Res
             path = path
         ))
     };
-    if path.is_empty() || path.len() > 200 {
-        return bad(crate::t!("kinds.path_why_length"));
-    }
-    // worker の許可規則（`Edit(./<path>)`）と `--allowedTools` の区切りを壊さないよう ASCII の安全字種だけ。
-    // 空白・カンマ・グロブ・括弧・バックスラッシュ・制御文字はここで落ちる。
-    if !path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
-    {
-        return bad(crate::t!("kinds.path_why_chars"));
-    }
-    if path.starts_with('/') || path.ends_with('/') || path.contains("//") {
-        return bad(crate::t!("kinds.path_why_relative"));
-    }
-    let segments: Vec<&str> = path.split('/').collect();
-    for seg in &segments {
-        if matches!(*seg, "." | "..") {
-            return bad(crate::t!("kinds.path_why_dots"));
-        }
-        if seg.eq_ignore_ascii_case(".git") {
-            return bad(crate::t!("kinds.path_why_git"));
-        }
-        if seg.ends_with('.') || windows_reserved(seg) {
-            return bad(crate::t!("kinds.path_why_windows"));
-        }
-    }
+    let segments = match check_safe_rel_path(path, 200, crate::t!("kinds.path_why_length"), None) {
+        Ok(segments) => segments,
+        Err(why) => return bad(why),
+    };
     let name = segments[segments.len() - 1];
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     if stem.is_empty()
@@ -724,36 +757,17 @@ fn validate_split_dir(
     if id == "changelog" {
         return bad(crate::t!("kinds.split_why_changelog"));
     }
-    if dir.is_empty() || dir.len() > 100 {
-        return bad(crate::t!("kinds.path_why_length"));
-    }
-    if !dir
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    if let Err(why) =
+        check_safe_rel_path(dir, 100, crate::t!("kinds.split_dir_why_length"), Some(3))
     {
-        return bad(crate::t!("kinds.path_why_chars"));
-    }
-    if dir.starts_with('/') || dir.ends_with('/') || dir.contains("//") {
-        return bad(crate::t!("kinds.path_why_relative"));
-    }
-    let segments: Vec<&str> = dir.split('/').collect();
-    if segments.len() > 3 {
-        return bad(crate::t!("kinds.split_why_depth"));
-    }
-    for seg in &segments {
-        if matches!(*seg, "." | "..") {
-            return bad(crate::t!("kinds.path_why_dots"));
-        }
-        if seg.eq_ignore_ascii_case(".git") {
-            return bad(crate::t!("kinds.path_why_git"));
-        }
-        if seg.ends_with('.') || windows_reserved(seg) {
-            return bad(crate::t!("kinds.path_why_windows"));
-        }
+        return bad(why);
     }
     let lower = dir.to_ascii_lowercase();
-    if RESERVED_NAMES.contains(&lower.as_str()) || is_sensitive(sensitive, &format!("{dir}/x.md")) {
+    if RESERVED_NAMES.contains(&lower.as_str()) {
         return bad(crate::t!("kinds.path_why_builtin"));
+    }
+    if is_sensitive(sensitive, &format!("{dir}/x.md")) {
+        return bad(crate::t!("kinds.path_why_sensitive"));
     }
     if split_dir_conflicts(config, id, dir) {
         return bad(crate::t!("kinds.split_why_overlap"));
@@ -1656,9 +1670,8 @@ pub fn load_templates(
         if bytes.len() as u64 > TEMPLATE_MAX_BYTES {
             return Err(fail(crate::t!("kinds.template_why_too_large")));
         }
-        let text =
-            String::from_utf8(bytes.clone()).map_err(|_| fail(crate::t!("config.not_utf8")))?;
-        let body = normalize_text(&text);
+        let text = std::str::from_utf8(&bytes).map_err(|_| fail(crate::t!("config.not_utf8")))?;
+        let body = normalize_text(text);
         if body
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
@@ -2274,7 +2287,9 @@ pub fn merge_back_room(kind: &ResolvedKind, chars: u64, bytes: u64) -> Option<Me
         any = true;
         percent = percent.max(n * 100 / m);
         let cap = m * u128::from(cap_percent) / 100;
-        Ok(Some(u64::try_from(cap.saturating_sub(n)).unwrap_or(u64::MAX)))
+        Ok(Some(
+            u64::try_from(cap.saturating_sub(n)).unwrap_or(u64::MAX),
+        ))
     };
     let chars = room(chars, kind.max_chars).ok()?;
     let bytes = room(bytes, kind.max_bytes).ok()?;
@@ -2445,7 +2460,7 @@ fn merging_back_lines(
     let texts: Vec<(&String, Option<String>)> = parents
         .iter()
         .map(|(rel, data, _)| {
-            let text = String::from_utf8(data.clone())
+            let text = std::str::from_utf8(data)
                 .ok()
                 .map(|t| t.to_lowercase().replace('\\', "/"));
             (rel, text)
@@ -2469,7 +2484,10 @@ fn merging_back_lines(
         };
         let dest = texts
             .iter()
-            .filter(|(rel, t)| t.as_ref().is_some_and(|t| links_to_split_file(rel, t, child)))
+            .filter(|(rel, t)| {
+                t.as_ref()
+                    .is_some_and(|t| links_to_split_file(rel, t, child))
+            })
             .map(|(rel, _)| *rel)
             .min_by_key(|r| depth(r))
             .unwrap_or(shallowest);

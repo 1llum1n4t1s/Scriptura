@@ -34,6 +34,7 @@
 //! - リンク参照定義（`[label]: ...` の行）は、どの節にあっても節の内容の比較から外し、別の規則（4）で
 //!   見る。Keep a Changelog の末尾リンク群は最後の版の節に属してしまうため、外さないと promote のたびに
 //!   最後の節が「変わった」と誤判定される。
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -142,11 +143,7 @@ pub const UNRELEASED_NAMES: &[&str] = &[
 
 /// 見出し名（角括弧の中身・リンクのラベル）が未リリースか。前後の空白と大文字小文字は無視する。
 pub fn is_unreleased_name(name: &str) -> bool {
-    let key = name
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let key = label_key(name);
     UNRELEASED_NAMES.iter().any(|n| n.to_lowercase() == key)
 }
 
@@ -378,12 +375,19 @@ pub fn has_version_section(text: &str, tag: &str) -> bool {
 
 /// `has_version_section` のタグ glob 指定版（glob の固定接頭辞を除いた名前でも照合する）。
 pub fn has_version_section_for(text: &str, tag: &str, glob: &str) -> bool {
+    released_versions(text)
+        .iter()
+        .any(|v| version_matches_tag_for(v, tag, glob))
+}
+
+/// CHANGELOG 本文の、Unreleased 以外の節の見出しから取れる版の候補すべて。
+fn released_versions(text: &str) -> Vec<String> {
     parse(text)
         .sections
         .iter()
         .filter(|s| !s.is_unreleased())
         .flat_map(|s| heading_versions(&s.heading))
-        .any(|v| version_matches_tag_for(&v, tag, glob))
+        .collect()
 }
 
 /// タグのうち、CHANGELOG にまだ版の節が無いもの（入力の順序のまま）。CHANGELOG が無ければ全部。
@@ -393,8 +397,14 @@ pub fn pending_releases(changelog: Option<&str>, tags: &[String]) -> Vec<String>
 
 /// `pending_releases` のタグ glob 指定版。
 pub fn pending_releases_for(changelog: Option<&str>, tags: &[String], glob: &str) -> Vec<String> {
+    // 節の分割と見出しの解析は 1 回だけ行い、全タグの照合に使い回す。
+    let versions = changelog.map(released_versions);
     tags.iter()
-        .filter(|t| changelog.is_none_or(|text| !has_version_section_for(text, t, glob)))
+        .filter(|t| {
+            versions
+                .as_ref()
+                .is_none_or(|vs| !vs.iter().any(|v| version_matches_tag_for(v, t, glob)))
+        })
         .cloned()
         .collect()
 }
@@ -701,7 +711,9 @@ fn list_tags(root: &Path, filters: &[&str], glob: &str) -> Option<Vec<ReleaseTag
         });
     }
     let names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
-    let keep = crate::timing::matching_tags(&names, glob);
+    let keep: HashSet<String> = crate::timing::matching_tags(&names, glob)
+        .into_iter()
+        .collect();
     tags.retain(|t| keep.contains(&t.name));
     tags.sort_by(|a, b| b.unix.cmp(&a.unix).then_with(|| b.name.cmp(&a.name)));
     Some(tags)
