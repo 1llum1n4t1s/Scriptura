@@ -304,9 +304,18 @@ fn skills_guide_to_watch_folders_instead_of_registration() {
     assert!(read("setup").contains("scriptura watch add --path"));
     for name in ["setup", "status", "pause", "resume", "run-now", "docs"] {
         let text = read(name);
-        assert!(!text.contains("enable --repo"), "{name}: 廃止した enable へ案内している");
-        assert!(!text.contains("migratedFrom"), "{name}: 廃止した登録の移行状態を参照している");
-        assert!(!text.contains("`repositories`"), "{name}: 廃止した repositories を参照している");
+        assert!(
+            !text.contains("enable --repo"),
+            "{name}: 廃止した enable へ案内している"
+        );
+        assert!(
+            !text.contains("migratedFrom"),
+            "{name}: 廃止した登録の移行状態を参照している"
+        );
+        assert!(
+            !text.contains("`repositories`"),
+            "{name}: 廃止した repositories を参照している"
+        );
     }
 }
 
@@ -325,14 +334,14 @@ fn find_sh() -> Option<PathBuf> {
     // 本物の `<Git>\usr\bin\sh.exe` を呼ぶ。そのままだと、テストが PATH の先頭に置いた偽の `uname` より
     // 本物の `/usr/bin/uname` が先に見つかり、OS の判定を差し替えられない（GitHub の Windows ランナーは
     // PATH の並びでこちらが先に見つかる）。同じ Git の `usr\bin\sh.exe` があれば、そちらを直接使う。
-    if cfg!(windows) {
-        if let Some(git_root) = found.parent().and_then(|bin| bin.parent()) {
-            let direct = git_root.join("usr").join("bin").join(exe);
-            if found.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("bin"))
-                && direct.is_file()
-            {
-                return Some(direct);
-            }
+    if cfg!(windows)
+        && let Some(git_root) = found.parent().and_then(|bin| bin.parent())
+    {
+        let direct = git_root.join("usr").join("bin").join(exe);
+        if found.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("bin"))
+            && direct.is_file()
+        {
+            return Some(direct);
         }
     }
     Some(found)

@@ -25,6 +25,22 @@ pub fn base_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("validation"))
 }
 
+/// `git -C <path> <args>` を実行し、成功を確かめて標準出力を返す。
+pub fn git(path: &Path, args: &[&str]) -> String {
+    let r = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        r.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    String::from_utf8(r.stdout).unwrap()
+}
+
 /// `Scratch` が作業フォルダーに置く印。掃除は、この印のあるフォルダーだけを対象にする
 const MARKER: &str = ".scriptura-scratch";
 

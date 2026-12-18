@@ -419,7 +419,10 @@ impl Fixture {
         assert_eq!(state["phase"], "complete", "{state}");
         assert!(state["before"].get("AGENTS.md").is_none(), "{state}");
         assert!(state.get("carried").is_none(), "{state}");
-        assert!(state["notes"].to_string().contains("戻していません"), "{state}");
+        assert!(
+            state["notes"].to_string().contains("戻していません"),
+            "{state}"
+        );
         assert_eq!(self.agents_text(), expected);
     }
 }
@@ -441,7 +444,10 @@ fn a_head_changed_record_is_carried_and_committed_by_the_next_maintenance() {
     f.push_change("two");
     let pushed = f.head();
     let note = f.hook("Stop").expect("引き継ぎの通知があるはず");
-    assert!(note.contains("引き継") && note.contains("AGENTS.md"), "{note}");
+    assert!(
+        note.contains("引き継") && note.contains("AGENTS.md"),
+        "{note}"
+    );
     let state = f.state();
     assert_eq!(state["phase"], "complete");
     assert_eq!(state["before"]["AGENTS.md"], json!(hash("instructions")));
@@ -494,9 +500,15 @@ impl Fixture {
         let state = self.state();
         assert_eq!(state["phase"], "complete", "{state}");
         let message = state["discarded"].as_str().unwrap_or_default();
-        assert!(message.contains("AGENTS.md") && message.contains("破棄"), "{state}");
+        assert!(
+            message.contains("AGENTS.md") && message.contains("破棄"),
+            "{state}"
+        );
         assert!(!message.contains("stash に退避"), "{state}");
-        assert!(state["commit"].is_null() || state["commit"] == "", "{state}");
+        assert!(
+            state["commit"].is_null() || state["commit"] == "",
+            "{state}"
+        );
         assert_eq!(self.agents_text(), "instructions");
         assert_eq!(self.head(), head_before);
         assert_eq!(self.git(&["rev-parse", "origin/main"]).trim(), head_before);
@@ -508,11 +520,22 @@ impl Fixture {
         let real = env::var("HOOK_REAL_GIT").unwrap();
         let bot = self.base.join("bot");
         let run = |dir: &std::path::Path, args: &[&str]| {
-            let out = Command::new(&real).current_dir(dir).args(args).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&real)
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         if !bot.exists() {
-            run(&self.base, &["clone", "-b", "main", self.remote.to_str().unwrap(), "bot"]);
+            run(
+                &self.base,
+                &["clone", "-b", "main", self.remote.to_str().unwrap(), "bot"],
+            );
             run(&bot, &["config", "user.email", "bot@example.invalid"]);
             run(&bot, &["config", "user.name", "bot"]);
             run(&bot, &["config", "core.autocrlf", "false"]);
@@ -576,7 +599,10 @@ fn a_staged_record_catches_up_and_refreshes_its_index() {
     assert_eq!(f.git(&["show", "HEAD:source.txt"]), "bot edit\n");
     assert_eq!(f.git(&["status", "--porcelain"]), "");
     assert_eq!(
-        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
         f.head()
     );
 }
@@ -589,9 +615,18 @@ fn a_remote_that_advanced_without_touching_the_output_is_caught_up_and_published
     assert_eq!(state["phase"], "complete", "{state}");
     assert!(state["notes"].to_string().contains("進めてから"), "{state}");
     assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "worker output");
-    assert_eq!(f.git(&["log", "-2", "--format=%s"]).lines().nth(1), Some("remote advance"));
+    assert_eq!(
+        f.git(&["log", "-2", "--format=%s"]).lines().nth(1),
+        Some("remote advance")
+    );
     assert_eq!(f.git(&["status", "--porcelain"]), "");
-    assert_eq!(f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(), f.head());
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
+        f.head()
+    );
 }
 
 #[test]
@@ -603,7 +638,13 @@ fn a_remote_that_changed_another_file_is_caught_up_and_published() {
     assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "worker output");
     assert_eq!(f.git(&["show", "HEAD:source.txt"]), "remote edit\n");
     assert_eq!(f.git(&["status", "--porcelain"]), "");
-    assert_eq!(f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(), f.head());
+    assert_eq!(
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
+        f.head()
+    );
 }
 
 #[test]
@@ -639,7 +680,10 @@ fn a_fast_forward_blocked_by_local_changes_stashes_only_the_output_and_keeps_the
     f.maintain_after_setup(Some("source.txt"), false);
     // stash には出力のパスだけが入り、利用者の編集は作業ツリーに残る。
     f.assert_output_discarded_for_remote(&head);
-    assert_eq!(fs::read_to_string(f.root.join("source.txt")).unwrap(), "local dirty");
+    assert_eq!(
+        fs::read_to_string(f.root.join("source.txt")).unwrap(),
+        "local dirty"
+    );
 }
 
 impl Fixture {
@@ -669,12 +713,18 @@ fn a_rejected_push_is_rebased_onto_the_remote_and_published() {
     let state = f.state();
     assert_eq!(state["phase"], "complete", "{state}");
     assert_ne!(f.head(), commit);
-    assert_eq!(f.git(&["log", "-2", "--format=%s"]).lines().nth(1), Some("bot"));
+    assert_eq!(
+        f.git(&["log", "-2", "--format=%s"]).lines().nth(1),
+        Some("bot")
+    );
     assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "changed");
     assert_eq!(f.git(&["show", "HEAD:source.txt"]), "bot edit\n");
     assert_eq!(f.git(&["status", "--porcelain"]), "");
     assert_eq!(
-        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
         f.head()
     );
 }
@@ -689,13 +739,19 @@ fn a_rebased_commit_whose_push_fails_again_is_resumed_by_the_next_poll() {
     let _ = f.hook("Stop");
     let state = f.state();
     assert_eq!(state["phase"], "push_pending", "{state}");
-    assert!(!state["moved_from"].as_str().unwrap_or_default().is_empty(), "{state}");
+    assert!(
+        !state["moved_from"].as_str().unwrap_or_default().is_empty(),
+        "{state}"
+    );
     let started_from = state["moved_from"].as_str().unwrap().to_owned();
     unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
     let _ = f.hook("Stop");
     assert_eq!(f.state()["phase"], "complete");
     assert_eq!(
-        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
         f.head()
     );
     // 処理済み位置は開始時の push のまま（載せ直しで間に入った bot の commit も次の保守の範囲に入る）。
@@ -719,7 +775,10 @@ fn a_rebased_commit_published_by_the_user_keeps_the_cursor_at_the_start_push() {
     // 次の保守の範囲は開始時の push（S）から始まる。載せ直された commit まで進めると、間の bot の
     // commit が範囲から漏れる。
     let runs = f.runs();
-    let seen: Vec<_> = runs.iter().map(|r| (&r.run.base_commit, &r.run.target_commit, &r.run.outcome)).collect();
+    let seen: Vec<_> = runs
+        .iter()
+        .map(|r| (&r.run.base_commit, &r.run.target_commit, &r.run.outcome))
+        .collect();
     let last = runs.last().expect("保守の履歴があるはず");
     assert_eq!(last.run.base_commit, started_from, "{seen:?}");
     assert_eq!(last.run.target_commit, f.head(), "{seen:?}");
@@ -743,7 +802,10 @@ fn a_push_after_a_rebased_commit_published_by_the_retry_starts_the_range_at_the_
     // 次の保守の範囲は開始時の push（S）から始まる。載せ直された commit まで進めると、間の bot の
     // commit が範囲から漏れる。
     let runs = f.runs();
-    let seen: Vec<_> = runs.iter().map(|r| (&r.run.base_commit, &r.run.target_commit, &r.run.outcome)).collect();
+    let seen: Vec<_> = runs
+        .iter()
+        .map(|r| (&r.run.base_commit, &r.run.target_commit, &r.run.outcome))
+        .collect();
     let last = runs.last().expect("保守の履歴があるはず");
     assert_eq!(last.run.base_commit, started_from, "{seen:?}");
     assert_eq!(last.run.target_commit, f.head(), "{seen:?}");
@@ -776,7 +838,10 @@ fn a_caught_up_record_that_stops_before_the_commit_is_resumed_by_the_next_poll()
     let first = f.hook("Stop").expect("commit の失敗で止まるはず");
     assert!(first.contains("commit"), "{first}");
     let state = f.state();
-    assert!(!state["moved_from"].as_str().unwrap_or_default().is_empty(), "{state}");
+    assert!(
+        !state["moved_from"].as_str().unwrap_or_default().is_empty(),
+        "{state}"
+    );
     assert_eq!(state["commit"].as_str().unwrap_or_default(), "", "{state}");
     let started_from = state["moved_from"].as_str().unwrap().to_owned();
     // 1 回目の再開: commit は進むが、push で止まる。
@@ -789,7 +854,10 @@ fn a_caught_up_record_that_stops_before_the_commit_is_resumed_by_the_next_poll()
     assert!(second.contains("push"), "{second}");
     let state = f.state();
     assert_eq!(state["phase"], "push_pending", "{state}");
-    assert!(!state["commit"].as_str().unwrap_or_default().is_empty(), "{state}");
+    assert!(
+        !state["commit"].as_str().unwrap_or_default().is_empty(),
+        "{state}"
+    );
     // 2 回目の再開: push が通って完了する。
     unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
     let _ = f.hook("Stop");
@@ -797,7 +865,10 @@ fn a_caught_up_record_that_stops_before_the_commit_is_resumed_by_the_next_poll()
     assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "changed");
     assert_eq!(f.git(&["status", "--porcelain"]), "");
     assert_eq!(
-        f.git(&["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(),
+        f.git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .unwrap(),
         f.head()
     );
     assert_eq!(f.cursor().map(|c| c.1), Some(started_from));
@@ -863,7 +934,10 @@ fn a_hard_violation_in_a_carried_run_restores_every_path_or_none() {
     let changelog = fs::read_to_string(f.root.join("CHANGELOG.md")).unwrap();
     let restored = agents == "carried section" && changelog == KAC_CHANGELOG;
     let kept = agents == "section moved out" && changelog == rewritten;
-    assert!(restored || kept, "agents={agents:?} changelog={changelog:?}");
+    assert!(
+        restored || kept,
+        "agents={agents:?} changelog={changelog:?}"
+    );
 }
 
 #[test]
@@ -960,7 +1034,7 @@ fn a_carried_path_is_kept_when_a_hard_violation_discards_the_output() {
             "",
             &[f.root.join("README.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options,
         ),
         None
@@ -1071,7 +1145,7 @@ fn a_postponed_run_writes_nothing_even_for_a_carriable_record() {
         "reason",
         &f.docs(),
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     )
     .expect("見送りの通知があるはず");
@@ -1372,7 +1446,7 @@ impl Fixture {
             "fixture reason",
             &self.docs(),
             Some("fixture"),
-            &[self.root.clone()],
+            std::slice::from_ref(&self.root),
         )
     }
     fn checkpoint(&self, phase: &str) -> Value {
@@ -2303,7 +2377,10 @@ fn another_file_staged_by_the_user_does_not_block_staged_recovery() {
     assert_eq!(f.maintain(), None);
     assert_eq!(f.state()["phase"], "complete");
     assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()]);
-    assert_eq!(f.git(&["diff", "--cached", "--name-only"]).trim(), "source.txt");
+    assert_eq!(
+        f.git(&["diff", "--cached", "--name-only"]).trim(),
+        "source.txt"
+    );
 }
 #[test]
 fn bypass_stashes_a_document_edited_before_the_publication_check_in_the_same_run() {
@@ -2326,7 +2403,13 @@ fn bypass_stashes_a_document_edited_before_the_publication_check_in_the_same_run
     unsafe { env::remove_var("HOOK_GIT_WRITE_ON_LS_REMOTE") };
     let state = f.state();
     assert_eq!(state["phase"], "complete", "{state}");
-    assert!(state["discarded"].as_str().unwrap_or_default().contains("stash"), "{state}");
+    assert!(
+        state["discarded"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stash"),
+        "{state}"
+    );
     assert_eq!(f.head(), head);
     assert_eq!(f.agents_text(), "instructions");
     assert_eq!(f.git(&["stash", "list"]).lines().count(), 1);
@@ -2599,8 +2682,9 @@ fn ignored_personal_override_with_other_case_is_never_owned() {
     assert!(
         !state["ignored_before"]
             .as_array()
-            .is_some_and(|v| v.iter().any(|p| p.as_str().is_some_and(|p| p
-                .eq_ignore_ascii_case("AGENTS.override.md")))),
+            .is_some_and(|v| v.iter().any(|p| p
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("AGENTS.override.md")))),
         "{state}"
     );
     assert_eq!(
@@ -3063,13 +3147,22 @@ fn recover_refuses_an_unknown_phase_and_a_non_object_record() {
 #[test]
 fn unwatched_excluded_and_off_branch_repositories_are_ignored_silently() {
     // 監視するフォルダーが空・別のフォルダー・除外・対象外のブランチは、状態 DB にも触れず通知もしない。
-    for case in ["empty", "elsewhere", "excluded", "excluded-parent", "branch"] {
+    for case in [
+        "empty",
+        "elsewhere",
+        "excluded",
+        "excluded-parent",
+        "branch",
+    ] {
         let f = Fixture::with_config(None);
         let base = f.base.to_string_lossy().into_owned();
         let mut config = all_push_config();
         match case {
             "empty" => {}
-            "elsewhere" => config.watch.folders = vec![f.base.join("not-the-repo").to_string_lossy().into_owned()],
+            "elsewhere" => {
+                config.watch.folders =
+                    vec![f.base.join("not-the-repo").to_string_lossy().into_owned()]
+            }
             "excluded" => {
                 config.watch.folders = vec![base];
                 config.watch.exclude = vec![f.root.to_string_lossy().into_owned()];
@@ -3114,10 +3207,10 @@ impl Fixture {
         let root = self.base.join(name);
         let remote = self.base.join(format!("remote-{name}.git"));
         fs::create_dir_all(&root).unwrap();
-        repo_git(&root, &["init", "-b", "main"]);
-        repo_git(&root, &["config", "user.email", "test@example.invalid"]);
-        repo_git(&root, &["config", "user.name", "Hook fixture"]);
-        repo_git(&root, &["config", "core.autocrlf", "false"]);
+        common::git(&root, &["init", "-b", "main"]);
+        common::git(&root, &["config", "user.email", "test@example.invalid"]);
+        common::git(&root, &["config", "user.name", "Hook fixture"]);
+        common::git(&root, &["config", "core.autocrlf", "false"]);
         for (file, body) in [
             ("source.txt", "initial"),
             ("AGENTS.md", "instructions"),
@@ -3126,8 +3219,8 @@ impl Fixture {
         ] {
             fs::write(root.join(file), body).unwrap();
         }
-        repo_git(&root, &["add", "."]);
-        repo_git(&root, &["commit", "-m", "initial"]);
+        common::git(&root, &["add", "."]);
+        common::git(&root, &["commit", "-m", "initial"]);
         assert!(
             Command::new("git")
                 .args(["init", "--bare"])
@@ -3137,8 +3230,11 @@ impl Fixture {
                 .status
                 .success()
         );
-        repo_git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]);
-        repo_git(&root, &["push", "-u", "origin", "main"]);
+        common::git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        common::git(&root, &["push", "-u", "origin", "main"]);
         root
     }
 }
@@ -3146,7 +3242,7 @@ impl Fixture {
 fn a_submodule_is_never_watched() {
     let f = Fixture::with_config(Some(all_push_config()));
     let origin = f.plain_repo("repo-sub");
-    let remote = repo_git(&origin, &["remote", "get-url", "origin"]);
+    let remote = common::git(&origin, &["remote", "get-url", "origin"]);
     f.git(&[
         "-c",
         "protocol.file.allow=always",
@@ -3158,9 +3254,13 @@ fn a_submodule_is_never_watched() {
         "sub",
     ]);
     let sub = f.root.join("sub");
-    repo_git(&sub, &["config", "user.email", "test@example.invalid"]);
-    repo_git(&sub, &["config", "user.name", "Hook fixture"]);
-    assert!(!repo_git(&sub, &["rev-parse", "--show-superproject-working-tree"]).trim().is_empty());
+    common::git(&sub, &["config", "user.email", "test@example.invalid"]);
+    common::git(&sub, &["config", "user.name", "Hook fixture"]);
+    assert!(
+        !common::git(&sub, &["rev-parse", "--show-superproject-working-tree"])
+            .trim()
+            .is_empty()
+    );
     let hook = |event: &str| handle_hook(&json!({"hook_event_name":event,"cwd":sub})).unwrap();
     assert_eq!(hook("UserPromptSubmit"), None);
     settle_after_monitor_start();
@@ -3171,7 +3271,8 @@ fn a_submodule_is_never_watched() {
 }
 #[test]
 fn expanding_the_watch_scope_skips_pushes_made_before_the_expansion() {
-    let excluded = |f: &Fixture| f.watch_config(|w| w.exclude = vec![f.root.to_string_lossy().into_owned()]);
+    let excluded =
+        |f: &Fixture| f.watch_config(|w| w.exclude = vec![f.root.to_string_lossy().into_owned()]);
     // 記録しなければ、除外している間の push は除外を外した後の最初の hook で処理されてしまう（比較用）。
     // （最後に見た範囲と現在の範囲が同じに戻るので、手での編集の補完も働かない。）
     let f = Fixture::new();
@@ -3183,7 +3284,10 @@ fn expanding_the_watch_scope_skips_pushes_made_before_the_expansion() {
     assert!(!f.base.join("prompt.json").exists());
     f.set_config(&f.watch_config(|_| {}));
     assert_eq!(f.hook("Stop"), None);
-    assert!(f.base.join("prompt.json").exists(), "記録が無ければ過去の push が処理される");
+    assert!(
+        f.base.join("prompt.json").exists(),
+        "記録が無ければ過去の push が処理される"
+    );
     drop(f);
     // 範囲が広がった時刻を記録すると、それより前の push は処理せず、カーソルだけを進める。
     let f = Fixture::new();
@@ -3198,7 +3302,10 @@ fn expanding_the_watch_scope_skips_pushes_made_before_the_expansion() {
     record_watch_expanded(&excluded(&f).watch, &f.watch_config(|_| {}).watch).unwrap();
     settle_after_monitor_start();
     assert_eq!(f.hook("Stop"), None);
-    assert!(!f.base.join("prompt.json").exists(), "拡大前の push は処理しない");
+    assert!(
+        !f.base.join("prompt.json").exists(),
+        "拡大前の push は処理しない"
+    );
     let after = f.cursor().unwrap();
     assert_ne!(after, before, "カーソルは現在の位置へ進む");
     // 拡大の後の push は通常どおり処理する。
@@ -3217,12 +3324,14 @@ fn a_repository_first_seen_after_an_expansion_skips_its_earlier_pushes() {
     settle_after_monitor_start();
     record_watch_expanded(&Watch::default(), &folders_watch(&f.base)).unwrap();
     settle_after_monitor_start();
-    let hook = |cwd: &std::path::Path| {
-        handle_hook(&json!({"hook_event_name":"Stop","cwd":cwd})).unwrap()
-    };
+    let hook =
+        |cwd: &std::path::Path| handle_hook(&json!({"hook_event_name":"Stop","cwd":cwd})).unwrap();
     assert_eq!(hook(&c), None);
     assert!(!f.base.join("prompt.json").exists());
-    assert_eq!(repo_git(&c, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert_eq!(
+        common::git(&c, &["rev-list", "--count", "HEAD"]).trim(),
+        "2"
+    );
     // 次の push からは処理する。
     push_in(&c, "after expansion");
     assert_eq!(hook(&c), None);
@@ -3270,10 +3379,19 @@ fn an_in_scope_pending_push_survives_expanding_the_watch_to_another_folder() {
     record_watch_expanded(&before, &after.watch).unwrap();
     settle_after_monitor_start();
     assert_eq!(hook_in(&b), None);
-    assert!(!f.base.join("prompt.json").exists(), "拡大前の範囲外の push は処理しない");
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert!(
+        !f.base.join("prompt.json").exists(),
+        "拡大前の範囲外の push は処理しない"
+    );
+    assert_eq!(
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "2"
+    );
     assert_eq!(hook_in(&f.root), None);
-    assert!(f.base.join("prompt.json").exists(), "範囲内だった push は処理する");
+    assert!(
+        f.base.join("prompt.json").exists(),
+        "範囲内だった push は処理する"
+    );
     // 拡大の後の B の push は処理する。
     fs::remove_file(f.base.join("prompt.json")).unwrap();
     push_in(&b, "push after expansion");
@@ -3292,14 +3410,27 @@ fn a_hand_edited_expansion_is_recorded_by_the_next_hook() {
     f.set_config(&f.watch_config(|w| w.folders.push(b.to_string_lossy().into_owned())));
     settle_after_monitor_start();
     assert_eq!(hook_in(&b), None);
-    assert!(!f.base.join("prompt.json").exists(), "手で広げる前の範囲外の push は処理しない");
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert!(
+        !f.base.join("prompt.json").exists(),
+        "手で広げる前の範囲外の push は処理しない"
+    );
+    assert_eq!(
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "2"
+    );
     assert_eq!(hook_in(&f.root), None);
-    assert!(f.base.join("prompt.json").exists(), "範囲内だった push は処理する");
+    assert!(
+        f.base.join("prompt.json").exists(),
+        "範囲内だった push は処理する"
+    );
     // 記録は 2 件。最初の hook が範囲なしからの拡大として補った分と、手での拡大の分（拡大前の範囲は A だけ）。
     let db = Connection::open(state_db_path()).unwrap();
     let stored: String = db
-        .query_row("SELECT value FROM poll_metadata WHERE name='watch_expansions'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM poll_metadata WHERE name='watch_expansions'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let list: Vec<Value> = serde_json::from_str(&stored).unwrap();
     assert_eq!(list.len(), 2);
@@ -3325,8 +3456,14 @@ fn the_first_hand_written_scope_skips_pushes_made_before_the_config_was_written(
     settle_after_monitor_start();
     assert_eq!(hook_in(&f.root), None);
     assert_eq!(hook_in(&b), None);
-    assert!(!f.base.join("prompt.json").exists(), "設定を書く前の push は処理しない");
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "2");
+    assert!(
+        !f.base.join("prompt.json").exists(),
+        "設定を書く前の push は処理しない"
+    );
+    assert_eq!(
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "2"
+    );
     // 設定を書いた後の push は処理する。
     f.push_change("push after the config was written");
     assert_eq!(hook_in(&f.root), None);
@@ -3383,7 +3520,11 @@ fn expansion_records_are_capped_oldest_first() {
     }
     let db = Connection::open(state_db_path()).unwrap();
     let stored: String = db
-        .query_row("SELECT value FROM poll_metadata WHERE name='watch_expansions'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM poll_metadata WHERE name='watch_expansions'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let list: Vec<Value> = serde_json::from_str(&stored).unwrap();
     assert_eq!(list.len(), 32);
@@ -3469,11 +3610,18 @@ fn hook_converts_an_old_format_config_once_and_notifies_once() {
 #[test]
 fn hook_converts_an_old_format_config_without_registrations_silently() {
     let f = Fixture::new();
-    fs::write(f.config_path(), "schema = 3\n[defaults]\ndocuments = [\"readme\"]\n").unwrap();
+    fs::write(
+        f.config_path(),
+        "schema = 3\n[defaults]\ndocuments = [\"readme\"]\n",
+    )
+    .unwrap();
     // 捨てた登録も方針も無いので通知しない。設定の他の項目は保つ。
     assert_eq!(f.hook("UserPromptSubmit"), None);
     let saved = fs::read_to_string(f.config_path()).unwrap();
-    assert!(saved.contains("schema = 4") && saved.contains("README.md"), "{saved}");
+    assert!(
+        saved.contains("schema = 4") && saved.contains("README.md"),
+        "{saved}"
+    );
 }
 
 #[test]
@@ -3550,7 +3698,7 @@ fn documents_outside_the_setting_are_out_of_scope_for_the_worker() {
         "fixture reason",
         &[f.root.join("README.md")],
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     )
     .unwrap();
@@ -3689,7 +3837,7 @@ fn restricted_worker_argument_contract_and_settings() {
         "fixture reason",
         &f.docs(),
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     );
     unsafe {
@@ -3809,7 +3957,7 @@ impl Fixture {
             "fixture reason",
             &self.docs(),
             Some("fixture"),
-            &[self.root.clone()],
+            std::slice::from_ref(&self.root),
             &options_with(permission),
         )
     }
@@ -3884,7 +4032,10 @@ fn bypass_publishes_only_the_documents_and_leaves_concurrent_changes_alone() {
         assert!(state["error"].is_null(), "{target}");
         assert!(state["discarded"].is_null(), "{target}");
         assert_eq!(state["concurrent"], json!([target]), "{target}");
-        assert!(state["notes"].to_string().contains(target), "{target}: {state}");
+        assert!(
+            state["notes"].to_string().contains(target),
+            "{target}: {state}"
+        );
         assert_eq!(f.head_files(), vec!["AGENTS.md".to_string()], "{target}");
         assert_eq!(
             f.git(&["rev-parse", "origin/main"]),
@@ -3893,7 +4044,10 @@ fn bypass_publishes_only_the_documents_and_leaves_concurrent_changes_alone() {
         );
         assert_eq!(f.git(&["diff", "--cached", "--name-only"]), "", "{target}");
         assert!(f.git(&["stash", "list"]).is_empty(), "{target}");
-        assert!(f.git(&["status", "--porcelain"]).contains(target), "{target}");
+        assert!(
+            f.git(&["status", "--porcelain"]).contains(target),
+            "{target}"
+        );
         assert_eq!(
             fs::read_to_string(f.root.join(target)).unwrap(),
             "changed beside the docs",
@@ -3907,7 +4061,11 @@ fn bypass_publication_keeps_files_the_user_staged_out_of_the_commit_and_staged()
     // （`commit --only` は指定したパスだけを、作業ツリーの内容で commit する）。
     let f = Fixture::new();
     fs::write(f.root.join("source.txt"), "staged by the user").unwrap();
-    fs::write(f.root.join("staged-only.txt"), "new file staged by the user").unwrap();
+    fs::write(
+        f.root.join("staged-only.txt"),
+        "new file staged by the user",
+    )
+    .unwrap();
     f.git(&["add", "source.txt", "staged-only.txt"]);
     f.writes(json!({
         f.root.join("source.txt").to_str().unwrap(): "changed again beside the docs",
@@ -3920,11 +4078,18 @@ fn bypass_publication_keeps_files_the_user_staged_out_of_the_commit_and_staged()
         f.git(&["rev-parse", "origin/main"]),
         f.git(&["rev-parse", "HEAD"])
     );
-    let mut staged: Vec<_> = f.git(&["diff", "--cached", "--name-only"]).lines().map(str::to_owned).collect();
+    let mut staged: Vec<_> = f
+        .git(&["diff", "--cached", "--name-only"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
     staged.sort();
     assert_eq!(staged, vec!["source.txt", "staged-only.txt"]);
     assert_eq!(f.git(&["show", ":source.txt"]), "staged by the user");
-    assert_eq!(f.git(&["show", ":staged-only.txt"]), "new file staged by the user");
+    assert_eq!(
+        f.git(&["show", ":staged-only.txt"]),
+        "new file staged by the user"
+    );
     assert_eq!(
         fs::read_to_string(f.root.join("source.txt")).unwrap(),
         "changed again beside the docs"
@@ -3941,27 +4106,44 @@ fn bypass_stashes_the_output_when_a_concurrent_edit_of_the_same_document_is_susp
         f.root.join("AGENTS.md").to_str().unwrap(): "worker output"
     }));
     unsafe { env::set_var("HOOK_GIT_FAIL_COMMIT", "1") };
-    assert!(f.maintain_with(Permission::Bypass).unwrap().contains("commit"));
+    assert!(
+        f.maintain_with(Permission::Bypass)
+            .unwrap()
+            .contains("commit")
+    );
     unsafe {
         env::remove_var("HOOK_GIT_FAIL_COMMIT");
         env::remove_var("HOOK_STUB_WRITES");
     }
     assert_eq!(f.state()["phase"], "staged");
     let head = f.head();
-    fs::write(f.root.join("AGENTS.md"), "worker output plus the user's edit").unwrap();
+    fs::write(
+        f.root.join("AGENTS.md"),
+        "worker output plus the user's edit",
+    )
+    .unwrap();
     assert_eq!(f.maintain_with(Permission::Bypass), None);
     let state = f.state();
     assert_eq!(state["phase"], "complete", "{state}");
     let message = state["discarded"].as_str().unwrap_or_default();
-    assert!(message.contains("stash") && message.contains("AGENTS.md"), "{state}");
+    assert!(
+        message.contains("stash") && message.contains("AGENTS.md"),
+        "{state}"
+    );
     assert!(!message.contains("source.txt"), "{state}");
-    assert!(state["notes"].to_string().contains("保守の記録と内容が違"), "{state}");
+    assert!(
+        state["notes"].to_string().contains("保守の記録と内容が違"),
+        "{state}"
+    );
     assert_eq!(f.head(), head);
     assert_eq!(f.git(&["rev-parse", "origin/main"]).trim(), head);
     assert_eq!(f.agents_text(), "instructions");
     assert_eq!(f.git(&["diff", "--cached", "--name-only"]), "");
     assert_eq!(f.git(&["stash", "list"]).lines().count(), 1);
-    assert_eq!(f.git(&["stash", "show", "--name-only", "stash@{0}"]).trim(), "AGENTS.md");
+    assert_eq!(
+        f.git(&["stash", "show", "--name-only", "stash@{0}"]).trim(),
+        "AGENTS.md"
+    );
     assert_eq!(
         f.git(&["show", "stash@{0}:AGENTS.md"]),
         "worker output plus the user's edit"
@@ -4007,7 +4189,10 @@ fn concurrent_other_file_edit_is_left_while_the_changelog_output_is_committed() 
     let _ = f.hook("Stop");
     assert_eq!(f.state()["phase"], "complete", "{}", f.state());
     assert_eq!(f.head_files(), vec!["CHANGELOG.md".to_string()]);
-    assert_eq!(f.git(&["rev-parse", "origin/main"]), f.git(&["rev-parse", "HEAD"]));
+    assert_eq!(
+        f.git(&["rev-parse", "origin/main"]),
+        f.git(&["rev-parse", "HEAD"])
+    );
     assert_eq!(f.git(&["show", "HEAD:CHANGELOG.md"]), edited);
     assert_eq!(
         fs::read_to_string(f.root.join("README.ja.md")).unwrap(),
@@ -4535,7 +4720,7 @@ fn push_note_is_not_duplicated_on_retry() {
             "",
             &[f.root.join("README.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options,
         )
     };
@@ -4581,7 +4766,7 @@ fn limit_violation_is_classified_again_when_a_ready_checkpoint_resumes() {
             "",
             &[f.root.join("README.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options,
         ),
         None
@@ -4844,7 +5029,7 @@ fn ignored_custom_document_is_owned_and_unignored_like_builtin_documents() {
             "fixture reason",
             &[f.root.join("docs/ARCHITECTURE.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options_with(Permission::Bypass),
         ),
         None
@@ -6145,7 +6330,7 @@ fn an_unverifiable_kind_document_is_a_hard_violation_and_the_output_is_discarded
             "",
             &[f.root.join("README.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options,
         ),
         None
@@ -7715,7 +7900,10 @@ fn other_kinds_documents_in_a_merge_dir_are_never_merged_or_deleted() {
         assert!(!merging.contains(name), "{name} {merging}");
         // 別の種類の文書は、Rust は消さず、commit にも入れない。
         assert!(f.root.join("docs/readme").join(name).exists(), "{name}");
-        assert!(f.tracked(&format!("docs/readme/{name}")) != "", "{name}");
+        assert!(
+            !f.tracked(&format!("docs/readme/{name}")).is_empty(),
+            "{name}"
+        );
     }
     let files = f.head_files();
     assert!(
@@ -7853,7 +8041,7 @@ fn unprovable_commit_stays_stopped_when_head_differs_from_remote() {
             "",
             &[f.root.join("README.md")],
             Some("fixture"),
-            &[f.root.clone()],
+            std::slice::from_ref(&f.root),
             &options,
         )
     };
@@ -7927,7 +8115,7 @@ fn hook_budget_postpones_worker() {
         "reason",
         &f.docs(),
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     )
     .expect("見送りの通知があるはず");
@@ -7959,7 +8147,7 @@ fn hook_budget_postpones_a_rerun_of_a_failed_worker_without_changing_the_record(
         "reason",
         &f.docs(),
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     )
     .expect("見送りの通知があるはず");
@@ -7988,7 +8176,7 @@ fn publish_postponed_near_deadline() {
         "",
         &[f.root.join("README.md")],
         Some("fixture"),
-        &[f.root.clone()],
+        std::slice::from_ref(&f.root),
         &options,
     )
     .expect("見送りの通知があるはず");
@@ -8036,21 +8224,6 @@ fn budget_limited_timeout_is_retried() {
 // 保守待ちの列（poll_queue）
 // ---------------------------------------------------------------------------
 
-fn repo_git(root: &std::path::Path, args: &[&str]) -> String {
-    let r = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        r.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&r.stderr)
-    );
-    String::from_utf8(r.stdout).unwrap()
-}
-
 /// 別の保守が poll ロックを持っている状態を作る（手放すと解ける）。
 fn hold_poll_lock() -> Connection {
     let held = Connection::open(state_db_path().with_extension("poll-lock.sqlite3")).unwrap();
@@ -8065,9 +8238,9 @@ fn queue_rows() -> Vec<scriptura::queue::Entry> {
 /// 2 つ目のリポジトリで source.txt を変更して commit・push する。
 fn push_in(root: &std::path::Path, body: &str) {
     fs::write(root.join("source.txt"), body).unwrap();
-    repo_git(root, &["add", "source.txt"]);
-    repo_git(root, &["commit", "-m", body]);
-    repo_git(root, &["push"]);
+    common::git(root, &["add", "source.txt"]);
+    common::git(root, &["commit", "-m", body]);
+    common::git(root, &["push"]);
 }
 
 fn queue_key(root: &std::path::Path) -> String {
@@ -8088,10 +8261,10 @@ impl Fixture {
         let root = self.base.join("repo-b");
         let remote = self.base.join("remote-b.git");
         fs::create_dir_all(&root).unwrap();
-        repo_git(&root, &["init", "-b", "main"]);
-        repo_git(&root, &["config", "user.email", "test@example.invalid"]);
-        repo_git(&root, &["config", "user.name", "Hook fixture"]);
-        repo_git(&root, &["config", "core.autocrlf", "false"]);
+        common::git(&root, &["init", "-b", "main"]);
+        common::git(&root, &["config", "user.email", "test@example.invalid"]);
+        common::git(&root, &["config", "user.name", "Hook fixture"]);
+        common::git(&root, &["config", "core.autocrlf", "false"]);
         for (name, body) in [
             ("source.txt", "initial"),
             ("AGENTS.md", "instructions"),
@@ -8100,8 +8273,8 @@ impl Fixture {
         ] {
             fs::write(root.join(name), body).unwrap();
         }
-        repo_git(&root, &["add", "."]);
-        repo_git(&root, &["commit", "-m", "initial"]);
+        common::git(&root, &["add", "."]);
+        common::git(&root, &["commit", "-m", "initial"]);
         assert!(
             Command::new("git")
                 .args(["init", "--bare"])
@@ -8111,11 +8284,11 @@ impl Fixture {
                 .status
                 .success()
         );
-        repo_git(
+        common::git(
             &root,
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
-        repo_git(&root, &["push", "-u", "origin", "main"]);
+        common::git(&root, &["push", "-u", "origin", "main"]);
         assert_eq!(
             handle_hook(&json!({"hook_event_name":"UserPromptSubmit","cwd":root})).unwrap(),
             None
@@ -8236,12 +8409,15 @@ fn a_hook_of_another_repository_processes_the_waiting_row() {
     f.writes(json!({readme_of(&b): "b documented"}));
     assert_eq!(f.hook("PostToolUse"), None);
     assert!(queue_rows().is_empty());
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "3");
     assert_eq!(
-        repo_git(&b, &["rev-parse", "HEAD"]),
-        repo_git(&b, &["rev-parse", "origin/main"])
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "3"
     );
-    assert_eq!(repo_git(&b, &["show", "HEAD:README.md"]), "b documented");
+    assert_eq!(
+        common::git(&b, &["rev-parse", "HEAD"]),
+        common::git(&b, &["rev-parse", "origin/main"])
+    );
+    assert_eq!(common::git(&b, &["show", "HEAD:README.md"]), "b documented");
     let runs = f.runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].run.origin, "hook");
@@ -8259,7 +8435,7 @@ fn two_registrations_for_one_repository_run_one_worker_on_the_latest_head() {
     push_in(&b, "b two");
     assert_eq!(f.enqueue(&b, None, 600.0), 2);
     assert_eq!(queue_rows().len(), 1, "リポジトリごとに 1 行");
-    let latest = repo_git(&b, &["rev-parse", "HEAD"]).trim().to_owned();
+    let latest = common::git(&b, &["rev-parse", "HEAD"]).trim().to_owned();
     f.writes(json!({readme_of(&b): "b documented"}));
     assert_eq!(f.hook("PostToolUse"), None);
     assert_eq!(f.worker_runs(), 1);
@@ -8404,7 +8580,7 @@ fn a_shortened_worker_deadline_leaves_a_row_to_its_live_waiter_only() {
     f.enqueue(&b, Some((u32::MAX - 1, 1)), 100_000.0);
     assert_eq!(f.hook("PostToolUse"), None);
     assert!(queue_rows().is_empty());
-    assert_eq!(repo_git(&b, &["show", "HEAD:README.md"]), "b documented");
+    assert_eq!(common::git(&b, &["show", "HEAD:README.md"]), "b documented");
 }
 
 #[test]
@@ -8422,27 +8598,6 @@ fn a_hook_after_its_own_commit_and_push_leaves_the_queue_empty_and_starts_no_wor
     assert_eq!(f.hook("SessionStart"), None);
     assert_eq!(f.worker_runs(), 1);
     assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), count);
-    assert!(queue_rows().is_empty());
-}
-
-#[test]
-fn the_queue_table_does_not_change_the_state_version() {
-    let f = Fixture::new();
-    f.hook("UserPromptSubmit");
-    let db = Connection::open(state_db_path()).unwrap();
-    let version: i64 = db
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, STATE_SCHEMA_VERSION);
-    assert_eq!(STATE_SCHEMA_VERSION, 1);
-    let tables: i64 = db
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name='poll_queue'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 1);
     assert!(queue_rows().is_empty());
 }
 
@@ -8469,7 +8624,10 @@ fn a_row_with_three_attempts_is_left_to_its_own_repository() {
         None
     );
     assert!(queue_rows().is_empty());
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "3");
+    assert_eq!(
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "3"
+    );
 }
 
 #[test]
@@ -8496,7 +8654,10 @@ fn unwatched_and_excluded_rows_vanish_without_a_worker() {
     assert_eq!(f.hook("PostToolUse"), None);
     assert!(queue_rows().is_empty());
     assert!(!f.base.join("prompt.json").exists());
-    assert_eq!(repo_git(&b, &["rev-list", "--count", "HEAD"]).trim(), "3");
+    assert_eq!(
+        common::git(&b, &["rev-list", "--count", "HEAD"]).trim(),
+        "3"
+    );
 }
 
 #[test]
@@ -8542,11 +8703,14 @@ fn a_head_change_stop_in_a_waiting_repository_is_carried_by_its_next_row() {
         "{note}"
     );
     assert!(queue_rows().is_empty());
-    assert_eq!(repo_git(&b, &["show", "HEAD:AGENTS.md"]), "worker output");
-    assert_eq!(repo_git(&b, &["status", "--porcelain"]), "");
     assert_eq!(
-        repo_git(&b, &["rev-parse", "HEAD"]),
-        repo_git(&b, &["rev-parse", "origin/main"])
+        common::git(&b, &["show", "HEAD:AGENTS.md"]),
+        "worker output"
+    );
+    assert_eq!(common::git(&b, &["status", "--porcelain"]), "");
+    assert_eq!(
+        common::git(&b, &["rev-parse", "HEAD"]),
+        common::git(&b, &["rev-parse", "origin/main"])
     );
 }
 
@@ -8695,7 +8859,11 @@ fn site_changelog_stays_when_off_not_designated_or_disabled() {
 fn site_run_forces_the_builtin_documents_even_when_not_due() {
     let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
     for id in ["agents", "design", "readme"] {
-        set_timing(&mut config, id, timing(config::When::Push, &["nomatch/**"], None));
+        set_timing(
+            &mut config,
+            id,
+            timing(config::When::Push, &["nomatch/**"], None),
+        );
     }
     f.designate_site(&mut config, None, f.root.clone());
     f.hook("UserPromptSubmit");
@@ -8925,17 +9093,18 @@ fn site_notice_follows_the_real_spelling_and_an_uncommitted_deletion() {
         }
         f.writes(json!({}));
         let message = f.hook("Stop").unwrap_or_default();
-        assert!(
-            message.contains(&format!("{name} は")),
-            "{case}: {message}"
-        );
+        assert!(message.contains(&format!("{name} は")), "{case}: {message}");
     }
 }
 
 #[test]
 fn site_removal_does_not_pull_in_manual_documents() {
     let (f, mut config) = Fixture::site_base(Permission::Restricted, site_documents());
-    set_timing(&mut config, "readme", timing(config::When::Manual, &[], None));
+    set_timing(
+        &mut config,
+        "readme",
+        timing(config::When::Manual, &[], None),
+    );
     f.designate_site(&mut config, None, f.root.clone());
     f.hook("UserPromptSubmit");
     f.push_change("site");

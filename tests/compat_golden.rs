@@ -11,7 +11,11 @@
 //!   実行ごとにゴミを増やさない。
 use scriptura::config::{Document, Permission, Worker};
 use scriptura::maintenance::{Scope, build_maintenance_reason_for, worker_args};
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const PREVIOUS: &str = "1111111111111111111111111111111111111111";
 const PUSHED: &str = "2222222222222222222222222222222222222222";
@@ -53,7 +57,7 @@ fn repo(name: &str, gitignore: &str) -> PathBuf {
     root
 }
 
-fn present_scope(root: &PathBuf) -> Scope {
+fn present_scope(root: &Path) -> Scope {
     Scope {
         agents: vec![root.join("AGENTS.md"), root.join("sub").join("AGENTS.md")],
         design: vec![root.join("DESIGN.md")],
@@ -62,7 +66,7 @@ fn present_scope(root: &PathBuf) -> Scope {
     }
 }
 
-fn prompt(root: &PathBuf, scope: &Scope, deleted: &[PathBuf], docs: &[Document]) -> String {
+fn prompt(root: &Path, scope: &Scope, deleted: &[PathBuf], docs: &[Document]) -> String {
     build_maintenance_reason_for(root, scope, deleted, PREVIOUS, PUSHED, docs)
 }
 

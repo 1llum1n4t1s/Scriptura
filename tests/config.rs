@@ -68,13 +68,14 @@ fn watch_text(folders: &[String], exclude: &[String], branches: &[&str]) -> Stri
 /// 判定のテスト用に、検証を通さず `watch` だけを組み立てる（resolve は純粋関数なので OS 非依存で書ける）。
 fn watching(folders: &[&str], exclude: &[&str], branches: &[&str]) -> Config {
     let strings = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let mut c = Config::default();
-    c.watch = Watch {
-        folders: strings(folders),
-        exclude: strings(exclude),
-        branches: strings(branches),
-    };
-    c
+    Config {
+        watch: Watch {
+            folders: strings(folders),
+            exclude: strings(exclude),
+            branches: strings(branches),
+        },
+        ..Config::default()
+    }
 }
 
 fn skip_of(c: &Config, root: &str, branch: &str, windows: bool) -> Option<SkipReason> {
@@ -125,10 +126,7 @@ fn rejects_unknown_keys_and_bad_values() {
         Loaded::Ok(_)
     ));
     // 定義の無いカスタム id と、文書名の形をした未知の名前は拒否する。
-    assert!(matches!(
-        parse("[defaults]\ndocuments = [\"architecture\"]"),
-        Loaded::Invalid(_)
-    ));
+    assert!(invalid("[defaults]\ndocuments = [\"architecture\"]\n").contains("architecture"));
     assert!(matches!(
         parse("[defaults]\ndocuments = [\"FOO.md\"]"),
         Loaded::Invalid(_)
@@ -168,10 +166,6 @@ fn newer_schema_is_invalid_even_with_unknown_keys() {
     assert!(matches!(parse("schema = \"1\""), Loaded::Invalid(_)));
     assert!(matches!(parse("schema = 0"), Loaded::Invalid(_)));
     assert!(matches!(parse("schema = -1"), Loaded::Invalid(_)));
-    // 1〜4 は読める（1〜3 は旧形式）。
-    for n in 1..=4 {
-        assert!(matches!(ok(&format!("schema = {n}")), Config { .. }));
-    }
 }
 
 #[test]
@@ -241,7 +235,11 @@ fn schema_four_rejects_registrations_consent_and_mode_keys() {
 
 #[test]
 fn watch_accepts_absolute_distinct_paths_and_defaults_the_branches() {
-    let c = v4(&watch_text(&[abs("dev"), abs("work")], &[abs("dev/vendor")], &[]));
+    let c = v4(&watch_text(
+        &[abs("dev"), abs("work")],
+        &[abs("dev/vendor")],
+        &[],
+    ));
     assert_eq!(c.watch.folders, vec![abs("dev"), abs("work")]);
     // 省略（空）は main・master。
     assert!(c.watch.branches.is_empty());
@@ -264,11 +262,20 @@ fn watch_rejects_bad_paths_branches_and_counts() {
     // 相対パス・空・空白だけ。
     for p in ["relative/dir", "", "   ", "./dev"] {
         let p = [p.to_string()];
-        assert!(matches!(bad(&p, &[], &[]), Loaded::Invalid(_)), "folders {p:?}");
-        assert!(matches!(bad(&one, &p, &[]), Loaded::Invalid(_)), "exclude {p:?}");
+        assert!(
+            matches!(bad(&p, &[], &[]), Loaded::Invalid(_)),
+            "folders {p:?}"
+        );
+        assert!(
+            matches!(bad(&one, &p, &[]), Loaded::Invalid(_)),
+            "exclude {p:?}"
+        );
     }
     // 正規化後の重複（末尾の区切り・Windows は大文字小文字と区切りの違い）。
-    let dup = [abs("dev"), format!("{}{}", abs("dev"), std::path::MAIN_SEPARATOR)];
+    let dup = [
+        abs("dev"),
+        format!("{}{}", abs("dev"), std::path::MAIN_SEPARATOR),
+    ];
     assert!(matches!(bad(&dup, &[], &[]), Loaded::Invalid(_)));
     assert!(matches!(bad(&one, &dup, &[]), Loaded::Invalid(_)));
     if cfg!(windows) {
@@ -281,7 +288,10 @@ fn watch_rejects_bad_paths_branches_and_counts() {
     }
     // 空のブランチ名。
     assert!(matches!(bad(&one, &[], &[""]), Loaded::Invalid(_)));
-    assert!(matches!(bad(&one, &[], &["main", "  "]), Loaded::Invalid(_)));
+    assert!(matches!(
+        bad(&one, &[], &["main", "  "]),
+        Loaded::Invalid(_)
+    ));
     // 最大 64 件（folders・exclude それぞれ）。
     let many = |n: usize| -> Vec<String> { (0..n).map(|i| abs(&format!("w/d{i}"))).collect() };
     assert!(matches!(bad(&many(64), &[], &[]), Loaded::Ok(_)));
@@ -530,7 +540,11 @@ fn canonical_watch_resolves_sites_and_drops_unresolvable_ones() {
     ];
     let canonical = c.with_canonical_watch();
     assert!(resolve(&canonical, &repo, "main").changelog_site);
-    let sites = &canonical.kinds["changelog"].changelog.as_ref().unwrap().sites;
+    let sites = &canonical.kinds["changelog"]
+        .changelog
+        .as_ref()
+        .unwrap()
+        .sites;
     assert_eq!(sites.len(), 1);
 }
 
@@ -677,7 +691,8 @@ fn every_old_schema_is_converted_and_only_dropped_content_changes_behavior() {
 fn update_in_always_saves_a_legacy_file_as_schema_four_with_a_backup() {
     let dir = tmp("legacy-save");
     let store = Store::new(dir.join("config.toml"), dir.join("state"));
-    let text = "schema = 3\n[defaults]\nexclude = [\"*.secret\"]\n[[repository]]\nroot = \"/w/a\"\n";
+    let text =
+        "schema = 3\n[defaults]\nexclude = [\"*.secret\"]\n[[repository]]\nroot = \"/w/a\"\n";
     std::fs::write(&store.config_file, text).unwrap();
     let snapshot = read_at(&store.config_file);
     assert!(matches!(snapshot.loaded, Loaded::Ok(_)));
@@ -718,7 +733,10 @@ fn update_in_always_saves_a_legacy_file_as_schema_four_with_a_backup() {
 #[test]
 fn retired_global_limits_are_read_but_removed_on_every_save() {
     let c = ok("schema = 4\n[defaults]\nmax_chars = 0\nmax_bytes = 10\n");
-    assert_eq!((c.defaults.max_chars, c.defaults.max_bytes), (Some(0), Some(10)));
+    assert_eq!(
+        (c.defaults.max_chars, c.defaults.max_bytes),
+        (Some(0), Some(10))
+    );
     let dir = tmp("retired-limits");
     let store = Store::new(dir.join("config.toml"), dir.join("state"));
     let text = "schema = 4\n[defaults]\nmax_chars = 3000\nmax_bytes = 40000\n";
@@ -729,7 +747,10 @@ fn retired_global_limits_are_read_but_removed_on_every_save() {
     let backup = updated.backup.expect("変更前の内容を退避する");
     assert_eq!(std::fs::read_to_string(backup).unwrap(), text);
     let saved = std::fs::read_to_string(&store.config_file).unwrap();
-    assert!(!saved.contains("max_chars") && !saved.contains("max_bytes"), "{saved}");
+    assert!(
+        !saved.contains("max_chars") && !saved.contains("max_bytes"),
+        "{saved}"
+    );
     // 2 回目は消すものが無いので保存しない。
     let again = update_in(&store, None, |_, _| Ok(())).unwrap();
     assert!(!again.saved);

@@ -350,7 +350,11 @@ fn invalid_watch_edits_are_refused_and_no_op_edits_create_nothing() {
     seed(&s);
     let done = ops::watch_remove(&s, &folder(&s, "one"), None).unwrap();
     assert!(done.changed && done.watch.folders.is_empty());
-    assert!(!ops::watch_remove(&s, &folder(&s, "one"), None).unwrap().changed);
+    assert!(
+        !ops::watch_remove(&s, &folder(&s, "one"), None)
+            .unwrap()
+            .changed
+    );
     // 対象ブランチは、同じ内容への置き換えなら変更なし（範囲も変わらない）。
     let done = ops::set_branches(&s, Vec::new(), None).unwrap();
     assert!(!done.changed);
@@ -769,7 +773,13 @@ fn added_site_removals_compares_the_effective_sets() {
 /// 区切りと大文字小文字の差を除いた比較用の表記。
 fn same_text(text: &str) -> String {
     text.chars()
-        .map(|c| if c == std::path::MAIN_SEPARATOR { '/' } else { c })
+        .map(|c| {
+            if c == std::path::MAIN_SEPARATOR {
+                '/'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .to_lowercase()
 }

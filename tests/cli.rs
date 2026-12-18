@@ -99,7 +99,7 @@ impl Fx {
     /// remote の無い Git リポジトリ（1 コミット）を作る。
     fn make_repo(&self, path: &Path) {
         fs::create_dir_all(path).unwrap();
-        let g = |args: &[&str]| git_in(path, args);
+        let g = |args: &[&str]| common::git(path, args);
         g(&["init", "-b", "main"]);
         g(&["config", "user.email", "test@example.invalid"]);
         g(&["config", "user.name", "CLI fixture"]);
@@ -115,12 +115,12 @@ impl Fx {
         self.make_repo(path);
         let bare = path.with_extension("remote.git");
         git_global(&["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
-        git_in(path, &["remote", "add", "origin", bare.to_str().unwrap()]);
-        git_in(path, &["push", "-u", "origin", "main"]);
+        common::git(path, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        common::git(path, &["push", "-u", "origin", "main"]);
     }
 
     fn git(&self, args: &[&str]) -> String {
-        git_in(&self.repo, args)
+        common::git(&self.repo, args)
     }
 
     fn config_path(&self) -> PathBuf {
@@ -267,21 +267,6 @@ fn git_global(args: &[&str]) {
         "{args:?}: {}",
         String::from_utf8_lossy(&r.stderr)
     );
-}
-
-fn git_in(path: &Path, args: &[&str]) -> String {
-    let r = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        r.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&r.stderr)
-    );
-    String::from_utf8(r.stdout).unwrap()
 }
 
 fn item<'a>(report: &'a Value, id: &str) -> &'a Value {
@@ -551,12 +536,23 @@ fn watch_branches_set_and_reset_change_the_target_branches() {
     let first = expanded_at(&fx).unwrap();
     // 空白区切りもカンマ区切りも受け付け、重複は除く。ブランチが増えるので範囲拡大を記録する。
     let v = fx
-        .run(&["watch", "branches", "set", "main,", "release/1", "main", "--json"])
+        .run(&[
+            "watch",
+            "branches",
+            "set",
+            "main,",
+            "release/1",
+            "main",
+            "--json",
+        ])
         .json();
     assert_eq!(v["action"], "branches");
     assert_eq!(v["changed"], true);
     assert_eq!(v["watch"]["branches"], json!(["main", "release/1"]));
-    assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "release/1"]));
+    assert_eq!(
+        v["watch"]["effectiveBranches"],
+        json!(["main", "release/1"])
+    );
     assert_eq!(fx.config().watch.branches, ["main", "release/1"]);
     let second = expanded_at(&fx).unwrap();
     assert!(second > first);
@@ -602,7 +598,12 @@ fn legacy_config_is_read_without_rewriting_and_saved_as_schema_4_on_change() {
     let first = fx.watch_repo();
     assert_eq!(first.code, 0);
     // 登録を捨てたことは、この最初の書き込みの出力で 1 回だけ知らせる。
-    assert_eq!(first.json()["legacyMigrated"]["stopped"], 1, "{}", first.stdout);
+    assert_eq!(
+        first.json()["legacyMigrated"]["stopped"],
+        1,
+        "{}",
+        first.stdout
+    );
     assert_eq!(first.json()["legacyMigrated"]["policyReset"], false);
     let config = fx.config();
     assert_eq!(config.schema, 4);
@@ -618,7 +619,11 @@ fn legacy_config_is_read_without_rewriting_and_saved_as_schema_4_on_change() {
     assert_eq!(v["legacy"], Value::Null);
     let second = fx.run(&["watch", "exclude", "add", "--path", repo.as_str(), "--json"]);
     assert_eq!(second.code, 0);
-    assert!(second.json().get("legacyMigrated").is_none(), "{}", second.stdout);
+    assert!(
+        second.json().get("legacyMigrated").is_none(),
+        "{}",
+        second.stdout
+    );
 }
 
 #[test]
@@ -635,7 +640,11 @@ fn pause_on_a_legacy_config_prints_the_dropped_registrations_in_the_human_output
         human.stdout
     );
     let again = fx.run(&["resume", "--repo", repo.as_str()]);
-    assert!(!again.stdout.contains("引き継いでいません"), "{}", again.stdout);
+    assert!(
+        !again.stdout.contains("引き継いでいません"),
+        "{}",
+        again.stdout
+    );
 }
 
 #[test]
@@ -646,7 +655,8 @@ fn resume_is_refused_when_a_parent_folder_is_excluded() {
     // 親フォルダー（base）を対象外にすると、配下のリポジトリも対象外になる。
     let parent = fx.base.to_str().unwrap();
     assert_eq!(
-        fx.run(&["watch", "exclude", "add", "--path", parent, "--json"]).code,
+        fx.run(&["watch", "exclude", "add", "--path", parent, "--json"])
+            .code,
         0
     );
     let before = fs::read(fx.config_path()).unwrap();
@@ -659,10 +669,15 @@ fn resume_is_refused_when_a_parent_folder_is_excluded() {
         message.contains("親フォルダー") && message.contains("watch exclude remove"),
         "{message}"
     );
-    assert_eq!(fs::read(fx.config_path()).unwrap(), before, "断るときは書かない");
+    assert_eq!(
+        fs::read(fx.config_path()).unwrap(),
+        before,
+        "断るときは書かない"
+    );
     // 親の除外を外せば、リポジトリは対象に戻る。
     assert_eq!(
-        fx.run(&["watch", "exclude", "remove", "--path", parent, "--json"]).code,
+        fx.run(&["watch", "exclude", "remove", "--path", parent, "--json"])
+            .code,
         0
     );
     assert!(fx.config().watch.exclude.is_empty());
@@ -682,13 +697,16 @@ fn run_now_refuses_a_submodule_with_a_reason() {
         "sub",
     ]);
     let sub = fx.repo.join("sub");
-    git_in(&sub, &["checkout", "-B", "main"]);
-    git_in(&sub, &["branch", "--set-upstream-to=origin/main", "main"]);
+    common::git(&sub, &["checkout", "-B", "main"]);
+    common::git(&sub, &["branch", "--set-upstream-to=origin/main", "main"]);
     assert_eq!(fx.watch_add(&fx.base).code, 0);
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&sub));
     assert_eq!(out.code, 1, "{}", out.stdout);
     assert!(
-        out.json()["error"].as_str().unwrap().contains("サブモジュール"),
+        out.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("サブモジュール"),
         "{}",
         out.stdout
     );
@@ -789,7 +807,11 @@ fn pause_and_resume_exclude_and_include_the_repository() {
     );
     // 人が読む形式。
     let human = fx.run(&["pause", "--repo", repo]);
-    assert!(human.stdout.contains("一時停止しました"), "{}", human.stdout);
+    assert!(
+        human.stdout.contains("一時停止しました"),
+        "{}",
+        human.stdout
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,11 +1052,7 @@ fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
     let v = fx.run(&["doctor", "--json"]).json();
     for id in ["configLegacy", "watch"] {
         assert!(
-            v["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|i| i["id"] != id),
+            v["items"].as_array().unwrap().iter().all(|i| i["id"] != id),
             "{id}"
         );
     }
@@ -1481,6 +1499,26 @@ fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent()
             .join("settings.json.scriptura-backup")
             .exists()
     );
+    // 失敗の文言は表示言語に従う（辞書の訳。英語の直書きではない）。
+    for (language, expected) in [
+        (
+            "ja",
+            "Claude Code の settings が正しい JSON ではないため、変更しませんでした。",
+        ),
+        (
+            "en",
+            "Claude Code settings is not valid JSON; it was not changed.",
+        ),
+    ] {
+        let out = fx.exec(
+            &["connect", "claude-code", "--remove", "--apply"],
+            &[("SCRIPTURA_LANGUAGE", language)],
+            None,
+            None,
+        );
+        assert_eq!(out.code, 1);
+        assert!(out.stderr.contains(expected), "{language}: {}", out.stderr);
+    }
     // --json では失敗も JSON で返る。
     let out = fx.run(&["connect", "claude-code", "--remove", "--json"]);
     assert_eq!(out.code, 1);
@@ -1553,7 +1591,10 @@ fn recover_previews_then_clears_the_record_and_never_touches_settings() {
 
     // --repo を省くと、cwd のリポジトリがあっても拒否し、記録は変えない（preview も同じ）。
     let bytes = fs::read(&record).unwrap();
-    for args in [&["recover", "--json"][..], &["recover", "--apply", "--json"][..]] {
+    for args in [
+        &["recover", "--json"][..],
+        &["recover", "--apply", "--json"][..],
+    ] {
         let out = fx.exec(args, &[], None, Some(&fx.repo));
         assert_eq!(out.code, 1, "{}", out.stdout);
         assert_eq!(out.json()["ok"], json!(false));
@@ -1759,7 +1800,10 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     let v = out.json();
     assert_eq!(v["ok"], true);
     assert_eq!(v["watched"], true);
-    assert!(v.get("registered").is_none() && v.get("mode").is_none(), "{v}");
+    assert!(
+        v.get("registered").is_none() && v.get("mode").is_none(),
+        "{v}"
+    );
     let ids: Vec<&str> = v["kinds"]
         .as_array()
         .unwrap()
@@ -1883,6 +1927,63 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
         assert_eq!(out.json()["ok"], false);
     }
     assert_eq!(fs::read(fx.config_path()).unwrap(), before);
+}
+
+/// `docs` の JSON に出る列挙値（when・format・onRelease・backfill）の文字列を固定する。
+#[test]
+fn docs_json_pins_enum_strings() {
+    let fx = Fx::new();
+    let custom = |when: config::When| config::KindSettings {
+        paths: vec!["docs/NOTES.md".into()],
+        guidance: Some("メモ".into()),
+        timing: Some(config::Timing {
+            when: Some(when),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // 既定（existing・promote・tags）。
+    let show = |id: &str| {
+        fx.exec(&["docs", "show", id, "--json"], &[], None, Some(&fx.repo))
+            .json()
+    };
+    let v = show("changelog");
+    assert_eq!(v["kind"]["changelog"]["format"], "existing");
+    assert_eq!(v["kind"]["changelog"]["onRelease"], "promote");
+    assert_eq!(v["kind"]["changelog"]["backfill"], "tags");
+
+    define_kinds(&fx, |c| {
+        c.kinds
+            .insert("onrelease".into(), custom(config::When::Release));
+        c.kinds.insert("handbook".into(), {
+            let mut k = custom(config::When::Manual);
+            k.paths = vec!["docs/HANDBOOK.md".into()];
+            k
+        });
+        c.kinds.insert(
+            "changelog".into(),
+            config::KindSettings {
+                changelog: Some(config::ChangelogSettings {
+                    format: Some(config::ChangelogFormat::KeepAChangelog),
+                    on_release: Some(config::OnRelease::Ignore),
+                    backfill: Some(config::Backfill::Off),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    });
+    let v = show("changelog");
+    assert_eq!(v["kind"]["changelog"]["format"], "keep-a-changelog");
+    assert_eq!(v["kind"]["changelog"]["onRelease"], "ignore");
+    assert_eq!(v["kind"]["changelog"]["backfill"], "none");
+    assert_eq!(show("onrelease")["kind"]["timing"]["when"], "release");
+    assert_eq!(show("handbook")["kind"]["timing"]["when"], "manual");
+    // 既定の when は push。
+    let v = fx
+        .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
+        .json();
+    assert_eq!(kind_of(&v, "agents")["timing"]["when"], "push");
 }
 
 #[test]
@@ -2045,7 +2146,11 @@ fn a_website_repository_is_shown_in_docs_and_left_out_of_the_changelog_note() {
     assert_eq!(kind_of(&v, "changelog")["enabled"], false);
     assert_eq!(kind_of(&v, "readme")["site"], false);
     let out = docs(&["docs", "show", "changelog"]);
-    assert!(out.stdout.contains("Web サイトのため作らない"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("Web サイトのため作らない"),
+        "{}",
+        out.stdout
+    );
     // サイトの CHANGELOG は絞り込みで指定できない（worker を起動する前に断る）。
     let out = docs(&["run-now", "--documents", "changelog", "--json"]);
     assert_eq!(out.code, 1);

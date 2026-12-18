@@ -144,13 +144,19 @@ fn main() {
             // `HOOK_STUB_REMOTE_ADVANCE_FILE` があれば、そのファイルを書き換えた木にする。
             let tree = match env::var("HOOK_STUB_REMOTE_ADVANCE_FILE") {
                 Ok(file) => {
-                    let scratch = env::temp_dir().join(format!("remote-advance-{}", std::process::id()));
+                    let scratch =
+                        env::temp_dir().join(format!("remote-advance-{}", std::process::id()));
                     let index = scratch.with_extension("index");
                     fs::write(&scratch, "remote edit\n").unwrap();
                     let blob = run(&["hash-object", "-w", scratch.to_str().unwrap()], None);
                     run(&["read-tree", "HEAD"], Some(&index));
                     run(
-                        &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{file}")],
+                        &[
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            &format!("100644,{blob},{file}"),
+                        ],
                         Some(&index),
                     );
                     let tree = run(&["write-tree"], Some(&index));
@@ -163,7 +169,10 @@ fn main() {
             // `HOOK_STUB_REMOTE_ADVANCE_DIVERGE` なら、開始時の HEAD の子孫にならない commit にする。
             let diverge = env::var("HOOK_STUB_REMOTE_ADVANCE_DIVERGE").is_ok();
             let parent = if diverge { "HEAD~1" } else { "HEAD" };
-            let commit = run(&["commit-tree", &tree, "-p", parent, "-m", "remote advance"], None);
+            let commit = run(
+                &["commit-tree", &tree, "-p", parent, "-m", "remote advance"],
+                None,
+            );
             let target = format!("{commit}:refs/heads/main");
             // 別のクローンからの push と同じく、追跡ブランチ（origin/main）は進めない（push のあとで元に戻す）。
             let tracking = run(&["rev-parse", "refs/remotes/origin/main"], None);
@@ -249,6 +258,8 @@ fn main() {
         let exe = env::current_exe()
             .unwrap()
             .with_file_name(format!("pipe-grandchild{}", env::consts::EXE_SUFFIX));
+        // 親が孫を待たずに終わる状況そのものが試験の対象なので、wait しない。
+        #[allow(clippy::zombie_processes)]
         let child = Command::new(exe)
             .stdin(if role != "pipe-parent" {
                 Stdio::null()
@@ -320,6 +331,8 @@ fn main() {
             && env::var("HOOK_GIT_UNCERTAIN_OPERATION")
                 .is_ok_and(|operation| args.iter().any(|arg| arg == &operation))
         {
+            // git が終わったあとも孫が残る状況そのものが試験の対象なので、wait しない。
+            #[allow(clippy::zombie_processes)]
             let child = Command::new(
                 env::current_exe()
                     .unwrap()

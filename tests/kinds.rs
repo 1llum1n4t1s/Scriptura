@@ -20,12 +20,19 @@ fn invalid(text: &str) -> String {
 /// 廃止した全体の上限は種類の上限に使わない（種類ごとの値だけが効く。CHANGELOG も同じ）。
 #[test]
 fn retired_global_limits_do_not_change_kind_limits() {
-    let c = ok("schema = 4\n[defaults]\nmax_chars = 10\nmax_bytes = 20\n[kinds.design]\nmax_chars = 3000\n");
-    let resolve = |id: &str| {
-        kinds::resolve_kind(&c, &Document::try_from(id.to_string()).unwrap()).unwrap()
-    };
-    assert_eq!((resolve("design").max_chars, resolve("design").max_bytes), (Some(3000), None));
-    assert_eq!((resolve("readme").max_chars, resolve("readme").max_bytes), (None, None));
+    let c = ok(
+        "schema = 4\n[defaults]\nmax_chars = 10\nmax_bytes = 20\n[kinds.design]\nmax_chars = 3000\n",
+    );
+    let resolve =
+        |id: &str| kinds::resolve_kind(&c, &Document::try_from(id.to_string()).unwrap()).unwrap();
+    assert_eq!(
+        (resolve("design").max_chars, resolve("design").max_bytes),
+        (Some(3000), None)
+    );
+    assert_eq!(
+        (resolve("readme").max_chars, resolve("readme").max_bytes),
+        (None, None)
+    );
     assert_eq!(resolve("changelog").max_chars, None);
 }
 
@@ -168,12 +175,6 @@ fn custom_kind_requirements() {
         }
     }
     assert!(invalid(&text).contains("20"));
-}
-
-#[test]
-fn undefined_custom_in_documents_is_invalid_and_defined_is_ok() {
-    assert!(invalid("[defaults]\ndocuments = [\"architecture\"]\n").contains("architecture"));
-    ok(&custom("docs/ARCHITECTURE.md"));
 }
 
 #[test]
@@ -761,7 +762,7 @@ fn deleted_filter_and_path_classification() {
     assert!(!keeps_deleted(&kinds, "README.md"));
 
     let kinds = resolve(
-        &format!("{ARCH}"),
+        ARCH,
         "\"AGENTS.md\", \"README.md\", \"CHANGELOG.md\", \"architecture\"",
     );
     let id = |p: &str| kind_of_path(&kinds, p).map(|k| k.id().to_string());
@@ -1131,7 +1132,7 @@ fn settings_frame_carries_limits_language_headings_template_and_instructions() {
 #[test]
 fn readme_only_prompt_has_no_other_kind_vocabulary() {
     let root = git_repo("prompt-readme-only");
-    let kinds = resolve(&format!("{ARCH}"), "\"README.md\"");
+    let kinds = resolve(ARCH, "\"README.md\"");
     let scope = Scope {
         readme: vec![root.join("README.md")],
         other: other_scope(&root, &kinds),
@@ -1233,8 +1234,28 @@ fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
     invalid(
         "schema = 2\n[kinds.readme]\nsplit_dir = \"docs/x\"\n[kinds.design]\nsplit_dir = \"docs/x/y\"\n",
     );
-    // 機密パターンに一致する分割先。
-    invalid("schema = 2\n[kinds.readme]\nsplit_dir = \"secrets\"\n");
+    // 機密パターンに一致する分割先。理由は機密パターンのもの（組み込みの対象名とは区別する）。
+    let reason = invalid("schema = 2\n[kinds.readme]\nsplit_dir = \"secrets\"\n");
+    assert!(
+        reason.contains(scriptura::locale::tr("kinds.path_why_sensitive")),
+        "{reason}"
+    );
+    let reason = invalid(&base("README.md"));
+    assert!(
+        reason.contains(scriptura::locale::tr("kinds.path_why_builtin")),
+        "{reason}"
+    );
+    // 長さの上限は 100 文字で、理由もその数を示す（対象パスの 200 ではない）。
+    ok(&base(&format!("docs/{}", "a".repeat(95))));
+    let reason = invalid(&base(&format!("docs/{}", "a".repeat(150))));
+    assert!(
+        reason.contains(scriptura::locale::tr("kinds.split_dir_why_length")),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains(scriptura::locale::tr("kinds.path_why_length")),
+        "{reason}"
+    );
     // 既定の分割先が他の種類の対象と重なるときは、拒否せず分割しない側に倒す。
     let config = ok(
         "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\n[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
@@ -1906,7 +1927,10 @@ fn document_paths_follow_the_case_of_the_existing_file() {
     write(&root, "Docs/Guide.md", "x");
     commit_all(&root);
     assert_eq!(kinds::align_path_case(&root, "readme.md"), "Readme.md");
-    assert_eq!(kinds::align_path_case(&root, "docs/guide.md"), "Docs/Guide.md");
+    assert_eq!(
+        kinds::align_path_case(&root, "docs/guide.md"),
+        "Docs/Guide.md"
+    );
     // ファイルは分割先（フォルダーだけ）の対象にしない。
     assert_eq!(kinds::align_dir_case(&root, "readme.md"), "readme.md");
     assert_eq!(
@@ -1929,8 +1953,8 @@ fn scope_uses_the_existing_case_of_readme() {
     write(&root, "Agents.md", "# 題\n");
     commit_all(&root);
     let kinds = resolve("", "\"AGENTS.md\", \"README.md\"");
-    let scope = scriptura::maintenance::maintenance_scope_for_changed(&root, Vec::new(), &kinds)
-        .unwrap();
+    let scope =
+        scriptura::maintenance::maintenance_scope_for_changed(&root, Vec::new(), &kinds).unwrap();
     let names = |v: &[PathBuf]| {
         v.iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -2319,7 +2343,10 @@ fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() 
     // 設定のあるすべての上限が条件を満たすときだけ。一方が外れれば None。
     let both = readme("max_chars = 100\nmax_bytes = 200\n");
     let room = kinds::merge_back_room(&both, 50, 100).unwrap();
-    assert_eq!((room.percent, room.chars, room.bytes), (50, Some(20), Some(40)));
+    assert_eq!(
+        (room.percent, room.chars, room.bytes),
+        (50, Some(20), Some(40))
+    );
     assert_eq!(kinds::merge_back_room(&both, 50, 101), None);
     assert_eq!(kinds::merge_back_room(&both, 51, 100), None);
     // 上限が 1 つも無い種類は範囲外。
@@ -2393,7 +2420,10 @@ fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_spl
     let frame = merge_back_frame("mb-fits", "", &parent, &[(a, 300), (b, 700)]);
     let merging = line(&frame).unwrap_or_else(|| panic!("{frame}"));
     assert!(
-        merging.contains(&format!("README.md is at {}% of its limit", used * 100 / 1000)),
+        merging.contains(&format!(
+            "README.md is at {}% of its limit",
+            used * 100 / 1000
+        )),
         "{merging}"
     );
     for needle in [
@@ -2507,7 +2537,9 @@ fn emptied_split_files_need_their_links_removed_instead_of_a_split_link() {
         found
             .iter()
             .map(|v| match v {
-                kinds::Violation::StaleMergeLink { path, file, .. } => format!("stale:{path}:{file}"),
+                kinds::Violation::StaleMergeLink { path, file, .. } => {
+                    format!("stale:{path}:{file}")
+                }
                 kinds::Violation::MissingSplitLink { file, .. } => format!("missing:{file}"),
                 kinds::Violation::UnmergedSplitFile { file, .. } => format!("unmerged:{file}"),
                 other => format!("{other:?}"),
