@@ -55,7 +55,8 @@ pub(crate) fn csrf_for(token: &str) -> String {
     handoff::digest(&format!("scriptura-csrf\0{token}"))
 }
 
-fn well_formed(hash: &str) -> bool {
+/// 64 桁の小文字 16 進か（SHA-256 の表記）。
+pub(crate) fn well_formed(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

@@ -5,11 +5,7 @@
 // 新版の常駐は起動時にこのファイルを読み、読んだ時点で必ず削除する（不正・期限切れでも）。期限内でポートが一致する
 // ときだけ、ハッシュを `AppState` の引き継ぎ枠に持つ。ファイルを置けるのは状態フォルダーへ書ける同じ利用者だけで、
 // 置かれた値はハッシュなので、読めても鍵は復元できない。
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,14 +36,6 @@ pub(crate) fn digest(key: &str) -> String {
     let mut h = Sha256::new();
     h.update(key.as_bytes());
     crate::maintenance::hex_lower(&h.finalize())
-}
-
-/// 今の UNIX 秒（時計が取れなければ 0）。
-pub(crate) fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// 引き継ぎのファイルを書く。状態フォルダーが無ければ作らずに失敗する（読み取りや非対応のビルドで状態フォルダーを
@@ -91,11 +79,7 @@ pub(crate) fn take(state_dir: &Path, port: u16, now: u64) -> Option<(String, Dur
     remove(state_dir);
     let record: Record =
         serde_json::from_slice(&read.ok().filter(|b| b.len() <= MAX_BYTES)?).ok()?;
-    let well_formed = record.sha256.len() == 64
-        && record
-            .sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let well_formed = super::sessions::well_formed(&record.sha256);
     let in_window = record.issued_at <= now
         && now < record.expires_at
         && record.expires_at.saturating_sub(record.issued_at) <= TTL.as_secs();

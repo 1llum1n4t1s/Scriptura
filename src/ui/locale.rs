@@ -16,7 +16,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::{AppState, guard::FormData};
+use super::{
+    AppState,
+    guard::{FormData, cookie_values},
+};
 use crate::locale::{self, Language};
 
 /// 言語の明示選択を保存する Cookie の名前の接頭辞。Cookie はポートで分離されないため、ポートを名前に含める
@@ -52,15 +55,9 @@ pub fn cookie_name(port: u16) -> String {
 
 /// 要求ヘッダーから言語を決める純粋関数（テストはこちらを直接呼ぶ）。
 pub fn detect(headers: &HeaderMap, port: u16) -> RequestLanguage {
-    let name = cookie_name(port);
-    let preference = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(n, _)| *n == name)
-        .find_map(|(_, value)| Language::from_tag(value.trim()));
+    let preference = cookie_values(headers, &cookie_name(port))
+        .into_iter()
+        .find_map(|value| Language::from_tag(value.trim()));
     let language = preference
         .or_else(|| accept_language(headers))
         .unwrap_or(Language::English);
@@ -156,6 +153,19 @@ pub async fn localize(State(state): State<AppState>, req: Request, next: Next) -
 /// （選択欄を描いた GET 画面のパスとクエリ）。安全なパスでなければ（別サイトや `//host` を含む）
 /// 概要へ戻す。
 pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
+    choose_preference(&req, "language", cookie_name(state.port()), |tag| {
+        Language::from_tag(tag).map(Language::tag)
+    })
+}
+
+/// 明示選択の保存（言語・テーマ共通）。フォームの `key` が `auto` なら Cookie を消し、`parse` が受け付けた
+/// タグなら 1 年保存し、それ以外（未対応・欠落）は 400。保存後は安全な `back` へ 303 で戻す。
+fn choose_preference(
+    req: &Request,
+    key: &str,
+    name: String,
+    parse: impl FnOnce(&str) -> Option<&'static str>,
+) -> Response {
     let form = req
         .extensions()
         .get::<FormData>()
@@ -166,14 +176,12 @@ pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
         .and_then(safe_back)
         .unwrap_or("/")
         .to_string();
-    let name = cookie_name(state.port());
-    let cookie = match form.get("language") {
+    let cookie = match form.get(key) {
         Some("auto") => format!("{name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
-        Some(tag) => match Language::from_tag(tag) {
-            Some(language) => format!(
-                "{name}={}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict",
-                language.tag()
-            ),
+        Some(tag) => match parse(tag) {
+            Some(tag) => {
+                format!("{name}={tag}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict")
+            }
             None => return StatusCode::BAD_REQUEST.into_response(),
         },
         None => return StatusCode::BAD_REQUEST.into_response(),
@@ -230,45 +238,20 @@ pub(crate) fn scoped_theme<R>(theme: Option<Theme>, f: impl FnOnce() -> R) -> R 
 
 /// 要求ヘッダーの Cookie からテーマの明示選択を読む。
 pub fn detect_theme(headers: &HeaderMap, port: u16) -> Option<Theme> {
-    let name = format!("{THEME_PREFIX}{port}");
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(n, _)| *n == name)
-        .find_map(|(_, value)| Theme::from_tag(value.trim()))
+    cookie_values(headers, &theme_cookie_name(port))
+        .into_iter()
+        .find_map(|value| Theme::from_tag(value.trim()))
+}
+
+/// テーマの Cookie の名前（ポートごと）。
+pub fn theme_cookie_name(port: u16) -> String {
+    format!("{THEME_PREFIX}{port}")
 }
 
 /// `POST /theme`。テーマの明示選択を Cookie に保存して、元の画面へ戻す。`theme` は `light`・`dark`・
 /// `auto`（Cookie を消してブラウザーの設定へ戻す）。戻り先の扱いは `POST /language` と同じ。
 pub async fn choose_theme(State(state): State<AppState>, req: Request) -> Response {
-    let form = req
-        .extensions()
-        .get::<FormData>()
-        .cloned()
-        .unwrap_or_default();
-    let back = form
-        .get("back")
-        .and_then(safe_back)
-        .unwrap_or("/")
-        .to_string();
-    let name = format!("{THEME_PREFIX}{}", state.port());
-    let cookie = match form.get("theme") {
-        Some("auto") => format!("{name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
-        Some(tag) => match Theme::from_tag(tag) {
-            Some(theme) => format!(
-                "{name}={}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict",
-                theme.tag()
-            ),
-            None => return StatusCode::BAD_REQUEST.into_response(),
-        },
-        None => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, back)]).into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
-    response
+    choose_preference(&req, "theme", theme_cookie_name(state.port()), |tag| {
+        Theme::from_tag(tag).map(Theme::tag)
+    })
 }

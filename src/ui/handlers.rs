@@ -195,6 +195,34 @@ fn internal(state: &AppState, back: &str) -> Response {
     )
 }
 
+/// 同期 I/O（設定・状態 DB・ファイルの読み取りなど）を tokio のワーカーから外して実行する（`blocking` と同じ
+/// 言語・CSRF・画面・テーマの引き継ぎ）。panic したときは `internal` の応答を `Err` で返す
+/// （`Response` は大きいので箱に入れる）。
+/// 注意: `html`・`error_page`・`internal` は `f` の中で呼ばない（描画が読む言語の選択
+/// `ui::locale::CURRENT` は `blocking` が引き継がないため、明示の言語選択が「自動」として描かれる）。
+async fn off_thread<T: Send + 'static>(
+    state: &AppState,
+    back: &str,
+    f: impl FnOnce(&AppState) -> T + Send + 'static,
+) -> Result<T, Box<Response>> {
+    let s = state.clone();
+    blocking(move || f(&s))
+        .await
+        .map_err(|_| Box::new(internal(state, back)))
+}
+
+/// 画面（Page 構造体）を `off_thread` の中で組み、描画は呼び出し側（言語が揃った async 側）で行う。
+async fn render_off<T: Template + Send + 'static>(
+    state: &AppState,
+    back: &str,
+    f: impl FnOnce(&AppState) -> T + Send + 'static,
+) -> Response {
+    match off_thread(state, back, f).await {
+        Ok(page) => html(page),
+        Err(response) => *response,
+    }
+}
+
 /// 改行区切りの一覧（空行を除き、前後の空白を除く）。
 fn lines_of(text: Option<&str>) -> Vec<String> {
     text.unwrap_or("")
@@ -612,7 +640,10 @@ fn next_actions(cur: &Current, repos: &[RepoRow], watch_empty: bool) -> Vec<Next
         }
     }
     for r in repos {
-        if r.last.as_ref().is_some_and(|l| l.outcome_class == "status-fail") {
+        if r.last
+            .as_ref()
+            .is_some_and(|l| l.outcome_class == "status-fail")
+        {
             out.push(NextAction {
                 label: crate::t!("ui.next.failed", name = r.name),
                 href: r.href.clone(),
@@ -639,9 +670,9 @@ const OVERVIEW_RUNS: usize = 5;
 
 /// 概要: 警告 → 最近の保守 + リポジトリ一覧。更新・版・設定ファイルは「アプリ」（`/settings/app`）にある。
 pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let s = state.clone();
-    let built = blocking(move || {
-        let cur = current(&s);
+    let msg = q.msg;
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
         let repos = repo_rows(&known_in_range(&cur.config), true);
         let folders = cur.config.watch.folders.len();
         let active_note = if folders > 0 {
@@ -658,8 +689,14 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         let recent_runs = run_views(&cur.config, &crate::runlog::load(None, None, OVERVIEW_RUNS));
         let activity = activity_view(&cur.config);
         let next = next_actions(&cur, &repos, watch_empty);
-        (
-            cur.broken,
+        OverviewPage {
+            layout: layout(
+                s,
+                crate::t!("ui.nav.overview"),
+                "overview",
+                msg.as_deref(),
+                cur.broken,
+            ),
             repos,
             watch_empty,
             warnings,
@@ -667,30 +704,9 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
             recent_runs,
             activity,
             next,
-        )
+        }
     })
-    .await;
-    let Ok((broken, repos, watch_empty, warnings, active_note, recent_runs, activity, next)) =
-        built
-    else {
-        return internal(&state, "/");
-    };
-    html(OverviewPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.nav.overview"),
-            "overview",
-            q.msg.as_deref(),
-            broken,
-        ),
-        repos,
-        watch_empty,
-        warnings,
-        active_note,
-        recent_runs,
-        activity,
-        next,
-    })
+    .await
 }
 
 /// 「実行中」の段階の表示名。知らない段階は汎用の文言にする（記録の文字列は画面に出さない）。
@@ -720,24 +736,22 @@ fn activity_view(config: &Config) -> ActivityView {
     };
     let items = records
         .iter()
-        .map(|a| {
-            ActivityItem {
-                repo_name: views::folder_name(&a.repo_root),
-                repo_root: a.repo_root.clone(),
-                repo_href: known_href(&known, &a.repo_root),
-                origin: match a.origin.as_str() {
-                    "hook" => crate::t!("ui.runs.origin.hook").into(),
-                    "run_now" => crate::t!("ui.runs.origin.run_now").into(),
-                    _ => crate::t!("ui.activity.origin_unknown").into(),
-                },
-                phase: activity_phase_label(&a.phase, a.fixup),
-                started_at: a.started_at,
-                deadline_at: a.deadline_at,
-                elapsed: views::clock(now.saturating_sub(a.started_at)),
-                remaining: views::clock(a.deadline_at.unwrap_or(0).saturating_sub(now)),
-                pid: a.pid,
-                worker_pid: a.worker_pid,
-            }
+        .map(|a| ActivityItem {
+            repo_name: views::folder_name(&a.repo_root),
+            repo_root: a.repo_root.clone(),
+            repo_href: known_href(&known, &a.repo_root),
+            origin: match a.origin.as_str() {
+                "hook" => crate::t!("ui.runs.origin.hook").into(),
+                "run_now" => crate::t!("ui.runs.origin.run_now").into(),
+                _ => crate::t!("ui.activity.origin_unknown").into(),
+            },
+            phase: activity_phase_label(&a.phase, a.fixup),
+            started_at: a.started_at,
+            deadline_at: a.deadline_at,
+            elapsed: views::clock(now.saturating_sub(a.started_at)),
+            remaining: views::clock(a.deadline_at.unwrap_or(0).saturating_sub(now)),
+            pid: a.pid,
+            worker_pid: a.worker_pid,
         })
         .collect();
     let (processes, process_error) = match cached_processes() {
@@ -823,32 +837,27 @@ pub struct ActivityQuery {
 /// 概要の「実行中」パネルの断片。ポーリング用で、無操作の自動終了の時間を延ばさない（guard.rs）。
 pub async fn activity(State(state): State<AppState>, Query(q): Query<ActivityQuery>) -> Response {
     let show_runs = q.runs.as_deref() == Some("1");
-    let s = state.clone();
-    let built = blocking(move || {
-        let cur = current(&s);
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
         let recent_runs = if show_runs {
             run_views(&cur.config, &crate::runlog::load(None, None, OVERVIEW_RUNS))
         } else {
             Vec::new()
         };
-        (activity_view(&cur.config), recent_runs)
+        ActivityFragment {
+            activity: activity_view(&cur.config),
+            show_runs,
+            recent_runs,
+        }
     })
-    .await;
-    let Ok((activity, recent_runs)) = built else {
-        return internal(&state, "/");
-    };
-    html(ActivityFragment {
-        activity,
-        show_runs,
-        recent_runs,
-    })
+    .await
 }
 
 /// 設定 › アプリ: アプリの更新・版と導入の形・設定ファイルの場所と状態。
 pub async fn app_screen(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let s = state.clone();
-    let built = blocking(move || {
-        let cur = current(&s);
+    let msg = q.msg;
+    render_off(&state, "/settings/app", move |s| {
+        let cur = current(s);
         let status = app::status();
         let config_state = match (&cur.broken, cur.missing) {
             (Some(reason), _) => crate::t!("ui.app.config_broken", reason = reason),
@@ -861,50 +870,27 @@ pub async fn app_screen(State(state): State<AppState>, Query(q): Query<Msg>) -> 
             tray_supported: cfg!(any(windows, target_os = "macos")),
             tray_autostart: status["setup"]["trayAutostart"].as_bool().unwrap_or(false),
         };
-        (
-            cur.broken,
-            AppPageData {
-                version: app::VERSION.to_string(),
-                install_label: match status["installForm"].as_str() {
-                    Some("setup") => crate::t!("ui.app.form_setup"),
-                    Some("standalone") => crate::t!("ui.app.installed"),
-                    _ => crate::t!("ui.app.form_other"),
-                },
-                install_hint: status["installForm"].as_str() == Some("other"),
-                config_path: s.store.config_file.display().to_string(),
-                config_state,
-                updates,
+        AppPage {
+            layout: layout(
+                s,
+                crate::t!("ui.title.app"),
+                "app",
+                msg.as_deref(),
+                cur.broken,
+            ),
+            version: app::VERSION.to_string(),
+            install_label: match status["installForm"].as_str() {
+                Some("setup") => crate::t!("ui.app.form_setup"),
+                Some("standalone") => crate::t!("ui.app.installed"),
+                _ => crate::t!("ui.app.form_other"),
             },
-        )
+            install_hint: status["installForm"].as_str() == Some("other"),
+            config_path: s.store.config_file.display().to_string(),
+            config_state,
+            updates,
+        }
     })
-    .await;
-    let Ok((broken, d)) = built else {
-        return internal(&state, "/settings/app");
-    };
-    html(AppPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.title.app"),
-            "app",
-            q.msg.as_deref(),
-            broken,
-        ),
-        version: d.version,
-        install_label: d.install_label,
-        install_hint: d.install_hint,
-        config_path: d.config_path,
-        config_state: d.config_state,
-        updates: d.updates,
-    })
-}
-
-struct AppPageData {
-    version: String,
-    install_label: &'static str,
-    install_hint: bool,
-    config_path: String,
-    config_state: String,
-    updates: UpdatePanel,
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -951,8 +937,13 @@ fn update_reply(
 /// 「更新を確認」。間引きを無視して更新の有無だけを確認する（取得はインストールで行う）。
 pub async fn update_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
     use crate::app_update::PanelCheck;
-    let Ok(outcome) = blocking(crate::app_update::panel_check).await else {
-        return internal(&state, "/settings/app");
+    let outcome = match off_thread(&state, "/settings/app", |_| {
+        crate::app_update::panel_check()
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(response) => return *response,
     };
     let (status, message, latest) = match outcome {
         PanelCheck::Unmanaged => (
@@ -1160,7 +1151,7 @@ pub async fn update_settings(
     let auto = form.checked("auto_update");
     let tray = form.checked("tray_autostart");
     let has_tray = form.get("has_tray") == Some("1") && cfg!(any(windows, target_os = "macos"));
-    let result = blocking(move || {
+    let result = match off_thread(&state, "/settings/app", move |_| {
         if !crate::app_update::is_managed() {
             return Err(crate::t!("ui.updates.unmanaged").to_string());
         }
@@ -1170,16 +1161,19 @@ pub async fn update_settings(
         }
         Ok(())
     })
-    .await;
+    .await
+    {
+        Ok(result) => result,
+        Err(response) => return *response,
+    };
     match result {
-        Ok(Ok(())) => Redirect::to("/settings/app?msg=update_settings#updates").into_response(),
-        Ok(Err(message)) => error_page(
+        Ok(()) => Redirect::to("/settings/app?msg=update_settings#updates").into_response(),
+        Err(message) => error_page(
             &state,
             StatusCode::BAD_REQUEST,
             views::redact(&message),
             "/settings/app#updates",
         ),
-        Err(_) => internal(&state, "/settings/app"),
     }
 }
 
@@ -1189,62 +1183,59 @@ pub async fn update_settings(
 
 /// 状態 DB にある既知のリポジトリの一覧（監視の範囲の編集は `/watch`）。
 pub async fn repos(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let s = state.clone();
-    let Ok((cur, repos)) = blocking(move || {
-        let cur = current(&s);
+    let msg = q.msg;
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
         let repos = repo_rows(&known_in_range(&cur.config), true);
-        (cur, repos)
+        ReposPage {
+            layout: layout(
+                s,
+                crate::t!("ui.nav.repos"),
+                "repos",
+                msg.as_deref(),
+                cur.broken,
+            ),
+            repos,
+        }
     })
     .await
-    else {
-        return internal(&state, "/");
-    };
-    html(ReposPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.nav.repos"),
-            "repos",
-            q.msg.as_deref(),
-            cur.broken.clone(),
-        ),
-        repos,
-    })
 }
 
 /// 監視の範囲: 監視フォルダー・除外・対象ブランチ・Web サイトの指定。
 pub async fn watch(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let s = state.clone();
-    let Ok(cur) = blocking(move || current(&s)).await else {
-        return internal(&state, "/");
-    };
-    let watch = &cur.config.watch;
-    html(WatchPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.nav.watch"),
-            "watch",
-            q.msg.as_deref(),
-            cur.broken.clone(),
-        ),
-        revision: cur.revision.to_string(),
-        folders: watch
-            .folders
-            .iter()
-            .map(|path| WatchFolder {
-                path: path.clone(),
-                missing: !FsPath::new(path).is_dir(),
-            })
-            .collect(),
-        exclude: watch.exclude.clone(),
-        branches: watch.branches.join(", "),
-        effective_branches: watch.effective_branches().join(", "),
-        sites: cur
-            .config
-            .kinds
-            .get(Document::Changelog.id())
-            .and_then(|k| k.changelog.as_ref())
-            .map_or_else(Vec::new, |c| c.sites.clone()),
+    let msg = q.msg;
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
+        let watch = &cur.config.watch;
+        WatchPage {
+            layout: layout(
+                s,
+                crate::t!("ui.nav.watch"),
+                "watch",
+                msg.as_deref(),
+                cur.broken.clone(),
+            ),
+            revision: cur.revision.to_string(),
+            folders: watch
+                .folders
+                .iter()
+                .map(|path| WatchFolder {
+                    path: path.clone(),
+                    missing: !FsPath::new(path).is_dir(),
+                })
+                .collect(),
+            exclude: watch.exclude.clone(),
+            branches: watch.branches.join(", "),
+            effective_branches: watch.effective_branches().join(", "),
+            sites: cur
+                .config
+                .kinds
+                .get(Document::Changelog.id())
+                .and_then(|k| k.changelog.as_ref())
+                .map_or_else(Vec::new, |c| c.sites.clone()),
+        }
     })
+    .await
 }
 
 /// 監視の範囲への操作の種類。
@@ -1308,7 +1299,12 @@ fn preview_watch(
 
 /// 監視の範囲の変更 POST の共通処理。版の照合・変更履歴・保存は他の設定と同じ `apply_change` と ops を通り、
 /// 範囲が広がる操作（フォルダーの追加・除外の解除・ブランチの追加）だけが二段階確認を挟む。
-async fn watch_change(state: AppState, form: FormData, action: &'static str, op: WatchOp) -> Response {
+async fn watch_change(
+    state: AppState,
+    form: FormData,
+    action: &'static str,
+    op: WatchOp,
+) -> Response {
     let from_view = form.get("from") == Some("view");
     let path = if op == WatchOp::Branches {
         String::new()
@@ -1474,10 +1470,10 @@ pub struct ViewQuery {
 
 /// リポジトリの詳細。状態 DB にあるルートで、監視範囲内のときだけ表示する（それ以外は 404）。
 pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuery>) -> Response {
-    let s = state.clone();
-    let raw = q.root.clone().unwrap_or_default();
-    let Ok(built) = blocking(move || {
-        let cur = current(&s);
+    let raw = q.root.unwrap_or_default();
+    let msg = q.msg;
+    let built = match off_thread(&state, "/repos", move |s| {
+        let cur = current(s);
         let known = known_in_range(&cur.config);
         let entry = find_known(&known, &raw)?.clone();
         let row = repo_row(&entry);
@@ -1533,7 +1529,7 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
             ),
             Err(e) => (Vec::new(), views::redact(&e)),
         };
-        let cursors = read::cursors(root)
+        let cursors: Vec<CursorRow> = read::cursors(root)
             .into_iter()
             .map(|c| CursorRow {
                 upstream: c.upstream,
@@ -1559,112 +1555,86 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
             ),
             None => (None, Vec::new()),
         };
-        Some((
-            cur.revision.to_string(),
-            cur.broken.clone(),
-            RepoPageData {
-                // 指定の一覧にあるか（外す操作が設定を変えるか）。効いているかは種類の `site`。
-                site_listed: {
-                    let mut without = cur.config.clone();
-                    ops::apply_site(&mut without, &entry.0, false);
-                    without != cur.config
-                },
-                effective_branches: cur.config.watch.effective_branches().join(", "),
-                excluded_by: if row.excluded {
-                    ops::excluded_by_parent(&cur.config.watch, &entry.0).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-                runs_href: format!(
-                    "/history?{}",
-                    url::form_urlencoded::Serializer::new(String::new())
-                        .append_pair("repo", &entry.0)
-                        .finish()
-                ),
-                recent_runs: run_views_with(
-                    &known,
-                    &crate::runlog::load(Some(&entry.0), None, 5),
-                ),
-                row,
-                kinds,
-                kinds_error,
-                cursors,
-                publication,
-                events,
+        Some(RepoPage {
+            layout: layout(
+                s,
+                crate::t!("ui.title.repo"),
+                "repos",
+                msg.as_deref(),
+                cur.broken.clone(),
+            ),
+            revision: cur.revision.to_string(),
+            // 指定の一覧にあるか（外す操作が設定を変えるか）。効いているかは種類の `site`。
+            site_listed: {
+                let mut without = cur.config.clone();
+                ops::apply_site(&mut without, &entry.0, false);
+                without != cur.config
             },
-        ))
+            effective_branches: cur.config.watch.effective_branches().join(", "),
+            excluded_by: if row.excluded {
+                ops::excluded_by_parent(&cur.config.watch, &entry.0).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            runs_href: format!(
+                "/history?{}",
+                url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("repo", &entry.0)
+                    .finish()
+            ),
+            recent_runs: run_views_with(&known, &crate::runlog::load(Some(&entry.0), None, 5)),
+            internal_open: cursors.iter().any(|c| !c.error.is_empty())
+                || publication
+                    .iter()
+                    .chain(events.iter())
+                    .any(|e| !e.error.is_empty() || !e.warning.is_empty()),
+            repo: row,
+            kinds,
+            kinds_error,
+            cursors,
+            publication,
+            events,
+        })
     })
     .await
-    else {
-        return internal(&state, "/repos");
+    {
+        Ok(built) => built,
+        Err(response) => return *response,
     };
-    let Some((revision, broken, d)) = built else {
-        return error_page(
+    match built {
+        Some(page) => html(page),
+        None => error_page(
             &state,
             StatusCode::NOT_FOUND,
             crate::t!("ui.error.repo_unknown"),
             "/repos",
-        );
-    };
-    html(RepoPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.title.repo"),
-            "repos",
-            q.msg.as_deref(),
-            broken,
         ),
-        revision,
-        repo: d.row,
-        effective_branches: d.effective_branches,
-        excluded_by: d.excluded_by,
-        site_listed: d.site_listed,
-        kinds: d.kinds,
-        kinds_error: d.kinds_error,
-        internal_open: d.cursors.iter().any(|c| !c.error.is_empty())
-            || d.publication
-                .iter()
-                .chain(d.events.iter())
-                .any(|e| !e.error.is_empty() || !e.warning.is_empty()),
-        cursors: d.cursors,
-        publication: d.publication,
-        events: d.events,
-        recent_runs: d.recent_runs,
-        runs_href: d.runs_href,
-    })
-}
-
-struct RepoPageData {
-    recent_runs: Vec<RunView>,
-    effective_branches: String,
-    /// 親フォルダーの除外で対象外になっているときの、その除外のパス（無ければ空）。
-    excluded_by: String,
-    site_listed: bool,
-    runs_href: String,
-    row: RepoRow,
-    kinds: Vec<KindStatus>,
-    kinds_error: String,
-    cursors: Vec<CursorRow>,
-    publication: Option<EventRow>,
-    events: Vec<EventRow>,
+    }
 }
 
 /// フォームの root から、状態 DB にあり監視範囲内のリポジトリを引く（DB のキーと詳細へのリンクを返す）。
 /// 無ければ 404 の応答。フォームの値は照合にだけ使う。
-fn require_repo(state: &AppState, form: &FormData) -> Result<(String, String), Response> {
-    let cur = current(state);
-    let known = known_in_range(&cur.config);
-    form.get("root")
-        .and_then(|raw| find_known(&known, raw))
-        .map(|(root, _)| (root.clone(), view_href(root)))
-        .ok_or_else(|| {
-            error_page(
-                state,
-                StatusCode::NOT_FOUND,
-                crate::t!("ui.error.repo_unknown"),
-                "/repos",
-            )
+async fn require_repo(
+    state: &AppState,
+    form: &FormData,
+) -> Result<(String, String), Box<Response>> {
+    let raw = form.get("root").map(str::to_string);
+    let found = off_thread(state, "/repos", move |s| {
+        let cur = current(s);
+        let known = known_in_range(&cur.config);
+        raw.and_then(|raw| {
+            find_known(&known, &raw).map(|(root, _)| (root.clone(), view_href(root)))
         })
+    })
+    .await?;
+    found.ok_or_else(|| {
+        Box::new(error_page(
+            state,
+            StatusCode::NOT_FOUND,
+            crate::t!("ui.error.repo_unknown"),
+            "/repos",
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,6 +1642,7 @@ fn require_repo(state: &AppState, form: &FormData) -> Result<(String, String), R
 // ---------------------------------------------------------------------------
 
 /// run-now のジョブ 1 件。
+#[derive(Clone)]
 pub struct Job {
     root: String,
     /// 戻り先（リポジトリの詳細）。
@@ -1830,6 +1801,7 @@ fn job_record(job: &Job) -> Option<crate::activity::Activity> {
         .find(|a| a.origin == "run_now" && crate::maintenance::normcase(&a.repo_root) == want)
 }
 
+#[derive(Clone)]
 struct JobResult {
     ok: bool,
     message: String,
@@ -1896,9 +1868,9 @@ pub async fn repo_run_now(
     State(state): State<AppState>,
     Extension(form): Extension<FormData>,
 ) -> Response {
-    let (root, back) = match require_repo(&state, &form) {
+    let (root, back) = match require_repo(&state, &form).await {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(response) => return *response,
     };
     let job_back = back.clone();
     let extra = vec![crate::t!("ui.danger.run_now_push", repo = root)];
@@ -1990,19 +1962,7 @@ pub async fn repo_run_now(
 fn job_snapshot(state: &AppState, id: u64) -> Option<(Job, JobStatus)> {
     let snapshot = {
         let jobs = state.jobs.lock().unwrap_or_else(|p| p.into_inner());
-        jobs.list.get(&id).map(|j| Job {
-            root: j.root.clone(),
-            back: j.back.clone(),
-            started: j.started.clone(),
-            started_at: j.started_at,
-            finished_at: j.finished_at,
-            reached: j.reached,
-            outcome: j.outcome.clone(),
-            result: j.result.as_ref().map(|r| JobResult {
-                ok: r.ok,
-                message: r.message.clone(),
-            }),
-        })
+        jobs.list.get(&id).cloned()
     };
     let mut copy = snapshot?;
     let record = job_record(&copy);
@@ -2041,10 +2001,7 @@ pub async fn job(State(state): State<AppState>, Path(id): Path<u64>) -> Response
 }
 
 /// 実行状況の更新される部分の断片。ポーリング用で、無操作の自動終了の時間を延ばさない（guard.rs）。
-pub async fn job_status_fragment(
-    State(state): State<AppState>,
-    Path(id): Path<u64>,
-) -> Response {
+pub async fn job_status_fragment(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
     let s = state.clone();
     let snapshot = blocking(move || job_snapshot(&s, id)).await.ok().flatten();
     match snapshot {
@@ -2144,35 +2101,39 @@ fn kind_rows(state: &AppState, cur: &Current, open: Option<&str>) -> Vec<KindRow
 
 /// 設定 › 文書。上段は「すべての文書に共通の設定」、下段は種類の一覧（追加・編集のすべてをここで行う）。
 pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
-    let cur = current(&state);
     let kinds_tab = q.tab.as_deref() == Some("kinds");
-    let rows = if kinds_tab {
-        kind_rows(&state, &cur, q.open.as_deref())
-    } else {
-        Vec::new()
-    };
-    html(DocumentsPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.nav.documents"),
-            "documents",
-            q.msg.as_deref(),
-            cur.broken,
-        ),
-        revision: cur.revision.to_string(),
-        documents: document_choices(&cur.config, &cur.config.defaults.documents),
-        languages: document_language_choices(cur.config.defaults.language.as_deref()),
-        ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
-        instructions: cur.config.defaults.instructions.clone(),
-        instructions_max: kinds::INSTRUCTIONS_MAX_CHARS,
-        guidance_max: kinds::GUIDANCE_MAX_CHARS,
-        exclude: cur.config.defaults.exclude.join("\n"),
-        kinds: rows,
-        template_max: kinds::TEMPLATE_MAX_BYTES,
-        kinds_tab,
-        common_url: DOCUMENTS_COMMON_TAB,
-        kinds_url: DOCUMENTS_KINDS_TAB,
+    let (open, msg) = (q.open, q.msg);
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
+        let rows = if kinds_tab {
+            kind_rows(s, &cur, open.as_deref())
+        } else {
+            Vec::new()
+        };
+        DocumentsPage {
+            layout: layout(
+                s,
+                crate::t!("ui.nav.documents"),
+                "documents",
+                msg.as_deref(),
+                cur.broken,
+            ),
+            revision: cur.revision.to_string(),
+            documents: document_choices(&cur.config, &cur.config.defaults.documents),
+            languages: document_language_choices(cur.config.defaults.language.as_deref()),
+            ph_no_limit: crate::t!("ui.kind.ph.no_limit").to_string(),
+            instructions: cur.config.defaults.instructions.clone(),
+            instructions_max: kinds::INSTRUCTIONS_MAX_CHARS,
+            guidance_max: kinds::GUIDANCE_MAX_CHARS,
+            exclude: cur.config.defaults.exclude.join("\n"),
+            kinds: rows,
+            template_max: kinds::TEMPLATE_MAX_BYTES,
+            kinds_tab,
+            common_url: DOCUMENTS_COMMON_TAB,
+            kinds_url: DOCUMENTS_KINDS_TAB,
+        }
     })
+    .await
 }
 
 /// 「すべての文書に共通の設定」（`[defaults]`）の値。自動登録など、ほかの設定は含まない。
@@ -2934,7 +2895,8 @@ fn parse_new_kind_row(form: &FormData, config: &Config) -> Result<Option<KindAdd
         return Ok(None);
     }
     let label = crate::t!("ui.kinds.new_kind");
-    let row_error = |message: String| crate::t!("ui.kinds.row_error", kind = label, message = message);
+    let row_error =
+        |message: String| crate::t!("ui.kinds.row_error", kind = label, message = message);
     let Some(id) = form.text(&format!("{prefix}id")) else {
         // id が空でも、自由入力の欄に入力があれば黙って捨てず断る（初期値のまま送られる欄は見ない）。
         let typed = [
@@ -3061,9 +3023,15 @@ pub async fn kinds_save(
     Extension(form): Extension<FormData>,
 ) -> Response {
     let back = DOCUMENTS_KINDS_TAB;
-    let rows = match parse_kind_rows(&form, &current(&state).config) {
-        Ok(r) => r,
-        Err(e) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
+    let parsed = form.clone();
+    let rows = match off_thread(&state, back, move |s| {
+        parse_kind_rows(&parsed, &current(s).config)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return error_page(&state, StatusCode::BAD_REQUEST, e, back),
+        Err(response) => return *response,
     };
     let created = rows.added.as_ref().map(|a| a.id.clone());
     let preview = rows.clone();
@@ -3197,76 +3165,78 @@ pub async fn template_save(
         return error_page(&state, StatusCode::BAD_REQUEST, e, back);
     }
     let dir = settings_dir(&state.store).join(kinds::TEMPLATES_DIR);
-    match blocking(move || write_template(&dir, &name, &content)).await {
-        Ok(Ok(())) => {
-            Redirect::to(&format!("{back}&msg=template&open={kind}")).into_response()
-        }
+    match off_thread(&state, back, move |_| write_template(&dir, &name, &content)).await {
+        Ok(Ok(())) => Redirect::to(&format!("{back}&msg=template&open={kind}")).into_response(),
         Ok(Err(e)) => error_page(&state, StatusCode::BAD_REQUEST, e, back),
-        Err(_) => internal(&state, back),
+        Err(response) => *response,
     }
 }
 
 pub async fn worker(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let cur = current(&state);
-    let w = &cur.config.worker;
-    // claude_path は存在確認だけ（実行はしない）。
-    let claude_state = if w.claude_path.trim().is_empty() {
-        crate::t!("ui.worker.claude_empty").to_string()
-    } else if FsPath::new(w.claude_path.trim()).is_file() {
-        crate::t!("ui.worker.claude_found").to_string()
-    } else {
-        crate::t!("ui.worker.claude_missing").to_string()
-    };
-    let page = WorkerPage {
-        revision: cur.revision.to_string(),
-        models: models::options(&w.model)
-            .into_iter()
-            .map(|o| {
-                let label = match &o.kind {
-                    models::OptionKind::Alias => crate::t!("ui.worker.opt_alias", id = o.id),
-                    models::OptionKind::Full => o.id.clone(),
-                    models::OptionKind::Fetched(name) if !name.is_empty() => {
-                        format!("{} ({name})", o.id)
-                    }
-                    models::OptionKind::Fetched(_) => o.id.clone(),
-                    models::OptionKind::Unlisted => {
-                        crate::t!("ui.worker.opt_unlisted", value = o.id)
-                    }
-                };
-                Choice::new(o.id.clone(), label, o.id == w.model.trim())
-            })
-            .collect(),
-        efforts: effort_choices(&w.effort),
-        can_refresh: models::has_api_key(),
-        models_note: models_note(),
-        timeout_secs: w.timeout_secs.to_string(),
-        timeout_min: *TIMEOUT_RANGE.start(),
-        timeout_max: *TIMEOUT_RANGE.end(),
-        permission: vec![
-            Choice::new(
-                "restricted",
-                crate::t!("ui.worker.restricted"),
-                w.permission == Permission::Restricted,
+    let msg = q.msg;
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
+        let w = &cur.config.worker;
+        // claude_path は存在確認だけ（実行はしない）。
+        let claude_set = !w.claude_path.trim().is_empty();
+        let claude_found = claude_set && FsPath::new(w.claude_path.trim()).is_file();
+        let claude_state = if !claude_set {
+            crate::t!("ui.worker.claude_empty").to_string()
+        } else if claude_found {
+            crate::t!("ui.worker.claude_found").to_string()
+        } else {
+            crate::t!("ui.worker.claude_missing").to_string()
+        };
+        WorkerPage {
+            revision: cur.revision.to_string(),
+            models: models::options(&w.model)
+                .into_iter()
+                .map(|o| {
+                    let label = match &o.kind {
+                        models::OptionKind::Alias => crate::t!("ui.worker.opt_alias", id = o.id),
+                        models::OptionKind::Full => o.id.clone(),
+                        models::OptionKind::Fetched(name) if !name.is_empty() => {
+                            format!("{} ({name})", o.id)
+                        }
+                        models::OptionKind::Fetched(_) => o.id.clone(),
+                        models::OptionKind::Unlisted => {
+                            crate::t!("ui.worker.opt_unlisted", value = o.id)
+                        }
+                    };
+                    Choice::new(o.id.clone(), label, o.id == w.model.trim())
+                })
+                .collect(),
+            efforts: effort_choices(&w.effort),
+            can_refresh: models::has_api_key(),
+            models_note: models_note(),
+            timeout_secs: w.timeout_secs.to_string(),
+            timeout_min: *TIMEOUT_RANGE.start(),
+            timeout_max: *TIMEOUT_RANGE.end(),
+            permission: vec![
+                Choice::new(
+                    "restricted",
+                    crate::t!("ui.worker.restricted"),
+                    w.permission == Permission::Restricted,
+                ),
+                Choice::new(
+                    "bypass",
+                    crate::t!("ui.worker.bypass"),
+                    w.permission == Permission::Bypass,
+                ),
+            ],
+            claude_path: w.claude_path.clone(),
+            claude_problem: claude_set && !claude_found,
+            claude_state,
+            layout: layout(
+                s,
+                crate::t!("ui.title.worker"),
+                "worker",
+                msg.as_deref(),
+                cur.broken,
             ),
-            Choice::new(
-                "bypass",
-                crate::t!("ui.worker.bypass"),
-                w.permission == Permission::Bypass,
-            ),
-        ],
-        claude_path: w.claude_path.clone(),
-        claude_problem: !w.claude_path.trim().is_empty()
-            && !FsPath::new(w.claude_path.trim()).is_file(),
-        claude_state,
-        layout: layout(
-            &state,
-            crate::t!("ui.title.worker"),
-            "worker",
-            q.msg.as_deref(),
-            cur.broken,
-        ),
-    };
-    html(page)
+        }
+    })
+    .await
 }
 
 /// effort の選択肢（固定表 + 保存済みで表に無い値は「一覧にない値」として残す）。
@@ -3301,9 +3271,9 @@ fn models_note() -> String {
 
 /// モデル一覧の更新（明示の操作のときだけ通信する。結果は固定の文言で返す）。
 pub async fn worker_models_refresh(State(state): State<AppState>) -> Response {
-    let outcome = match blocking(models::refresh).await {
+    let outcome = match off_thread(&state, "/settings/worker", |_| models::refresh()).await {
         Ok(r) => r,
-        Err(_) => return internal(&state, "/settings/worker"),
+        Err(response) => return *response,
     };
     let code = match outcome {
         Ok(_) => "models_updated",
@@ -3320,7 +3290,10 @@ pub async fn worker_save(
 ) -> Response {
     let back = "/settings/worker";
     // 保存済みの値（壊れた設定・未設定なら空）。一覧に無くても、今の値のままなら保存を拒否しない。
-    let saved = current(&state).config.worker;
+    let saved = match off_thread(&state, back, |s| current(s).config.worker).await {
+        Ok(saved) => saved,
+        Err(response) => return *response,
+    };
     let parsed = (|| -> Result<config::Worker, String> {
         let model = form.text("model").unwrap_or_default();
         if !models::is_allowed(&model, &saved.model) {
@@ -3400,8 +3373,14 @@ fn document_language_choices(current: Option<&str>) -> Vec<Choice> {
 // ---------------------------------------------------------------------------
 
 pub async fn doctor(State(state): State<AppState>) -> Response {
-    let Ok(result) = blocking(|| doctor::run(false)).await else {
-        return internal(&state, "/");
+    let (result, broken) = match off_thread(&state, "/", |s| {
+        let result = doctor::run(false);
+        (result, current(s).broken)
+    })
+    .await
+    {
+        Ok(read) => read,
+        Err(response) => return *response,
     };
     let mut rows: Vec<DoctorRow> = result["items"]
         .as_array()
@@ -3436,15 +3415,8 @@ pub async fn doctor(State(state): State<AppState>) -> Response {
     let (problems, passed): (Vec<DoctorRow>, Vec<DoctorRow>) = rows
         .into_iter()
         .partition(|r| matches!(r.status.as_str(), "fail" | "warn"));
-    let cur = current(&state);
     html(DoctorPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.nav.doctor"),
-            "doctor",
-            None,
-            cur.broken,
-        ),
+        layout: layout(&state, crate::t!("ui.nav.doctor"), "doctor", None, broken),
         ok,
         overall,
         problems,
@@ -3573,88 +3545,92 @@ pub async fn runs(State(state): State<AppState>, Query(q): Query<RunsQuery>) -> 
         Some("1") => true,
         Some(_) => return invalid(),
     };
-    let s = state.clone();
-    let Ok(built) =
-        blocking(move || {
-            let cur = current(&s);
-            let known = known_in_range(&cur.config);
-            // 既知でない・範囲外のルートは 400（絞り込まない全件を出さない）。
-            let selected = match repo_filter.as_deref() {
-                None => None,
-                Some(raw) => Some(find_known(&known, raw)?.0.clone()),
-            };
-            let page =
-                crate::runlog::load_filtered(selected.as_deref(), before, RUNS_PAGE_SIZE, attention);
-            let repos = std::iter::once(Choice::new(
-                "",
-                crate::t!("ui.runs.all_repos"),
-                selected.is_none(),
-            ))
-            .chain(known.iter().map(|(root, _)| {
-                Choice::new(root.clone(), root.clone(), selected.as_ref() == Some(root))
-            }))
-            .collect();
-            let next_href = page.next_before.map(|id| {
-                let mut query = url::form_urlencoded::Serializer::new(String::new());
-                if let Some(root) = &selected {
-                    query.append_pair("repo", root);
-                }
-                if attention {
-                    query.append_pair("attention", "1");
-                }
-                query.append_pair("before", &id.to_string());
-                format!("/history?{}", query.finish())
-            });
-            Some((
+    let built = match off_thread(&state, "/", move |s| {
+        let cur = current(s);
+        let known = known_in_range(&cur.config);
+        // 既知でない・範囲外のルートは 400（絞り込まない全件を出さない）。
+        let selected = match repo_filter.as_deref() {
+            None => None,
+            Some(raw) => Some(find_known(&known, raw)?.0.clone()),
+        };
+        let page =
+            crate::runlog::load_filtered(selected.as_deref(), before, RUNS_PAGE_SIZE, attention);
+        let repos = std::iter::once(Choice::new(
+            "",
+            crate::t!("ui.runs.all_repos"),
+            selected.is_none(),
+        ))
+        .chain(known.iter().map(|(root, _)| {
+            Choice::new(root.clone(), root.clone(), selected.as_ref() == Some(root))
+        }))
+        .collect();
+        let next_href = page.next_before.map(|id| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(root) = &selected {
+                query.append_pair("repo", root);
+            }
+            if attention {
+                query.append_pair("attention", "1");
+            }
+            query.append_pair("before", &id.to_string());
+            format!("/history?{}", query.finish())
+        });
+        Some(RunsPage {
+            layout: layout(
+                s,
+                crate::t!("ui.title.runs"),
+                "history",
+                None,
                 cur.broken.clone(),
-                run_views_with(&known, &page),
-                repos,
-                next_href,
-            ))
+            ),
+            rows: run_views_with(&known, &page),
+            repos,
+            attention,
+            next_href,
         })
-        .await
-    else {
-        return internal(&state, "/");
-    };
-    let Some((broken, rows, repos, next_href)) = built else {
-        return invalid();
-    };
-    html(RunsPage {
-        layout: layout(&state, crate::t!("ui.title.runs"), "history", None, broken),
-        rows,
-        repos,
-        attention,
-        next_href,
     })
+    .await
+    {
+        Ok(built) => built,
+        Err(response) => return *response,
+    };
+    match built {
+        Some(page) => html(page),
+        None => invalid(),
+    }
 }
 
 pub async fn history(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
-    let cur = current(&state);
-    let (rows, error) = match ops::history(&state.store) {
-        Ok(list) => (
-            list.into_iter()
-                .map(|e| HistoryRow {
-                    id: e.id,
-                    saved_at: e.saved_at,
-                    revision: e.revision_prefix,
-                    size: e.size,
-                })
-                .collect(),
-            String::new(),
-        ),
-        Err(e) => (Vec::new(), e.to_string()),
-    };
-    html(HistoryPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.title.history"),
-            "settings_history",
-            q.msg.as_deref(),
-            cur.broken,
-        ),
-        rows,
-        error,
+    let msg = q.msg;
+    render_off(&state, "/", move |s| {
+        let cur = current(s);
+        let (rows, error) = match ops::history(&s.store) {
+            Ok(list) => (
+                list.into_iter()
+                    .map(|e| HistoryRow {
+                        id: e.id,
+                        saved_at: e.saved_at,
+                        revision: e.revision_prefix,
+                        size: e.size,
+                    })
+                    .collect(),
+                String::new(),
+            ),
+            Err(e) => (Vec::new(), e.to_string()),
+        };
+        HistoryPage {
+            layout: layout(
+                s,
+                crate::t!("ui.title.history"),
+                "settings_history",
+                msg.as_deref(),
+                cur.broken,
+            ),
+            rows,
+            error,
+        }
     })
+    .await
 }
 
 pub async fn history_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -3666,61 +3642,67 @@ pub async fn history_detail(State(state): State<AppState>, Path(id): Path<String
             "/settings/history",
         );
     }
-    let (bytes, loaded) = match ops::read_history(&state.store, &id) {
-        Ok(x) => x,
-        Err(_) => {
-            return error_page(
-                &state,
-                StatusCode::NOT_FOUND,
-                crate::t!("ui.error.history_missing"),
-                "/settings/history",
-            );
-        }
-    };
-    let cur = current(&state);
-    // 設定ファイルには資格情報入りの remote URL も書けるので、表示する内容・差分は伏せてから出す。
-    // 伏せた後の文字列同士で差分を取る（伏せた部分だけの違いは差分に出ない）。
-    let content = views::redact(&String::from_utf8_lossy(&bytes));
-    let now = std::fs::read(&state.store.config_file)
-        .map(|b| views::redact(&String::from_utf8_lossy(&b)))
-        .unwrap_or_default();
-    let diff = confirm::line_diff(&now, &content)
-        .into_iter()
-        .map(|(mark, text)| DiffLine {
-            class: match mark {
-                '-' => "del",
-                '+' => "add",
-                _ => "same",
-            },
-            text: format!("{mark} {text}"),
-        })
-        .collect();
-    let (state_text, restorable) = match &loaded {
-        Loaded::Ok(_) => (crate::t!("ui.history.readable").to_string(), true),
-        Loaded::Invalid(r) => (
-            crate::t!(
-                "ui.history.unreadable",
-                reason = views::redact(&first_line(r))
+    let page = match off_thread(&state, "/settings/history", move |s| {
+        let (bytes, loaded) = ops::read_history(&s.store, &id).ok()?;
+        let cur = current(s);
+        // 設定ファイルには資格情報入りの remote URL も書けるので、表示する内容・差分は伏せてから出す。
+        // 伏せた後の文字列同士で差分を取る（伏せた部分だけの違いは差分に出ない）。
+        let content = views::redact(&String::from_utf8_lossy(&bytes));
+        let now = std::fs::read(&s.store.config_file)
+            .map(|b| views::redact(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
+        let diff = confirm::line_diff(&now, &content)
+            .into_iter()
+            .map(|(mark, text)| DiffLine {
+                class: match mark {
+                    '-' => "del",
+                    '+' => "add",
+                    _ => "same",
+                },
+                text: format!("{mark} {text}"),
+            })
+            .collect();
+        let (state_text, restorable) = match &loaded {
+            Loaded::Ok(_) => (crate::t!("ui.history.readable").to_string(), true),
+            Loaded::Invalid(r) => (
+                crate::t!(
+                    "ui.history.unreadable",
+                    reason = views::redact(&first_line(r))
+                ),
+                false,
             ),
-            false,
-        ),
-        Loaded::Missing => (crate::t!("ui.history.empty").to_string(), false),
-    };
-    html(HistoryEntryPage {
-        layout: layout(
-            &state,
-            crate::t!("ui.title.history_entry"),
-            "settings_history",
-            None,
-            cur.broken,
-        ),
-        revision: cur.revision.to_string(),
-        id,
-        state: state_text,
-        restorable,
-        content,
-        diff,
+            Loaded::Missing => (crate::t!("ui.history.empty").to_string(), false),
+        };
+        Some(HistoryEntryPage {
+            layout: layout(
+                s,
+                crate::t!("ui.title.history_entry"),
+                "settings_history",
+                None,
+                cur.broken,
+            ),
+            revision: cur.revision.to_string(),
+            id,
+            state: state_text,
+            restorable,
+            content,
+            diff,
+        })
     })
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
+    match page {
+        Some(page) => html(page),
+        None => error_page(
+            &state,
+            StatusCode::NOT_FOUND,
+            crate::t!("ui.error.history_missing"),
+            "/settings/history",
+        ),
+    }
 }
 
 /// 変更履歴の版へ戻す。復元後の設定が危険な変更を含めば二段階確認。
@@ -3738,7 +3720,16 @@ pub async fn history_restore(
         );
     }
     let back = format!("/settings/history/{id}");
-    let restored = match ops::read_history(&state.store, &id) {
+    let read_id = id.clone();
+    let read = match off_thread(&state, &back, move |s| {
+        ops::read_history(&s.store, &read_id)
+    })
+    .await
+    {
+        Ok(read) => read,
+        Err(response) => return *response,
+    };
+    let restored = match read {
         Ok((_, Loaded::Ok(c))) => c,
         Ok(_) => {
             return error_page(

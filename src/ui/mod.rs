@@ -336,7 +336,7 @@ impl AppState {
             &self.store.state_dir,
             &key,
             self.port(),
-            handoff::now_unix(),
+            crate::app_update::now_unix(),
         )
         .is_ok()
         .then_some(key)
@@ -378,7 +378,11 @@ impl AppState {
         if !self.is_resident() {
             return;
         }
-        let taken = handoff::take(&self.store.state_dir, self.port(), handoff::now_unix());
+        let taken = handoff::take(
+            &self.store.state_dir,
+            self.port(),
+            crate::app_update::now_unix(),
+        );
         *self.handoff.lock().unwrap_or_else(|p| p.into_inner()) =
             taken.map(|(sha256, remaining)| Handoff {
                 sha256,
@@ -455,7 +459,10 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/watch/add", post(handlers::repos_watch_add))
         .route("/repos/watch/remove", post(handlers::repos_watch_remove))
         .route("/repos/exclude/add", post(handlers::repos_exclude_add))
-        .route("/repos/exclude/remove", post(handlers::repos_exclude_remove))
+        .route(
+            "/repos/exclude/remove",
+            post(handlers::repos_exclude_remove),
+        )
         .route("/repos/branches", post(handlers::repos_branches))
         .route("/repos/site/add", post(handlers::repos_site_add))
         .route("/repos/site/remove", post(handlers::repos_site_remove))

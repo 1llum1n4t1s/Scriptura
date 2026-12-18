@@ -188,21 +188,15 @@
       return true;
     };
     const load = async withRuns => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10000);
-      try {
-        const response = await fetch(withRuns ? "/activity?runs=1" : "/activity", {
-          cache: "no-store",
-          credentials: "same-origin",
-          headers: { "Accept": "text/html" },
-          signal: controller.signal,
-        });
-        if (response.status === 401) { const error = new Error("401"); error.unauthorized = true; throw error; }
-        if (!response.ok) throw new Error(String(response.status));
-        return new DOMParser().parseFromString(await response.text(), "text/html");
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await fetch(withRuns ? "/activity?runs=1" : "/activity", {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { "Accept": "text/html" },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (response.status === 401) { const error = new Error("401"); error.unauthorized = true; throw error; }
+      if (!response.ok) throw new Error(String(response.status));
+      return new DOMParser().parseFromString(await response.text(), "text/html");
     };
     // 画面の入力が、読み込み時の値から変わっているフォームがあるか（再読み込みで入力を失わないための判定）。
     const formsChanged = () => {
@@ -296,14 +290,12 @@
     const poll = async () => {
       if (inflight || document.hidden) return;
       inflight = true;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 10000);
       try {
         const response = await fetch(`/jobs/${encodeURIComponent(panel.dataset.job)}/status`, {
           cache: "no-store",
           credentials: "same-origin",
           headers: { "Accept": "text/html" },
-          signal: controller.signal,
+          signal: AbortSignal.timeout(10000),
         });
         // ジョブが無くなった（再起動・履歴からの追い出し）。取得を止め、画面を読み直して「見つからない」を出す。
         if (response.status === 404) { stop(); location.reload(); return; }
@@ -317,7 +309,6 @@
         if (error && error.unauthorized) wasUnauthorized = true;
         showNote(error && error.unauthorized ? text("expired") : text("stale"));
       } finally {
-        clearTimeout(timeout);
         inflight = false;
       }
     };
@@ -344,24 +335,18 @@
     };
     // フォームを fetch で送って JSON を受ける。JSON でない応答（保護の拒否ページなど）は失敗として扱う。
     const post = async (form, timeoutMs) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const response = await fetch(form.action, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams(new FormData(form)),
-          signal: controller.signal,
-        });
-        // 認証済みの応答が返すプロセスの識別子（再起動の検知の基準。インストールの応答の値を使う）。
-        instance = response.headers.get("x-scriptura-instance") || instance;
-        const type = response.headers.get("content-type") || "";
-        if (!response.ok || !type.includes("application/json")) throw new Error(String(response.status));
-        return await response.json();
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await fetch(form.action, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(new FormData(form)),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      // 認証済みの応答が返すプロセスの識別子（再起動の検知の基準。インストールの応答の値を使う）。
+      instance = response.headers.get("x-scriptura-instance") || instance;
+      const type = response.headers.get("content-type") || "";
+      if (!response.ok || !type.includes("application/json")) throw new Error(String(response.status));
+      return await response.json();
     };
     // 更新を適用して再起動すると、常駐のログインが保存されていても（Cookie は 401 にならない）新しいプロセスになる。
     // 再起動の検知は、次のどれか: 401（保存されないログイン）、サーバーが一度つながらなくなった後に 200 で応答した、

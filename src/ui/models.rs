@@ -12,7 +12,7 @@
 // 書かない（プロセス内のキャッシュだけ）。
 use std::{
     sync::{
-        Mutex, OnceLock,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -67,12 +67,8 @@ pub enum RefreshError {
     Parse,
 }
 
-static CACHE: OnceLock<Mutex<Option<Vec<Fetched>>>> = OnceLock::new();
+static CACHE: Mutex<Option<Vec<Fetched>>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
-
-fn cache() -> &'static Mutex<Option<Vec<Fetched>>> {
-    CACHE.get_or_init(|| Mutex::new(None))
-}
 
 /// 環境変数 `ANTHROPIC_API_KEY` に値があるか（値そのものは返さない・出さない）。
 pub fn has_api_key() -> bool {
@@ -88,7 +84,7 @@ fn api_key() -> Option<String> {
 
 /// 取得済みの一覧（無ければ空）。
 pub fn cached() -> Vec<Fetched> {
-    cache()
+    CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -97,7 +93,7 @@ pub fn cached() -> Vec<Fetched> {
 
 /// 取得済みの一覧があるか（画面の注記用）。
 pub fn cached_len() -> Option<usize> {
-    cache()
+    CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -143,7 +139,7 @@ pub fn refresh() -> Result<usize, RefreshError> {
     let _busy = Busy::acquire().ok_or(RefreshError::Busy)?;
     let models = fetch(&endpoint(), &key)?;
     let n = models.len();
-    *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(models);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(models);
     Ok(n)
 }
 
@@ -191,7 +187,7 @@ pub fn set_endpoint_for_tests(url: Option<String>) {
 /// テスト用: 取得済みの一覧を破棄する。
 #[cfg(feature = "test-support")]
 pub fn reset_cache_for_tests() {
-    *cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn fetch(url: &str, key: &str) -> Result<Vec<Fetched>, RefreshError> {
@@ -261,7 +257,7 @@ pub fn parse_top(body: &str) -> Result<Vec<Fetched>, RefreshError> {
         ));
     }
     // 作成日時の新しい順（同時刻は応答の順を保つ安定ソート）。
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows.into_iter().take(TOP).map(|(_, f)| f).collect())
 }
 
@@ -342,7 +338,7 @@ mod tests {
     #[test]
     fn options_are_fixed_then_fetched_then_the_unlisted_current_value() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *cache().lock().unwrap() = None;
+        *CACHE.lock().unwrap() = None;
         let ids: Vec<String> = options("claude-sonnet-5-5")
             .into_iter()
             .map(|o| o.id)
@@ -355,7 +351,7 @@ mod tests {
         assert!(is_allowed("my-model", "my-model"));
         assert!(!is_allowed("my-modell", "my-model"));
         assert!(!is_allowed("", ""));
-        *cache().lock().unwrap() = Some(vec![Fetched {
+        *CACHE.lock().unwrap() = Some(vec![Fetched {
             id: "claude-new-1".into(),
             name: "New".into(),
         }]);
@@ -364,7 +360,7 @@ mod tests {
             options("sonnet").last().unwrap().kind,
             OptionKind::Fetched("New".into())
         );
-        *cache().lock().unwrap() = None;
+        *CACHE.lock().unwrap() = None;
     }
 
     /// 1 回だけ応答するローカルのスタブ（実在の API には繋がない）。受け取った要求の先頭部分を返す。
