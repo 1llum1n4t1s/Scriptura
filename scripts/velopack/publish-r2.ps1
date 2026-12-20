@@ -13,6 +13,9 @@
 #   同じ名前が既にあれば内容のハッシュを照合し、一致しなければ失敗する。
 # - 固定名（<packId>-<channel>-Setup.exe・-Setup.pkg・<channel>.AppImage、releases.<channel>.json、assets.<channel>.json、RELEASES*）は最新を指すため
 #   置き換える。クライアントから未配信の nupkg が見える時間を作らないよう、manifest は最後に置く。
+# - 配信が全て成功した後、R2Prune.ps1 が最新 2 版（現行版と直前の 1 版）より古い版付き成果物を消す（無料枠の保存量の維持）。
+#   固定名と、いずれかの manifest が参照するファイルは消さない。manifest を読めない・形式が不正・参照先が欠けるときは
+#   何も消さず、清掃の失敗は警告に留める（配信は成功済み）。
 # - Setup は GitHub Release に添付しない（配布の正本は R2 のみ）。
 # - 認証: CI（Environment r2-release）は R2_RELEASE_ACCESS_KEY_ID / R2_RELEASE_SECRET_ACCESS_KEY と
 #   CLOUDFLARE_ACCOUNT_ID（既存の publisher と同じ権限境界）。手元は CLOUDFLARE_API_TOKEN、
@@ -100,3 +103,23 @@ foreach ($file in $ordered) {
 # 固定名のオブジェクトは Cache-Control: no-cache, must-revalidate で置いているため、キャッシュの破棄は行わない
 # （必要なら、Cloudflare のダッシュボードで該当 URL を手動で破棄する）。
 Write-Host "Published to $BaseUrl/"
+
+# 旧版清掃（R2 の無料枠の保存量を超えないため）。配信が全て成功した後だけ、最新 2 版より古い版付き成果物を消す。
+# 失敗しても配信は成功済みなので警告に留める（manifest を読めない・形式が不正なときは何も消さない）。
+try {
+    . (Join-Path $PSScriptRoot 'R2Prune.ps1')
+    $localManifest = Get-Content -LiteralPath (Join-Path $packagesRoot.FullName "releases.$Channel.json") -Raw
+    $pruneArguments = @{
+        AccountId = $AccountId; Bucket = $Bucket; PackId = $PackId; Channel = $Channel
+        PublishedFileNames = [string[]](Get-R2ManifestReferences -Name "releases.$Channel.json" -Text $localManifest)
+    }
+    if ($accessKey -and $secretKey) {
+        $pruneArguments.AccessKeyId = $accessKey
+        $pruneArguments.SecretAccessKey = $secretKey
+    } else {
+        $pruneArguments.ApiToken = $apiToken
+    }
+    Invoke-R2Prune @pruneArguments
+} catch {
+    Write-Host "::warning::Old-version cleanup was skipped: $($_.Exception.Message)"
+}
