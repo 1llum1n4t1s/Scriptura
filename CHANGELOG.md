@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.4] - 2026-12-22
+
+### Changed
+
+- 保守に使う既定のモデルを Claude Sonnet 5.5 から Claude Sonnet 5.6 に変更した（設定でモデルを指定している場合はそのまま）。
+- 選べるモデルの Claude Opus 5.5 / Sonnet 5.5 を Claude Opus 5.6 / Sonnet 5.6 に置き換えた。
+
 ## [1.3.3] - 2026-12-19
 
 ### Changed
