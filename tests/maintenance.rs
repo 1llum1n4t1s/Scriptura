@@ -1548,7 +1548,7 @@ fn worker_nochange_and_argument_contract() {
     let args = p["args"].as_array().unwrap();
     for arg in [
         "-p",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "--effort",
         "medium",
         "--dangerously-skip-permissions",

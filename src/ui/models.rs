@@ -339,7 +339,7 @@ mod tests {
     fn options_are_fixed_then_fetched_then_the_unlisted_current_value() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *CACHE.lock().unwrap() = None;
-        let ids: Vec<String> = options("claude-sonnet-5-5")
+        let ids: Vec<String> = options("claude-sonnet-5-6")
             .into_iter()
             .map(|o| o.id)
             .collect();

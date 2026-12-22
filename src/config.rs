@@ -337,8 +337,8 @@ pub const MODEL_ALIASES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 
 /// 完全名の既定の版（固定の一覧の後半）。
 pub const MODEL_DEFAULTS: [&str; 4] = [
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
     "claude-fable-5-2",
 ];
@@ -359,7 +359,7 @@ impl Default for Worker {
         Self {
             // 保守は小さな修正が中心でバックグラウンド実行のため、
             // 精度と使用量の釣り合いから Sonnet の medium を既定にする。
-            model: "claude-sonnet-5-5".into(),
+            model: "claude-sonnet-5-6".into(),
             effort: "medium".into(),
             timeout_secs: 1200,
             permission: Permission::Restricted,

@@ -2,7 +2,7 @@
 
 # Scriptura
 
-Scriptura mantiene en segundo plano `AGENTS.md` / `DESIGN.md` / `README.md` (y, de forma opcional, `CHANGELOG.md` (salvo en los repositorios que marque como sitios web) y documentos personalizados definidos por el usuario) después de hacer push a sus propios repositorios. Se inicia desde hooks de Claude Code (justo después de un `git push` ejecutado con la herramienta Bash o PowerShell y al iniciar una sesión, para recuperar lo que se haya pasado por alto), y su worker de mantenimiento es la CLI de Claude Code (por defecto `claude -p --model claude-sonnet-5-5 --effort medium`).
+Scriptura mantiene en segundo plano `AGENTS.md` / `DESIGN.md` / `README.md` (y, de forma opcional, `CHANGELOG.md` (salvo en los repositorios que marque como sitios web) y documentos personalizados definidos por el usuario) después de hacer push a sus propios repositorios. Se inicia desde hooks de Claude Code (justo después de un `git push` ejecutado con la herramienta Bash o PowerShell y al iniciar una sesión, para recuperar lo que se haya pasado por alto), y su worker de mantenimiento es la CLI de Claude Code (por defecto `claude -p --model claude-sonnet-5-6 --effort medium`).
 
 - **Seguro por defecto.** No se ejecuta nada hasta que indique una carpeta vigilada con `scriptura watch add --path <carpeta>` (o en la interfaz de administración); solo se procesan los push a repositorios situados dentro de esas carpetas. No hay paso de revisión: tras cada push el worker actualiza los documentos de destino y Scriptura hace commit y push automáticamente, y una comprobación posterior al mantenimiento se niega a hacer commit de cualquier cosa que no sean los documentos de destino. El registro de repositorios (`enable` / `disable`), el registro de consentimiento y el antiguo modo `propose` (propuestas de actualización) se han eliminado; consulte «Migración de la configuración antigua».
 - La configuración se lee únicamente de un único archivo bajo el directorio personal del usuario (`config.toml`) y de la carpeta `templates/` contigua. Nunca se lee una activación o configuración procedente de archivos dentro de un repositorio (de modo que el simple hecho de clonar un repositorio ajeno nunca pueda iniciar un comportamiento automático).
@@ -95,7 +95,7 @@ documents = ["AGENTS.md", "DESIGN.md", "README.md"]
 exclude = ["private/**"]                        # SE AÑADE a los patrones sensibles predeterminados (no se permiten patrones que contengan `)`, espacios en blanco o caracteres de control)
 
 [worker]
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 effort = "medium"
 timeout_secs = 1200                             # 60..=1500 (más corto que los 1800 segundos del hook)
 permission = "restricted"                       # restricted / bypass

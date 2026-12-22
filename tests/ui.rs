@@ -653,7 +653,7 @@ async fn posts_require_csrf_and_same_origin() {
     let rev = fx.revision();
     let pairs = [
         ("revision", rev.as_str()),
-        ("model", "claude-sonnet-5-5"),
+        ("model", "claude-sonnet-5-6"),
         ("effort", "high"),
         ("timeout_secs", "1200"),
         ("permission", "restricted"),
@@ -2974,7 +2974,7 @@ async fn secrets_never_appear_in_pages() {
     let r = fx
         .post(
             "/settings/worker",
-            &worker_pairs(&rev, "claude-opus-5-5", "restricted"),
+            &worker_pairs(&rev, "claude-opus-5-6", "restricted"),
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
@@ -4019,14 +4019,14 @@ async fn worker_model_and_effort_are_selects_with_server_side_checks() {
             "sonnet",
             "haiku",
             "fable",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-haiku-5-5",
             "claude-fable-5-2"
         ]
     );
     assert_eq!(models.iter().filter(|(_, s)| *s).count(), 1);
-    assert!(models.iter().any(|(v, s)| v == "claude-sonnet-5-5" && *s));
+    assert!(models.iter().any(|(v, s)| v == "claude-sonnet-5-6" && *s));
     let efforts = option_values(&page.body, "effort");
     let ids: Vec<&str> = efforts.iter().map(|(v, _)| v.as_str()).collect();
     assert_eq!(ids, ["low", "medium", "high", "xhigh", "max"]);
@@ -4041,7 +4041,7 @@ async fn worker_model_and_effort_are_selects_with_server_side_checks() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(r.body.contains("モデルは一覧から選んでください"));
-    let mut pairs = worker_pairs(&rev, "claude-sonnet-5-5", "restricted");
+    let mut pairs = worker_pairs(&rev, "claude-sonnet-5-6", "restricted");
     pairs.iter_mut().for_each(|(k, v)| {
         if *k == "effort" {
             *v = "hgih";
