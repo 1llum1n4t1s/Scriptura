@@ -191,6 +191,9 @@ fn main() {
             );
             run(&["update-ref", "refs/remotes/origin/main", &tracking], None);
         }
+        if let Ok(text) = env::var("HOOK_STUB_STDOUT") {
+            println!("{text}");
+        }
         std::process::exit(
             env::var("HOOK_STUB_EXIT")
                 .ok()

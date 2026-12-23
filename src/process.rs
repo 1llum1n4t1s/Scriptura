@@ -23,6 +23,28 @@ pub fn command(program: &str) -> Command {
     }
     cmd
 }
+/// pipe を EOF まで読む。`limit` があれば末尾のそのバイト数だけを残す（pipe が無ければ空）。
+fn read_tail(pipe: Option<impl Read>, limit: Option<usize>) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return Ok(kept);
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(kept),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        kept.extend_from_slice(&buffer[..n]);
+        if let Some(limit) = limit
+            && kept.len() > limit
+        {
+            kept.drain(..kept.len() - limit);
+        }
+    }
+}
 // stdin/stdout/stderr と直接子の終了へ同じ期限を適用する。
 pub fn capture(
     mut cmd: Command,
@@ -35,11 +57,7 @@ pub fn capture(
     } else {
         Stdio::null()
     })
-    .stdout(if managed {
-        Stdio::null()
-    } else {
-        Stdio::piped()
-    })
+    .stdout(Stdio::piped())
     .stderr(if managed {
         Stdio::piped()
     } else {
@@ -70,35 +88,14 @@ pub fn capture(
     let diagnostic = child.stderr.take();
     let (tx, rx) = mpsc::channel();
     let out_tx = tx.clone();
+    // worker（managed）の出力は失敗の分類にだけ使うので、末尾だけを持つ。
+    let limit = managed.then_some(8192);
     let reader = thread::spawn(move || {
-        let mut v = Vec::new();
-        let result = if let Some(mut out) = out {
-            out.read_to_end(&mut v).map(|_| v)
-        } else {
-            Ok(v)
-        };
-        let _ = out_tx.send((0, result));
+        let _ = out_tx.send((0, read_tail(out, limit)));
     });
     let err_tx = tx.clone();
     let diagnostic = thread::spawn(move || {
-        let mut v = Vec::new();
-        let mut buffer = [0u8; 8192];
-        let result = (|| -> io::Result<Vec<u8>> {
-            if let Some(mut err) = diagnostic {
-                loop {
-                    let n = err.read(&mut buffer)?;
-                    if n == 0 {
-                        break;
-                    }
-                    v.extend_from_slice(&buffer[..n]);
-                    if managed && v.len() > 8192 {
-                        v.drain(..v.len() - 8192);
-                    }
-                }
-            }
-            Ok(v)
-        })();
-        let _ = err_tx.send((1, result));
+        let _ = err_tx.send((1, read_tail(diagnostic, limit)));
     });
     let writer_tx = tx.clone();
     let writer = input.map(|v| {
@@ -116,6 +113,7 @@ pub fn capture(
     drop(tx);
     let count = 2 + usize::from(writer.is_some());
     let mut completed = 0;
+    let mut out_done = false;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let work = (|| -> io::Result<std::process::ExitStatus> {
@@ -133,10 +131,25 @@ pub fn capture(
             drop(job.take());
         }
         while completed < count {
-            let (kind, result) = rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process pipe timeout"))?;
+            let mut wait = deadline.saturating_duration_since(Instant::now());
+            // worker の stdout は失敗の分類にだけ使う。worker の終了後も子孫が stdout を握っていたら
+            // （job の無い非 Windows）、期限まで待たずに分類をあきらめる。
+            let only_stdout = managed && !out_done && completed + 1 == count;
+            if only_stdout {
+                wait = wait.min(Duration::from_secs(2));
+            }
+            let (kind, result) = match rx.recv_timeout(wait) {
+                Ok(v) => v,
+                Err(_) if only_stdout => break,
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "process pipe timeout",
+                    ));
+                }
+            };
             completed += 1;
+            out_done |= kind == 0;
             let bytes = result?;
             match kind {
                 0 => stdout = bytes,
@@ -192,7 +205,9 @@ pub fn capture(
             return Err(error);
         }
     };
-    let _ = reader.join();
+    if out_done {
+        let _ = reader.join();
+    }
     let _ = diagnostic.join();
     if let Some(writer) = writer {
         let _ = writer.join();
@@ -289,6 +304,16 @@ impl Drop for Job {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descendant_holding_only_stdout_does_not_fail_a_finished_worker() {
+        let mut cmd = command("sh");
+        cmd.arg("-c").arg("sleep 8 2>/dev/null & exit 0");
+        let started = Instant::now();
+        let output = capture(cmd, None, Duration::from_secs(30), true).unwrap();
+        assert_eq!(output.code, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
 
     #[test]
     fn unmanaged_timeout_reaps_the_killed_child() {

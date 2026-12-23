@@ -268,7 +268,91 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     if r.code == Some(0) {
         Ok(r.stdout)
     } else {
-        Err(format!("git exit={:?}", r.code))
+        Err(git_exit_error(r.code))
+    }
+}
+/// 0 以外で終わった git のエラー。終了コードが無い（シグナルで終わった）ときは結果が確定しないので、
+/// 期限切れと同じ「unconfirmed」にする（`git exit` で始まるものだけを確定した失敗として扱う）。
+fn git_exit_error(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("git exit {code}"),
+        None => "git result unconfirmed".into(),
+    }
+}
+/// `index.lock` を別の git が持っている間の待ち（回数と間隔）。
+const INDEX_LOCK_CHECKS: u32 = 6;
+const INDEX_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// `index.lock` の絶対パス（worktree なら本体側ではなくその worktree のもの）。
+fn index_lock_path(root: &Path) -> Option<PathBuf> {
+    rt(root, &["rev-parse", "--git-path", "index.lock"]).map(|p| root.join(p))
+}
+/// 別の git が `index.lock` を持っていれば、放すまで少し待つ（上限を過ぎたらそのまま戻り、後の git に失敗させる）。
+/// 失敗した git をやり直さないのは、commit の hook や署名を繰り返さないため。待つ間に利用者の git が HEAD や文書を
+/// 変えうるので、呼び出し側は待った後に `moved_since_record` で確かめる。
+fn wait_for_index_lock(root: &Path) {
+    let Some(lock) = index_lock_path(root) else {
+        return;
+    };
+    for _ in 0..INDEX_LOCK_CHECKS {
+        if !lock.exists() {
+            return;
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(signal) = env::var_os("SCRIPTURA_TEST_INDEX_LOCK_SEEN") {
+            let _ = fs::write(signal, "");
+        }
+        std::thread::sleep(INDEX_LOCK_WAIT);
+    }
+}
+/// 出力を commit してよい状態から動いたか。HEAD・ブランチが動いていれば Some(true)、文書が記録（`after`）と
+/// 違えば Some(false)、どちらも同じなら None。
+fn moved_since_record(
+    root: &Path,
+    state: &Value,
+    head: &[u8],
+    branch: &[u8],
+) -> Result<Option<bool>> {
+    if !head_and_branch_at(root, head, branch) {
+        return Ok(Some(true));
+    }
+    for (relative, digest) in state["after"]
+        .as_object()
+        .ok_or(crate::t!("maint.state_field_invalid", field = "after"))?
+    {
+        if json!(document_hash(root, relative)?) != *digest {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
+}
+/// `moved_since_record` が動いたと答えたときに、commit せずに止める。
+fn stop_for_moved(
+    path: &Path,
+    state: &mut Value,
+    root: &Path,
+    changed: &[String],
+    head_moved: bool,
+) -> Result<Option<String>> {
+    if head_moved {
+        // 作業ツリーに残った出力は、次の保守が引き継ぐ対象にする。
+        state["head_changed"] = json!(true);
+        return fail(path, state, crate::t!("maint.head_changed_checking"));
+    }
+    // 許可文書以外の同時変更（Bypass）があった保守は、同じ文書への同時編集の疑いとして、
+    // 出力を作業ツリーに残さず退避する。
+    if !concurrent_paths(state).is_empty() {
+        return stash_for_advanced_remote(path, state, root, changed, true);
+    }
+    // 利用者が文書を書き換えている。HEAD が進んだ後の回が、残りの出力だけを破棄して移した本文を失わないようにする。
+    state["concurrent_suspect"] = json!(true);
+    fail(path, state, crate::t!("maint.document_changed_checking"))
+}
+/// 公開の失敗の通知に入れる操作名。git の終了コードが分かれば添える（出力は秘密値を含みうるので載せない）。
+fn failed_operation(operation: &str, error: &str) -> String {
+    if error.starts_with("git exit") {
+        format!("{operation}: {error}")
+    } else {
+        operation.to_owned()
     }
 }
 fn text(data: Vec<u8>) -> Result<String> {
@@ -869,9 +953,28 @@ pub fn tracked_clean_bytes_proven(
         {
             return Some(false);
         }
-        Some(digest == Some(hash(run_git(root, &["cat-file", "blob", f[2]])?).as_str()))
+        let blob = run_git(root, &["cat-file", "blob", f[2]])?;
+        if digest == Some(hash(&blob).as_str()) {
+            return Some(true);
+        }
+        // `core.autocrlf` や `eol` の変換があると、変更が無くても作業ツリーは blob と違うバイト列になる
+        // （編集の道具しだいで CRLF と LF が混在する）。違いが改行の CR だけなら、コミット済みの内容とみなす。
+        let current = fs::read(root.join(relative)).ok()?;
+        Some(
+            digest == Some(hash(&current).as_str())
+                && without_line_end_cr(&current) == without_line_end_cr(&blob),
+        )
     };
     work().unwrap_or(false)
+}
+/// `\r\n` を `\n` にしたバイト列（単独の `\r` は残す）。
+fn without_line_end_cr(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| **b != b'\r' || bytes.get(i + 1) != Some(&b'\n'))
+        .map(|(_, b)| *b)
+        .collect()
 }
 
 pub fn interrupted_ignored_error(
@@ -3561,6 +3664,34 @@ struct WorkerFailure {
     confirmed: bool,
 }
 
+/// worker の失敗の分類（定型の語だけを返し、出力の本文は通知・記録に載せない）。Claude Code は `-p` の失敗の
+/// 理由（利用上限・未ログイン・API のエラー）を stdout の最後に出すので、stderr と合わせて見る。
+fn worker_failure_category(stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
+    let tail = |bytes: &[u8], limit: usize| {
+        String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(limit)..]).to_lowercase()
+    };
+    let text = format!("{}\n{}", tail(stdout, 1024), tail(stderr, 8192));
+    // 上から順に、最初に合ったものを使う（具体的なものを先に置く）。
+    [
+        ("you've hit your", "usage limit"),
+        ("usage limit", "usage limit"),
+        ("rate limit", "rate limit"),
+        ("credit balance", "credit balance"),
+        ("not logged in", "not logged in"),
+        ("invalid api key", "invalid api key"),
+        ("unauthorized", "unauthorized"),
+        ("failed to authenticate", "authentication"),
+        ("authentication", "authentication"),
+        ("overloaded", "overloaded"),
+        ("sandbox", "sandbox"),
+        ("timed out", "timed out"),
+        ("api error", "api error"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| text.contains(needle))
+    .map(|(_, category)| category)
+}
+
 fn run_worker_outcome(
     root: &Path,
     reason: &str,
@@ -3599,23 +3730,13 @@ fn run_worker_outcome(
     match capture(c, Some(reason.as_bytes().to_vec()), timeout, true) {
         Ok(r) if r.code == Some(0) => None,
         Ok(r) => failed({
-            let tail = String::from_utf8_lossy(&r.stderr[r.stderr.len().saturating_sub(8192)..])
-                .to_lowercase();
-            let category = [
-                "rate limit",
-                "not logged in",
-                "unauthorized",
-                "authentication",
-                "sandbox",
-                "timed out",
-            ]
-            .into_iter()
-            .find(|w| tail.contains(w))
-            .unwrap_or(crate::t!("maint.worker_no_category"));
             crate::t!(
                 "maint.worker_exit",
-                code = format!("{:?}", r.code),
-                category = category
+                code = r
+                    .code
+                    .map_or_else(|| "?".to_owned(), |code| code.to_string()),
+                category = worker_failure_category(&r.stdout, &r.stderr)
+                    .unwrap_or(crate::t!("maint.worker_no_category"))
             )
         }),
         Err(e) if e.kind() == io::ErrorKind::TimedOut => Some(WorkerFailure {
@@ -3913,6 +4034,7 @@ fn changed_paths(state: &Value) -> Vec<String> {
 /// worker の出力を破棄する。編集を許したパスのうち、現在の内容が worker 終了時の記録（`after`）と一致する
 /// ものだけを変更前に戻す（追跡済みは HEAD から復元、worker が作った未追跡の新規ファイルは削除）。
 /// 記録と一致しないもの（利用者が触った可能性がある）は戻さず、そのパスを返す。何度呼んでも同じ結果になる。
+/// 既存の文書を先に戻し、1 つでも戻せなければ新規の文書は消さない（既存の文書から移した本文が失われるため）。
 fn discard_outputs(root: &Path, state: &Value) -> Vec<String> {
     let mut kept = Vec::new();
     let (Some(before), Some(after)) = (state["before"].as_object(), state["after"].as_object())
@@ -3925,9 +4047,15 @@ fn discard_outputs(root: &Path, state: &Value) -> Vec<String> {
     if !carried_paths(state).is_empty() {
         return changed_paths(state);
     }
-    for (relative, before_digest) in before {
+    let (new, existing): (Vec<_>, Vec<_>) = before.iter().partition(|(_, digest)| digest.is_null());
+    for (relative, before_digest) in existing.into_iter().chain(new) {
         let after_digest = after.get(relative).cloned().unwrap_or(Value::Null);
-        if *before_digest == after_digest {
+        // 変わっていないか、もう変更前の内容に戻っている。
+        if *before_digest == after_digest || matches_before(root, relative, before_digest) {
+            continue;
+        }
+        if before_digest.is_null() && kept.iter().any(|p: &String| !before[p].is_null()) {
+            kept.push(relative.clone());
             continue;
         }
         let current = document_hash(root, relative).map(|v| json!(v));
@@ -4367,7 +4495,8 @@ fn orphan_merge_files(
 /// (a) 記録の `head` が現在の HEAD と同じ、(b) `before` の全キーで現在のハッシュが `after` と一致
 /// （変わっていないパスも含む。読めなければ不一致）、(c) `ignored_before` が配列で、変わったパス
 /// （`before`≠`after`）がその中に無い（旧形式で欠ける記録は触らない）、
-/// (d) 変わったパスに staged が無い。戻せたパスだけ記録も変更前に揃える。通知はしない。
+/// (d) 変わったパスに staged が無い、(e) HEAD から変更前の内容へ戻せる。戻せたパスだけ記録も変更前に揃える。
+/// 通知はしない。
 pub fn discard_interrupted_outputs(root: &Path, state: &mut Value, head: &str) {
     let (Some(before), Some(after)) = (state["before"].as_object(), state["after"].as_object())
     else {
@@ -4412,6 +4541,16 @@ pub fn discard_interrupted_outputs(root: &Path, state: &mut Value, head: &str) {
     args.extend(changed.iter().map(String::as_str));
     // staged を確かめられない（git の失敗）ときも、何も触らない。
     if run_git(root, &args) != Some(vec![]) {
+        return;
+    }
+    // 戻せないと分かっているもの（HEAD が変更前と違う・新規のはずが追跡済み）があれば、始める前にやめる。
+    let (new, existing): (Vec<String>, Vec<String>) =
+        changed.into_iter().partition(|p| before[p].is_null());
+    if !head_matches_before(root, state, &existing)
+        || new
+            .iter()
+            .any(|p| run_git(root, &["ls-files", "--error-unmatch", "--", p]).is_some())
+    {
         return;
     }
     let kept = discard_outputs(root, state);
@@ -4681,12 +4820,7 @@ enum CatchUp {
 }
 /// git が期限切れ・起動失敗になったときの停止理由（`.git/index.lock` の有無を含む）。
 fn git_stuck_message(root: &Path, operation: &str) -> String {
-    let lock = rt(root, &["rev-parse", "--git-path", "index.lock"])
-        .map(|p| {
-            let p = PathBuf::from(p);
-            if p.is_absolute() { p } else { root.join(p) }
-        })
-        .is_some_and(|p| p.exists());
+    let lock = index_lock_path(root).is_some_and(|p| p.exists());
     crate::t!(
         "maint.git_stuck",
         operation = operation,
@@ -4856,14 +4990,20 @@ fn index_consistent_with_worktree(root: &Path, targets: &[String]) -> bool {
     })
 }
 /// 変更前から存在したパスについて、HEAD の内容が記録の変更前（`before`）と同じか。違えば HEAD へ戻しても
-/// 変更前にならない（戻しを始める前に確かめ、違うなら stash に回す）。読めなければ偽。
+/// 変更前にならない（戻しを始める前に確かめ、違うなら stash に回す）。読めなければ偽。`git restore` は改行を
+/// 変換して書くので、変換後の内容（`cat-file --filters`）と同じでもよい。
 fn head_matches_before(root: &Path, state: &Value, targets: &[String]) -> bool {
     targets.iter().all(|p| {
         let Some(before) = state["before"].get(p.as_str()).filter(|v| !v.is_null()) else {
             return true;
         };
-        run_git(root, &["cat-file", "blob", &format!("HEAD:{p}")])
-            .is_some_and(|data| json!(hash(&data)) == *before)
+        let object = format!("HEAD:{p}");
+        [["cat-file", "blob"], ["cat-file", "--filters"]]
+            .iter()
+            .any(|[command, form]| {
+                run_git(root, &[command, form, &object])
+                    .is_some_and(|data| json!(hash(&data)) == *before)
+            })
     })
 }
 /// 記録どおりの出力のパスを変更前へ戻す（追跡済みは HEAD から index と作業ツリーを、新規ファイルは index と
@@ -6301,6 +6441,10 @@ pub fn publish_locked_with(
                     let changed = changed_paths(&state);
                     return stash_for_advanced_remote(path, &mut state, root, &changed, true);
                 }
+                if s(&state, "commit").is_empty() {
+                    // `stop_for_moved` と同じく、後の回が残りの出力だけを破棄しないようにする。
+                    state["concurrent_suspect"] = json!(true);
+                }
                 return fail(path, &mut state, crate::t!("maint.changed_after_record"));
             }
             if s(&state, "phase") != "staged"
@@ -6787,27 +6931,9 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
             remote_head = remote_head_of(root, &remote, &reference)?;
         }
         if s(&state, "commit").is_empty() {
-            if !head_and_branch_at(root, &expected_head, &branch_raw) {
-                // 作業ツリーに残った出力は、次の保守が引き継ぐ対象にする。
-                state["head_changed"] = json!(true);
-                return fail(path, &mut state, crate::t!("maint.head_changed_checking"));
-            }
-            for (relative, digest) in state["after"]
-                .as_object()
-                .ok_or(crate::t!("maint.state_field_invalid", field = "after"))?
+            if let Some(head_moved) = moved_since_record(root, &state, &expected_head, &branch_raw)?
             {
-                if json!(document_hash(root, relative)?) != *digest {
-                    // 許可文書以外の同時変更（Bypass）があった保守は、同じ文書への同時編集の疑いとして、
-                    // 出力を作業ツリーに残さず退避する。
-                    if !concurrent_paths(&state).is_empty() {
-                        return stash_for_advanced_remote(path, &mut state, root, &changed, true);
-                    }
-                    return fail(
-                        path,
-                        &mut state,
-                        crate::t!("maint.document_changed_checking"),
-                    );
-                }
+                return stop_for_moved(path, &mut state, root, &changed, head_moved);
             }
             if let Some(e) = external_pr_error(root, &remote, &reference) {
                 return fail(path, &mut state, e);
@@ -6834,6 +6960,13 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                 return fail(path, &mut state, e);
             }
             if s(&state, "phase") != "staged" {
+                // 待つ間に止められても再開できるよう、committing を記録する前に待つ。
+                wait_for_index_lock(root);
+                if let Some(head_moved) =
+                    moved_since_record(root, &state, &expected_head, &branch_raw)?
+                {
+                    return stop_for_moved(path, &mut state, root, &changed, head_moved);
+                }
                 operation = "add";
                 prior_phase = s(&state, "phase");
                 crate::activity::phase("committing");
@@ -6864,6 +6997,19 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
             }
             operation = "commit";
             crate::activity::phase("committing");
+            wait_for_index_lock(root);
+            if let Some(head_moved) = moved_since_record(root, &state, &expected_head, &branch_raw)?
+            {
+                // 利用者の次の commit に紛れ込まないよう、自分が stage した内容のままなら戻す（利用者が
+                // stage し直していれば触らない）。
+                if index_record(root, &changed).is_ok_and(|v| json!(v) == state["index"])
+                    && unstage_paths(root, &changed)
+                {
+                    state["phase"] = json!("ready");
+                    drop_keys(&mut state, &["index"]);
+                }
+                return stop_for_moved(path, &mut state, root, &changed, head_moved);
+            }
             let mut a = vec![
                 "--literal-pathspecs",
                 "commit",
@@ -7008,7 +7154,10 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                     return fail(
                         path,
                         &mut state,
-                        crate::t!("maint.publish_failed", operation = "add"),
+                        crate::t!(
+                            "maint.publish_failed",
+                            operation = failed_operation("add", &e)
+                        ),
                     );
                 }
                 state["phase"] = json!("committing");
@@ -7026,7 +7175,10 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
             fail(
                 path,
                 &mut state,
-                crate::t!("maint.publish_failed", operation = operation),
+                crate::t!(
+                    "maint.publish_failed",
+                    operation = failed_operation(operation, &e)
+                ),
             )
         }
     }
@@ -7262,6 +7414,53 @@ mod catch_up_tests {
         assert_eq!(agents, "a");
         assert!(!new_exists);
         assert_eq!(status, "M B1.md");
+    }
+
+    #[test]
+    fn output_is_discarded_when_the_checkout_converts_line_endings() {
+        let dir = repo("discard-crlf");
+        git(&dir, &["config", "core.autocrlf", "true"]);
+        fs::write(dir.join("AGENTS.md"), "one\r\n").unwrap();
+        git(&dir, &["commit", "-m", "crlf", "--", "AGENTS.md"]);
+        let mut state = record(&dir, &["AGENTS.md"], &["AGENTS.md"]);
+        // 変更前の記録は作業ツリーのバイト列（CRLF）で、HEAD の blob（LF）とは違う。
+        state["before"]["AGENTS.md"] = json!(super::hash(b"one\r\n"));
+        fs::write(dir.join("AGENTS.md"), "worker\r\n").unwrap();
+        let state = run_stash(&dir, state, &["AGENTS.md"], false);
+        let agents = fs::read(dir.join("AGENTS.md")).unwrap();
+        let stashes = git(&dir, &["stash", "list"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(state["discarded"].is_string(), "{state}");
+        assert_eq!(agents, b"one\r\n");
+        assert_eq!(stashes, "");
+    }
+
+    #[test]
+    fn the_index_lock_wait_ends_on_release_and_gives_up_on_a_stale_lock() {
+        let dir = repo("index-lock");
+        let lock = dir.join(".git").join("index.lock");
+        fs::write(&lock, "").unwrap();
+        super::wait_for_index_lock(&dir);
+        let stale = lock.exists();
+        let held = lock.clone();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            fs::remove_file(held).unwrap();
+        });
+        super::wait_for_index_lock(&dir);
+        let released = !lock.exists();
+        holder.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(stale);
+        assert!(released);
+    }
+
+    #[test]
+    fn a_git_without_an_exit_code_is_unconfirmed() {
+        assert_eq!(super::git_exit_error(Some(128)), "git exit 128");
+        let unknown = super::git_exit_error(None);
+        assert!(unknown.contains("unconfirmed"), "{unknown}");
+        assert!(!unknown.starts_with("git exit"), "{unknown}");
     }
 
     #[test]

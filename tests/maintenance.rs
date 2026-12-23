@@ -1268,6 +1268,8 @@ impl Fixture {
             for key in [
                 "HOOK_STUB_WRITES",
                 "HOOK_STUB_EXIT",
+                "HOOK_STUB_STDOUT",
+                "SCRIPTURA_TEST_INDEX_LOCK_SEEN",
                 "HOOK_STUB_SLEEP",
                 "HOOK_STUB_SLEEP_AFTER_WRITE",
                 "SCRIPTURA_TEST_FIXUP_MIN_SECS",
@@ -1481,6 +1483,8 @@ impl Drop for Fixture {
                 "HOOK_REAL_GIT",
                 "HOOK_STUB_WRITES",
                 "HOOK_STUB_EXIT",
+                "HOOK_STUB_STDOUT",
+                "SCRIPTURA_TEST_INDEX_LOCK_SEEN",
                 "HOOK_STUB_GH_JSON",
                 "HOOK_STUB_GH_EXIT",
                 "HOOK_STUB_GITHUB_AFTER_WORKER",
@@ -1618,6 +1622,30 @@ fn worker_failure_retry_and_user_edit_protection() {
         "user edit after failure"
     );
 }
+/// Claude Code は `-p` の失敗の理由（利用上限・未ログインなど）を stdout に出す。
+#[test]
+fn worker_failure_reason_printed_on_stdout_is_classified() {
+    let f = Fixture::new();
+    unsafe { env::set_var("HOOK_STUB_EXIT", "1") };
+    for (text, category) in [
+        ("You've hit your weekly limit · resets 3am", "usage limit"),
+        ("Not logged in · Please run /login", "not logged in"),
+        (
+            "Failed to authenticate. API Error: 403 Attention Required!",
+            "authentication",
+        ),
+        ("API Error: something new", "api error"),
+        ("secret-looking free text", "詳細分類なし"),
+    ] {
+        unsafe { env::set_var("HOOK_STUB_STDOUT", text) };
+        let message = f.maintain().unwrap();
+        assert!(
+            message.contains("終了コード 1 ") && message.contains(category),
+            "{text}: {message}"
+        );
+        assert!(!message.contains("secret-looking"), "{message}");
+    }
+}
 #[test]
 fn unchanged_failed_worker_can_retry() {
     let f = Fixture::new();
@@ -1741,6 +1769,30 @@ fn interrupted_ignored_checkpoints_are_fail_closed() {
     );
     state["after"]["README.md"] = json!(document_hash(&f.root, "README.md").unwrap());
     assert_eq!(interrupted_ignored_error(&f.root, &state, &f.docs()), None);
+}
+/// `core.autocrlf=true` では、コミット済みで変更の無い文書も作業ツリーのバイト列は blob と違う
+/// （CRLF、または LF との混在）。中断後に利用者が文書をコミットしていても復旧できる。
+#[test]
+fn interrupted_recovery_accepts_committed_documents_with_converted_line_endings() {
+    for body in ["one\r\ntwo\r\n", "one\r\ntwo\n"] {
+        let f = Fixture::new();
+        f.git(&["config", "core.autocrlf", "true"]);
+        let mut state = f.checkpoint("worker_running");
+        state["ignored_before"] = json!([]);
+        f.save(&mut state);
+        fs::write(f.root.join("README.md"), body).unwrap();
+        f.git(&["commit", "-m", "user edit", "--", "README.md"]);
+        f.git(&["push"]);
+        assert_eq!(f.git(&["status", "--porcelain", "--", "README.md"]), "");
+        assert_eq!(
+            interrupted_ignored_error(&f.root, &state, &f.docs()),
+            None,
+            "{body:?}"
+        );
+        assert_eq!(f.maintain(), None, "{body:?}");
+        assert_eq!(f.state()["phase"], "complete");
+        assert_eq!(fs::read_to_string(f.root.join("README.md")).unwrap(), body);
+    }
 }
 #[test]
 fn interrupted_legacy_disappearance_is_blocked() {
@@ -1866,6 +1918,50 @@ fn interrupted_outputs_are_untouched_when_a_changed_path_was_ignored_or_head_mov
         "half written"
     );
     assert!(f.root.join("NOTES.md").exists());
+    assert_eq!(state["after"], recorded);
+}
+#[test]
+fn interrupted_outputs_are_untouched_when_one_of_them_cannot_be_restored() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("worker_running");
+    f.half_written(&mut state, "README.md", "half written");
+    state["before"]["NOTES.md"] = Value::Null;
+    f.half_written(&mut state, "NOTES.md", "moved text");
+    // HEAD からは変更前の内容を作れない（記録と違う）。
+    state["before"]["README.md"] = json!("0".repeat(64));
+    let recorded = state["after"].clone();
+    discard_interrupted_outputs(&f.root, &mut state, &f.head());
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        "half written"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("NOTES.md")).unwrap(),
+        "moved text"
+    );
+    assert_eq!(state["after"], recorded);
+}
+/// 既存の文書を戻せなかったら、移した先の新規の文書を消さない（git restore は index.lock があると失敗する）。
+#[test]
+fn interrupted_new_documents_stay_when_an_existing_one_fails_to_restore() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("worker_running");
+    f.half_written(&mut state, "README.md", "half written");
+    state["before"]["NOTES.md"] = Value::Null;
+    f.half_written(&mut state, "NOTES.md", "moved text");
+    let recorded = state["after"].clone();
+    let lock = f.root.join(".git").join("index.lock");
+    fs::write(&lock, "").unwrap();
+    discard_interrupted_outputs(&f.root, &mut state, &f.head());
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.root.join("NOTES.md")).unwrap(),
+        "moved text"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        "half written"
+    );
     assert_eq!(state["after"], recorded);
 }
 #[test]
@@ -4535,7 +4631,7 @@ fn add_failure_returns_to_ready_and_retries() {
     fs::write(&lock, "").unwrap();
     let remote = f.remote_head();
     let error = f.maintain().unwrap();
-    assert!(error.contains("add"), "{error}");
+    assert!(error.contains("add: git exit 128"), "{error}");
     let state = f.state();
     assert_eq!(state["phase"], "ready", "{state}");
     assert!(state.get("index").is_none(), "{state}");
@@ -4546,6 +4642,211 @@ fn add_failure_returns_to_ready_and_retries() {
     assert_eq!(f.maintain(), None);
     assert_eq!(f.state()["phase"], "complete");
     assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..3000 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 別の git が index.lock を短時間だけ持っていても、保守を止めずに待って公開する。
+#[test]
+fn a_briefly_held_index_lock_does_not_stop_the_publication() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    let lock = f.root.join(".git").join("index.lock");
+    fs::write(&lock, "").unwrap();
+    let seen = f.root.join(".git").join("lock-seen");
+    unsafe { env::set_var("SCRIPTURA_TEST_INDEX_LOCK_SEEN", &seen) };
+    let holder = std::thread::spawn(move || {
+        // 待ちに入ってから放す。
+        wait_for_file(&seen);
+        fs::remove_file(&lock).unwrap();
+    });
+    let result = f.maintain();
+    holder.join().unwrap();
+    assert_eq!(result, None);
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+/// 利用者の commit に相当する。index を使わずに HEAD を 1 つ進める。
+const MOVE_HEAD: &str =
+    "c=$(git commit-tree -p HEAD -m user 'HEAD^{tree}') && git update-ref HEAD $c";
+
+/// index.lock を待つ間に利用者の commit で HEAD が進んだら、その上に保守の commit を作らない。
+#[test]
+fn a_head_moved_while_waiting_to_add_stops_without_a_commit() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    let lock = f.root.join(".git").join("index.lock");
+    fs::write(&lock, "").unwrap();
+    let seen = f.root.join(".git").join("lock-seen");
+    unsafe { env::set_var("SCRIPTURA_TEST_INDEX_LOCK_SEEN", &seen) };
+    let root = f.root.clone();
+    let state_file = publication_paths(&f.root).0;
+    let holder = std::thread::spawn(move || {
+        wait_for_file(&seen);
+        // 待つ間に止められても再開できるよう、committing はまだ記録しない。
+        let waiting: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(waiting["phase"], "ready", "{waiting}");
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let made = run(&["commit-tree", "-p", "HEAD", "-m", "user", "HEAD^{tree}"]);
+        run(&["update-ref", "HEAD", &made]);
+        fs::remove_file(&lock).unwrap();
+    });
+    let result = f.maintain();
+    holder.join().unwrap();
+    assert!(result.is_some());
+    let state = f.state();
+    assert_eq!(state["phase"], "ready", "{state}");
+    assert_eq!(state["head_changed"], true, "{state}");
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]).trim(), "user");
+    assert_eq!(f.staged_names(), "");
+    assert_eq!(fs::read(f.root.join("README.md")).unwrap(), b"changed");
+}
+
+/// 利用者が文書を書き換えて止まった記録は、HEAD が進んだ後も残りの出力（移した先の新規文書）を消さない。
+#[test]
+fn a_document_edited_after_the_record_keeps_the_other_outputs_after_the_next_push() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("ready");
+    f.half_written(&mut state, "README.md", "changed");
+    state["before"]["NOTES.md"] = Value::Null;
+    f.half_written(&mut state, "NOTES.md", "moved text");
+    f.save(&mut state);
+    fs::write(f.root.join("README.md"), "user edit").unwrap();
+    assert!(f.maintain().is_some());
+    let state = f.state();
+    assert_eq!(state["concurrent_suspect"], true, "{state}");
+    f.commit_readme(b"user edit");
+    let _ = f.maintain();
+    assert_ne!(f.state()["head"], state["head"], "新しい保守に進んでいない");
+    assert_eq!(
+        fs::read_to_string(f.root.join("NOTES.md")).unwrap(),
+        "moved text"
+    );
+}
+
+/// 停止中に利用者が既存の文書だけを commit しても、移した先の新規文書を消さない。
+#[test]
+fn a_new_output_stays_when_only_the_existing_document_was_committed() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("ready");
+    f.half_written(&mut state, "README.md", "changed");
+    state["before"]["NOTES.md"] = Value::Null;
+    f.half_written(&mut state, "NOTES.md", "moved text");
+    f.save(&mut state);
+    f.commit_readme(b"changed");
+    let _ = f.maintain();
+    assert_ne!(f.state()["head"], state["head"], "新しい保守に進んでいない");
+    assert_eq!(
+        fs::read_to_string(f.root.join("NOTES.md")).unwrap(),
+        "moved text"
+    );
+}
+
+/// 利用者が既存の文書を変更前へ戻していたら、戻せなかったとは数えず、残った新規文書も消す。
+#[test]
+fn an_existing_document_already_restored_does_not_keep_the_new_output() {
+    let f = Fixture::new();
+    let mut state = f.checkpoint("ready");
+    let original = fs::read(f.root.join("README.md")).unwrap();
+    f.half_written(&mut state, "README.md", "changed");
+    state["before"]["NOTES.md"] = Value::Null;
+    f.half_written(&mut state, "NOTES.md", "moved text");
+    f.save(&mut state);
+    fs::write(f.root.join("README.md"), original).unwrap();
+    f.git(&["commit", "--allow-empty", "-m", "next"]);
+    f.git(&["push"]);
+    let _ = f.maintain();
+    assert_ne!(f.state()["head"], state["head"], "新しい保守に進んでいない");
+    assert!(!f.root.join("NOTES.md").exists());
+}
+
+/// add の後に文書が書き換わったら、その編集を commit せずに止める。
+#[test]
+fn a_document_edited_between_add_and_commit_stops_without_a_commit() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    f.install_hook(
+        "post-index-change",
+        "[ -e .git/edited ] && exit 0\ngit diff --cached --quiet -- README.md && exit 0\ntouch .git/edited\nprintf 'user edit' > README.md",
+    );
+    let head = f.head();
+    assert!(f.maintain().is_some());
+    let state = f.state();
+    assert_eq!(state["phase"], "ready", "{state}");
+    assert_eq!(state["concurrent_suspect"], true, "{state}");
+    assert_eq!(f.head(), head);
+    assert_eq!(f.staged_names(), "");
+    assert_eq!(
+        fs::read_to_string(f.root.join("README.md")).unwrap(),
+        "user edit"
+    );
+}
+
+/// add の後に HEAD が進んだら commit せず、自分の stage を戻す。
+#[test]
+fn a_head_moved_between_add_and_commit_stops_and_unstages() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    f.install_hook(
+        "post-index-change",
+        &format!(
+            "[ -e .git/moved ] && exit 0\ngit diff --cached --quiet -- README.md && exit 0\ntouch .git/moved\n{MOVE_HEAD}"
+        ),
+    );
+    assert!(f.maintain().is_some());
+    assert!(f.root.join(".git").join("moved").exists());
+    let state = f.state();
+    assert_eq!(state["phase"], "ready", "{state}");
+    assert_eq!(state["head_changed"], true, "{state}");
+    assert!(state.get("unverified_commit").is_none(), "{state}");
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]).trim(), "user");
+    assert_eq!(f.staged_names(), "");
+    assert_eq!(fs::read(f.root.join("README.md")).unwrap(), b"changed");
+}
+
+/// commit の直前に別の git が index.lock を持っていても、待って公開する。
+#[test]
+fn a_lock_taken_after_add_does_not_stop_the_commit() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    f.install_hook(
+        "post-index-change",
+        "[ -e .git/locked ] && exit 0\ngit diff --cached --quiet -- README.md && exit 0\ntouch .git/locked .git/index.lock\n(sleep 1; rm -f .git/index.lock) >/dev/null 2>&1 </dev/null &",
+    );
+    assert_eq!(f.maintain(), None);
+    assert!(f.root.join(".git").join("locked").exists());
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(f.own_commits_on_remote(), 1);
+}
+
+/// 署名の失敗も終了コードは 128 になる。hook と署名を繰り返さない。
+#[test]
+fn a_failed_signature_runs_the_commit_hook_once() {
+    let f = Fixture::new();
+    f.ready_readme(b"changed");
+    f.install_hook("pre-commit", "echo run >> .git/hook-runs");
+    f.git(&["config", "commit.gpgsign", "true"]);
+    f.git(&["config", "gpg.program", "scriptura-no-such-gpg"]);
+    let error = f.maintain().unwrap();
+    assert!(error.contains("commit: git exit 128"), "{error}");
+    let runs = fs::read_to_string(f.root.join(".git").join("hook-runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "{runs}");
 }
 
 #[test]
