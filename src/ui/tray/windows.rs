@@ -1,10 +1,3 @@
-// Windows のタスクトレイ。非表示のウィンドウを 1 つ作り、通知アイコンのメッセージを同じスレッドで処理する。
-//
-// - 左クリック: 管理画面を開く。右クリック: メニュー（開く・更新を確認・終了）。
-// - Explorer の再起動（`TaskbarCreated`）でアイコンを登録し直す。
-// - サーバーが止まったか（Ctrl+C・画面の「終了」・異常終了）を 200ms ごとのタイマーで見て、ループを抜ける。
-// - 2 つ目の常駐は起動しない。既存の常駐のウィンドウをクラス名で探し、「開く」をメッセージで頼む。
-// - アイコンは同梱の `assets/icons/scriptura.ico` を実行ファイルに埋め込み、小アイコンの寸法に合う画像を読む。
 use std::{
     cell::Cell,
     io,
@@ -51,26 +44,21 @@ fn last_error() -> String {
 /// コンソール窓が開いた状態）。端末から起動されたときは、シェルも同じコンソールにいるので false。
 pub fn owns_console_alone() -> bool {
     let mut pids = [0u32; 2];
-    // 有効な長さ 2 の配列を渡す。戻り値はコンソールに付いているプロセスの数（コンソールが無ければ 0）。
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
 /// 既に常駐している Scriptura があれば true。`open` なら、その常駐に管理画面を開くよう頼む。
 pub fn notify_existing(open: bool) -> bool {
     let class = wide(CLASS_NAME);
-    // クラス名は null 終端。見つからなければ null。
     let window = unsafe { FindWindowW(class.as_ptr(), null()) };
     if window.is_null() {
         return false;
     }
     if open {
-        // 相手は別プロセスのウィンドウ。引数を持たない通知だけを送る。
         unsafe { PostMessageW(window, OPEN_MESSAGE, 0, 0) };
     }
     true
 }
-
-// ───────────────────────── アイコン（同梱の ICO から読む） ─────────────────────────
 
 /// 同梱のアイコン（16・20・24・32・48・64・128・256px の 32bpp BMP 形式）。実行ファイルに埋め込むので、
 /// 起動時に画像ファイルの配置は要らない。
@@ -90,7 +78,6 @@ fn pick_frame(ico: &[u8], target: i32) -> Result<&[u8], String> {
         .0
         .iter()
         .min_by_key(|entry| {
-            // 幅 0 は 256px。
             let size = if entry[0] == 0 {
                 256
             } else {
@@ -114,7 +101,6 @@ struct Icon(HICON);
 
 impl Drop for Icon {
     fn drop(&mut self) {
-        // CreateIconFromResourceEx で所有したアイコンだけを解放する。
         unsafe { DestroyIcon(self.0) };
     }
 }
@@ -122,7 +108,6 @@ impl Drop for Icon {
 /// 同梱の ICO から、`size` ピクセル四方のアイコンを作る。
 fn icon_of_size(size: i32) -> Result<Icon, String> {
     let image = pick_frame(ICON, size)?;
-    // 検査済みの画像範囲をそのまま渡す。LR_SHARED を使わず所有権を取る。
     let icon = unsafe {
         CreateIconFromResourceEx(
             image.as_ptr(),
@@ -141,12 +126,9 @@ fn icon_of_size(size: i32) -> Result<Icon, String> {
 }
 
 fn load_icon() -> Result<Icon, String> {
-    // システムメトリックの取得はポインターを参照しない。DPI に合った小アイコンの寸法を使う。
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256);
     icon_of_size(size)
 }
-
-// ───────────────────────── ウィンドウとメニュー ─────────────────────────
 
 struct WindowClass {
     name: Vec<u16>,
@@ -155,7 +137,6 @@ struct WindowClass {
 
 impl Drop for WindowClass {
     fn drop(&mut self) {
-        // このクラスのウィンドウは先に破棄され、クラス名もまだ有効。
         unsafe { UnregisterClassW(self.name.as_ptr(), self.instance) };
     }
 }
@@ -188,7 +169,6 @@ impl TrayState<'_> {
             hIcon: self.icon.0,
             ..Default::default()
         };
-        // 末尾の null を残す（szTip は 128 文字）。
         for (target, value) in data
             .szTip
             .iter_mut()
@@ -203,26 +183,21 @@ impl TrayState<'_> {
     /// アイコンを登録する。ログオン直後はタスクバーの準備前で失敗することがあるため、失敗しても常駐は
     /// 続け、タイマー（200ms ごと）と `TaskbarCreated` で登録し直す。
     fn add_icon(&self, window: HWND) {
-        // 通知の構造体とアイコンは、同期の呼び出しの間ずっと有効。
         let data = self.notification(window);
         let mut added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
         if !added {
-            // 既にアイコンがあると NIM_ADD は失敗する（`TaskbarCreated` の再送など）。その場合は
-            // NIM_MODIFY で今の定義に合わせ、成功すれば登録済みとして扱う。両方失敗したときだけ再試行を続ける。
             added = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
         }
         self.added.set(added);
     }
 
     fn show_menu(&self, window: HWND) {
-        // メニューはこのスレッドが所有し、選択・取消のどちらでも解放する。
         let handle = unsafe { CreatePopupMenu() };
         if handle.is_null() {
             return;
         }
         let menu = Menu(handle);
         let mut items = vec![(MENU_OPEN, crate::t!("ui.tray.open"), MF_STRING)];
-        // 「更新を確認」は Setup 版だけ（それ以外では確認する更新元が無いので、項目を出さない）。
         if self.control.can_check_updates() {
             items.push((
                 MENU_CHECK_UPDATES,
@@ -241,7 +216,6 @@ impl TrayState<'_> {
         if unsafe { GetCursorPos(&mut position) } == 0 {
             return;
         }
-        // 通知アイコンのメニューは、所有ウィンドウを前面にしてから出す（外側のクリックで閉じられるように）。
         let selected = unsafe {
             SetForegroundWindow(window);
             let selected = TrackPopupMenu(
@@ -272,7 +246,6 @@ struct TrayWindow<'a> {
 
 impl Drop for TrayWindow<'_> {
     fn drop(&mut self) {
-        // 状態・アイコン・ウィンドウクラスより先に、通知とウィンドウを破棄する。
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &self.state.notification(self.handle));
             KillTimer(self.handle, STOP_TIMER);
@@ -287,7 +260,6 @@ pub fn run(control: &Control) -> Result<(), String> {
     if control.is_stopped() {
         return Ok(());
     }
-    // null 指定は現在の実行ファイルを表し、ハンドルの解放は不要。
     let instance = unsafe { GetModuleHandleW(null()) };
     if instance.is_null() {
         return Err(last_error());
@@ -299,13 +271,11 @@ pub fn run(control: &Control) -> Result<(), String> {
         lpszClassName: name.as_ptr(),
         ..Default::default()
     };
-    // クラス名とコールバックは登録中ずっと有効。
     if unsafe { RegisterClassW(&definition) } == 0 {
         return Err(last_error());
     }
     let class = WindowClass { name, instance };
     let taskbar_message = wide("TaskbarCreated");
-    // Explorer が再起動のときに全ウィンドウへ送る登録メッセージ。
     let taskbar_created = unsafe { RegisterWindowMessageW(taskbar_message.as_ptr()) };
     if taskbar_created == 0 {
         return Err(last_error());
@@ -317,8 +287,6 @@ pub fn run(control: &Control) -> Result<(), String> {
         last_click: Cell::new(None),
         added: Cell::new(false),
     };
-    // state はこの関数の終わりまで動かない。非表示のトップレベルウィンドウにして、TaskbarCreated の
-    // ブロードキャストと、2 つ目の起動からの FindWindowW を受けられるようにする。
     let handle = unsafe {
         CreateWindowExW(
             0,
@@ -343,13 +311,11 @@ pub fn run(control: &Control) -> Result<(), String> {
         state: &state,
     };
     state.add_icon(window.handle);
-    // コールバックなしのタイマーは、同じスレッドのメッセージループで処理される。
     if unsafe { SetTimer(window.handle, STOP_TIMER, 200, None) } == 0 {
         return Err(last_error());
     }
     let mut message = MSG::default();
     loop {
-        // MSG は有効な書き込み先。このスレッドのウィンドウのメッセージを配送する。
         let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
         if result == -1 {
             return Err(last_error());
@@ -370,8 +336,6 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // WM_NCCREATE の CREATESTRUCTW は OS が渡す。保存する参照先は run が DestroyWindow の完了まで所有し、
-    // このスレッド以外から参照しない。
     unsafe {
         if message == WM_NCCREATE {
             let creation = &*(lparam as *const CREATESTRUCTW);
@@ -388,7 +352,6 @@ unsafe extern "system" fn window_proc(
                 ICON_MESSAGE if lparam as u32 == WM_LBUTTONUP => {
                     let now = Instant::now();
                     let interval = u128::from(GetDoubleClickTime());
-                    // 左ボタンを離した通知だけで開き、ダブルクリックの後半もまとめる。
                     if state
                         .last_click
                         .get()
@@ -438,11 +401,9 @@ mod tests {
     fn every_small_icon_size_gets_a_frame_and_a_windows_icon() {
         for size in [16, 20, 24, 32, 48] {
             let frame = pick_frame(ICON, size).unwrap();
-            // 同梱の画像は 32bpp BMP 形式（BITMAPINFOHEADER から始まり、高さは色とマスクの 2 枚分）。
             assert_eq!(&frame[..4], &40u32.to_le_bytes(), "size {size}");
             assert_eq!(&frame[4..8], &size.to_le_bytes(), "size {size}");
             assert_eq!(&frame[8..12], &(size * 2).to_le_bytes(), "size {size}");
-            // 実際に Windows がアイコンとして受け付ける。
             assert!(icon_of_size(size).is_ok(), "size {size}");
         }
     }

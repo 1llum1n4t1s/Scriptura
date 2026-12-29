@@ -1,10 +1,3 @@
-// macOS のメニューバー（NSStatusItem）。AppKit はメインスレッドでしか動かせないので、`ui::run_resident` は
-// 呼び出したスレッド（メインスレッド）でこの `run` を回し、サーバーはランタイムのワーカーで動かす。
-//
-// - クリック: 管理画面を開く。右クリック（または Control + クリック）: メニュー（開く・更新を確認・終了）。
-// - Dock にアイコンを出さない（Accessory）。
-// - サーバーが止まったか（Ctrl+C・画面の「終了」・異常終了）を約 100ms ごとに見て、ループを抜ける。
-// - アイコンは同梱の `assets/icons/icon-32.png`（実行ファイルに埋め込む。色つきの画像）を 18pt で出す。
 use std::cell::RefCell;
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -30,14 +23,12 @@ struct TargetState {
 }
 
 define_class!(
-    // 安全性: NSObject に追加のサブクラス要件はなく、AppKit と同じメインスレッドだけで扱う。
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
     #[ivars = TargetState]
     struct TrayTarget;
 
     impl TrayTarget {
-        // 安全性: target/action の sender を受け取る Objective-C のシグネチャに一致する。
         #[unsafe(method(openManager:))]
         fn open_manager(&self, _sender: &AnyObject) {
             self.control().open();
@@ -71,8 +62,6 @@ define_class!(
             {
                 let menu = self.menu();
                 self.ivars().tracking_menu.replace(Some(menu.clone()));
-                // メニューの表示中も停止を確かめ、Ctrl+C やサーバーの異常終了でメニューを閉じる。
-                // selector を実装した target と timer は、このメインスレッドで処理が終わるまで保持する。
                 let timer = unsafe {
                     let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                         0.1,
@@ -97,7 +86,6 @@ define_class!(
 
 impl TrayTarget {
     fn control(&self) -> &Control {
-        // 安全性: `run` は、この受け手を解放してから戻る。その間 `control` の参照先は生きている。
         unsafe { &*self.ivars().control }
     }
 
@@ -106,14 +94,12 @@ impl TrayTarget {
             control,
             tracking_menu: RefCell::new(None),
         });
-        // 安全性: NSObject の init を、初期化済みの ivars を持つ割り当てに対して一度だけ呼ぶ。
         unsafe { msg_send![super(this), init] }
     }
 
     fn menu(&self) -> Retained<NSMenu> {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm()), ns_string!("Scriptura"));
         menu.setAutoenablesItems(false);
-        // 「更新を確認」は Setup 版だけ（それ以外では確認する更新元が無いので、項目を出さない）。
         let mut items = vec![(crate::t!("ui.tray.open"), sel!(openManager:))];
         if self.control().can_check_updates() {
             items.push((crate::t!("ui.tray.check_updates"), sel!(checkUpdates:)));
@@ -123,7 +109,6 @@ impl TrayTarget {
             if action == sel!(quitResident:) {
                 menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
             }
-            // 各 selector はこの target が実装し、同期のメニュー処理が終わるまで target は保持される。
             let item = unsafe {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(self.mtm()),
@@ -164,7 +149,6 @@ pub fn run(control: &Control) -> Result<(), String> {
             status_bar.removeStatusItem(&status_item);
             return Err("the status item has no button".to_string());
         };
-        // 同梱の画像（32px。メニューバーでは 18pt に縮めて描かれる）。読めないときは文字で代える。
         let data = NSData::with_bytes(include_bytes!("../../../assets/icons/icon-32.png"));
         match NSImage::initWithData(NSImage::alloc(), &data) {
             Some(image) => {
@@ -175,17 +159,14 @@ pub fn run(control: &Control) -> Result<(), String> {
         }
         button.setToolTip(Some(&NSString::from_str(crate::t!("ui.tray.tooltip"))));
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
-        // 安全性: target は handleClick: を実装し、下で解除するまで保持する。
         unsafe {
             button.setTarget(Some(&target));
             button.setAction(Some(sel!(handleClick:)));
         }
 
         while !control.is_stopped() {
-            // 各待機の一時オブジェクトを解放し、停止を最大約 100ms ごとに確かめる。
             autoreleasepool(|_| {
                 let deadline = NSDate::dateWithTimeIntervalSinceNow(0.1);
-                // 安全性: Foundation が提供する不変の既定の run-loop mode を参照する。
                 let mode = unsafe { NSDefaultRunLoopMode };
                 if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
@@ -198,7 +179,6 @@ pub fn run(control: &Control) -> Result<(), String> {
             });
         }
 
-        // 安全性: 有効な action を解除してから、保持している target を解放する。
         unsafe {
             button.setAction(None);
             button.setTarget(None);

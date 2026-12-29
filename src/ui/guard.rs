@@ -1,17 +1,3 @@
-// 管理画面の保護。すべての要求はここを通る。
-//
-// 順序（どれかで失敗したらそこで拒否し、ハンドラには届かない）:
-// 1. Host は `127.0.0.1:<port>` か `localhost:<port>` だけ（DNS rebinding 対策）→ 違えば 403。
-// 2. Origin があれば同一オリジンだけ → 違えば 403。POST は「同一オリジンの Origin」か
-//    `Sec-Fetch-Site: same-origin` のどちらかを必須にする（Skilvella より厳しく）→ 無ければ 403。
-// 3. `/auth` と同梱の静的ファイル（完全一致の一覧）以外はセッション Cookie が必須 → 無い・違えば 401。ログインを保存する常駐では、
-//    Cookie（`scriptura_resident_<port>`）の SHA-256 を保存した一覧と定数時間で照合し、認証済みの GET（`/activity` を除く）の
-//    応答へ同じトークンの Set-Cookie を付け直す（期限の延長。ほかの Set-Cookie は潰さない）。
-// 4. POST は本文を上限つきで読み、`csrf` を定数時間比較 → 違えば 403。解析済みのフォームを
-//    extensions に入れてハンドラへ渡す（ハンドラは本文を読み直さない）。比較する値と画面へ埋め込む値は、要求ごとの
-//    CSRF（保存する常駐ではセッショントークンから導く）で、task-local で画面へ渡す。
-//
-// 応答ヘッダー（CSP など）は `security_headers` が最外層で付けるので、401・403・404 にも付く。
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -126,7 +112,6 @@ pub(crate) fn is_poll_path(path: &str) -> bool {
 
 /// 保護のミドルウェア本体。
 pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    // 1. Host。
     let host_ok = header_text(&req, header::HOST).is_some_and(|host| {
         state
             .hosts
@@ -140,7 +125,6 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
             crate::t!("ui.deny.host"),
         );
     }
-    // 2. Origin（あれば同一オリジンだけ）。
     let origin = header_text(&req, header::ORIGIN);
     let origin_ok = origin.map(|o| state.origins.iter().any(|allowed| allowed == o));
     if origin_ok == Some(false) {
@@ -165,9 +149,6 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
             );
         }
     }
-    // 3. セッション Cookie（`/auth` と同梱の静的ファイルだけ免除。完全一致で判定する）。
-    //    前方一致にすると、存在しない `/assets/x` が 404 画面（CSRF トークンを含む枠）を
-    //    Cookie なしで返してしまうため。
     let path = req.uri().path().to_string();
     let public = matches!(
         path.as_str(),
@@ -178,12 +159,10 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
             | "/assets/fonts/ibm-plex-sans-jp-3.0.0-regular.woff2"
             | "/assets/fonts/ibm-plex-sans-jp-3.0.0-semibold.woff2"
     );
-    // 認証済みの要求のログイン（常駐で保存が有効なら、提示されたトークンと、そこから導いた CSRF トークン）。
     let mut login = None;
     if !public {
         login = state.authenticate(req.headers());
         if login.is_none() {
-            // 常駐中はコンソールに表示した URL が無いので、トレイのアイコンから開き直す案内にする。
             let message = if state.is_resident() {
                 crate::t!("ui.deny.login_resident")
             } else {
@@ -195,23 +174,17 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
                 message,
             );
         }
-        // 概要の「実行中」の自動更新（GET /activity の完全一致だけ）は操作ではない。数えると、開いたままの
-        // タブが 60 分無操作の自動終了を妨げる。
-        // 実行状況の自動更新（GET /jobs/{数字}/status）も同じ。
         if !(req.method() == Method::GET && is_poll_path(&path)) {
             state.touch();
         }
     }
-    // この要求の CSRF トークン（常駐で保存が有効なら提示されたトークンから導いた値。それ以外はプロセスの値）。
     let csrf = login
         .as_ref()
         .map_or_else(|| state.csrf(), |l| l.csrf.clone());
-    // Cookie の期限の延長: 認証済みの GET（`/activity` の自動更新を除く）の応答へ、同じトークンを付け直す。
     let authed = login.is_some();
     let renew = (req.method() == Method::GET && !is_poll_path(&path))
         .then(|| login.and_then(|l| l.token))
         .flatten();
-    // 4. CSRF（全 POST）。本文を上限つきで読み、解析結果を extensions へ渡す。
     let mut response = if is_post {
         let (mut parts, body) = req.into_parts();
         let bytes = match axum::body::to_bytes(body, BODY_LIMIT).await {
@@ -241,11 +214,8 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     if let Some(token) = renew
         && let Ok(cookie) = HeaderValue::from_str(&sessions::cookie_header(state.port(), &token))
     {
-        // ハンドラが付けた別の Set-Cookie（言語など）を潰さない。
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
-    // 認証済みの応答だけに、このプロセスの識別子を付ける（ページが再起動を検知するため。秘密ではなく、
-    // セッション・CSRF とは無関係の起動ごとの乱数。未認証の応答には付けない）。
     if authed && let Ok(id) = HeaderValue::from_str(state.instance()) {
         response.headers_mut().insert(INSTANCE_HEADER, id);
     }
@@ -316,12 +286,10 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    // no-referrer にするとフォーム POST の Origin が null になるため、同一オリジン内だけ送る。
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    // 既定は保存させない。自分で指定した応答（版入りの URL のフォントだけ）はその値を残す。
     headers
         .entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));

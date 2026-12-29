@@ -5,9 +5,10 @@
 {% for w in warnings %}<p class="notice status-warn">{{ w }}</p>
 {% endfor %}
 {% if watch_empty %}<div class="notice status-warn notice-action" id="watch-empty"><p>{{ crate::locale::tr("ui.overview.watch_empty") }}</p><a class="button primary" href="/watch">{{ crate::locale::tr("ui.overview.register") }}</a></div>{% endif %}
-<section class="panel" id="home-next">
+<section class="panel" id="home-next"{% if layout.broken.is_none() %} data-doctor-check data-checking="{{ crate::locale::tr("ui.next.doctor_checking") }}" data-failed="{{ crate::locale::tr("ui.next.doctor_failed") }}" data-unknown="{{ crate::locale::tr("ui.next.doctor_unknown") }}"{% endif %}>
   <h2>{{ crate::locale::tr("ui.next.heading") }}</h2>
-  {% if next.is_empty() %}<p class="note">{{ crate::locale::tr("ui.next.none") }}</p>{% else %}
+  <p class="visually-hidden" role="status" data-next-status></p>
+  {% if next.is_empty() %}<p class="note" data-next-none>{{ crate::locale::tr("ui.next.none") }}</p>{% else %}
   <ol class="next-list">
   {% for n in next %}<li><a href="{{ n.href }}">{{ n.label }}</a></li>
   {% endfor %}

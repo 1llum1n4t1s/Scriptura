@@ -102,6 +102,7 @@ impl Fx {
             ),
         );
         let base = scratch.to_path_buf();
+        common::isolate_git_config(&base);
         // 状態フォルダー（state）は作らない（閲覧で作られないことを確かめるため）。
         for dir in ["bin", "home", "claude", "localappdata"] {
             fs::create_dir_all(base.join(dir)).unwrap();
@@ -3204,6 +3205,15 @@ fn real_server_binds_loopback_on_port_zero_and_shuts_down_from_the_page() {
         ),
     );
     assert!(status.contains("200"), "{status}");
+    // 終了画面の CSS は、終了の応答の後にブラウザーが取りに来る。
+    std::thread::sleep(Duration::from_millis(200));
+    let (status, _, _) = http(
+        port,
+        &format!(
+            "GET /assets/app.css HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(status.contains("200"), "{status}");
     // 画面の「終了」でプロセスが正常終了する。
     let mut code = None;
     for _ in 0..100 {
@@ -3989,6 +3999,7 @@ async fn home_next_actions_follow_the_state_and_link_to_the_fix() {
     };
     // 監視フォルダーが 0 件。
     let n = next(&fx.get("/").await.body);
+    assert!(n.contains("data-next-status"), "{n}");
     assert!(
         n.contains(r#"<li><a href="/watch">監視フォルダーを追加する"#),
         "{n}"
@@ -3999,6 +4010,22 @@ async fn home_next_actions_follow_the_state_and_link_to_the_fix() {
     let root = fx.enable(&fx.repo).await;
     let n = next(&fx.get("/").await.body);
     assert!(n.contains("対応が必要なことはありません"), "{n}");
+    // 診断の失敗は、表示の後に JS が /doctor の結果（data-doctor-ok）を見て足す。
+    assert!(n.contains("data-doctor-check"), "{n}");
+    assert!(n.contains("data-next-none"), "{n}");
+    // 診断の失敗の読み上げは、項目の有無に関係なく最初からある空の live region が受ける。
+    let live = r#"<p class="visually-hidden" role="status" data-next-status></p>"#;
+    assert!(n.contains(live), "{n}");
+    assert!(!n.contains(r#"role="status" data-next-none"#), "{n}");
+    let js = fx.get("/assets/app.js").await.body;
+    assert!(js.contains("[data-next-status]"));
+    let doctor = fx.get("/doctor").await.body;
+    assert!(doctor.contains(r#"data-doctor-ok="true""#), "{doctor}");
+    // SAFETY: Fx が LOCK を持つ間だけ環境変数を変える（Fx::new が毎回消す）。
+    unsafe { env::set_var("HOOK_STUB_AUTH_EXIT", "1") };
+    let doctor = fx.get("/doctor").await.body;
+    unsafe { env::remove_var("HOOK_STUB_AUTH_EXIT") };
+    assert!(doctor.contains(r#"data-doctor-ok="false""#), "{doctor}");
     assert!(!n.contains("<ol"), "{n}");
     assert!(n.contains(r#"href="/doctor""#), "{n}");
     // 最新の保守が失敗したリポジトリは、その詳細へ。
@@ -4043,6 +4070,7 @@ async fn home_next_actions_follow_the_state_and_link_to_the_fix() {
     let n = next(&fx.get("/").await.body);
     assert!(n.contains(r#"<li><a href="/settings/history">"#), "{n}");
     assert_eq!(n.matches("<li>").count(), 1, "{n}");
+    assert!(!n.contains("data-doctor-check"), "{n}");
     // 旧形式は設定の保存で新形式になる。
     let legacy = format!(
         "schema = 3\n[[repository]]\nroot = '{}'\n[enrollment]\npolicy = 'all'\n",
@@ -5240,6 +5268,18 @@ async fn runs_page_filters_by_repository_and_pages_with_before() {
 async fn runs_page_filters_to_runs_that_need_attention() {
     let fx = Fx::new().await;
     let root = fx.enable(&fx.repo).await;
+    let none = fx.get("/history?attention=1").await.body;
+    assert!(
+        none.contains("要対応の保守はありません。")
+            && !none.contains("保守の記録はまだありません。"),
+        "{none}"
+    );
+    assert!(
+        fx.get("/history")
+            .await
+            .body
+            .contains("保守の記録はまだありません。")
+    );
     let key = scriptura::timing::repo_key(Path::new(&root)).unwrap();
     let db = scriptura::maintenance::open_state_db().unwrap();
     for i in 0..55 {
@@ -6169,6 +6209,8 @@ fn stylesheet_keeps_layout_rules() {
         "--radius-panel:",
         ".notice.lead",
         ".badge.status-ok, .badge.status-warn, .badge.status-fail",
+        // 朱は失敗だけ。理由が付いた成功・棄却・保留は墨にする。
+        ".badge.status-warn + .error-text, .state-quiet + .error-text { color: var(--ink); }",
     ] {
         assert!(css.contains(needle), "{needle}");
     }
@@ -6395,6 +6437,13 @@ async fn activity_fragment_marks_the_latest_run_so_the_page_can_refresh_history(
     let first = latest(&fx.get("/activity").await.body);
     assert!(!first.is_empty());
     assert_eq!(latest(&fx.get("/").await.body), first);
+    let with_runs = fx.get("/activity?runs=1").await.body;
+    assert_eq!(latest(&with_runs), first);
+    let parts: Vec<&str> = first.splitn(3, '-').collect();
+    assert!(
+        parts.len() == 3 && parts[0].parse::<i64>().is_ok() && parts[1] == "1",
+        "id-attempts-finished_at: {first}"
+    );
     scriptura::runlog::record(&db, &sample_run("D:/any/repo", "proposed", None)).unwrap();
     let second = latest(&fx.get("/activity").await.body);
     assert!(!second.is_empty() && second != first, "{first} {second}");

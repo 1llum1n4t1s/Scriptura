@@ -1,11 +1,3 @@
-// 管理画面の常駐（`scriptura ui --tray`）。タスクトレイ（Windows）・メニューバー（macOS）にアイコンを置く。
-//
-// 方式: トレイ用の crate は足さず、OS の API を直接使う（Windows は `Shell_NotifyIconW`、macOS は AppKit の
-// `NSStatusItem`）。Linux は対応しない（デスクトップごとにトレイの仕様が違うため。`--tray` は拒否する）。
-//
-// このモジュールが扱うのはアイコンとメニューだけ。サーバーの起動・終了・セッションは `ui` の側にあり、
-// ここからは [`Control`] を通してだけ触る（開く＝使い捨て鍵を発行し直してブラウザーを開く、終了＝通知）。
-// メニューの文言は表示言語の辞書（`ui.tray.*`）から取る。
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

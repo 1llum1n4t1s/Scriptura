@@ -92,7 +92,6 @@ fn referenced_keys() -> BTreeSet<String> {
     files_under(&root().join("src"), "rs", &mut sources);
     files_under(&root().join("templates"), "html", &mut sources);
     for path in sources {
-        // locale.rs はマクロ・関数の定義とその説明（例のキー）を含むので、参照の走査から外す。
         if path.ends_with("locale.rs") && path.parent().is_some_and(|p| p.ends_with("src")) {
             continue;
         }
@@ -106,7 +105,6 @@ fn referenced_keys() -> BTreeSet<String> {
         ] {
             let mut rest = text.as_str();
             while let Some(at) = rest.find(marker) {
-                // `format!(` の `t!(` のように、別の識別子の末尾に一致したものは参照ではない。
                 let is_suffix = rest[..at]
                     .chars()
                     .next_back()
@@ -115,7 +113,6 @@ fn referenced_keys() -> BTreeSet<String> {
                 if is_suffix {
                     continue;
                 }
-                // tr_in は第 1 引数が言語なので、最初の文字列リテラルまで読み飛ばす。
                 let candidate = rest.trim_start();
                 let literal = if marker == "tr_in(" {
                     candidate.find('"').map(|i| &candidate[i..])
@@ -156,7 +153,6 @@ fn tags_are_unique_round_trip_and_cookie_values_are_validated() {
         assert_eq!(Language::from_tag(language.tag()), Some(language));
         assert!(!language.native_name().is_empty());
     }
-    // Cookie の値は完全一致のタグだけ（`ja-JP` や任意の文字列は受け付けない）。
     assert_eq!(Language::from_tag("ja-JP"), None);
     assert_eq!(Language::from_tag("../x"), None);
 }
@@ -188,7 +184,6 @@ fn language_tags_follow_the_shared_matching_rules() {
     }
     assert_eq!(locale::supported("it"), None);
     assert_eq!(locale::supported("*"), None);
-    // ロケール変数: C・POSIX・空は判定材料にならず、未対応の言語は英語。
     for value in ["", "C", "C.UTF-8", "POSIX"] {
         assert_eq!(locale::parse(value), None, "{value:?}");
     }
@@ -230,7 +225,6 @@ fn cli_language_order_is_override_then_lc_all_then_lc_messages_then_lang_then_os
         locale::detect_with(env(&all[3..]), || Some(Japanese)),
         Korean
     );
-    // C・POSIX は次の変数へ進み、何も無ければ OS の表示言語、それも無ければ英語。
     let c_then_lang = &[("LC_ALL", "C"), ("LANG", "pt_BR.UTF-8")];
     assert_eq!(
         locale::detect_with(env(c_then_lang), || None),
@@ -238,7 +232,6 @@ fn cli_language_order_is_override_then_lc_all_then_lc_messages_then_lang_then_os
     );
     assert_eq!(locale::detect_with(env(&[]), || Some(Japanese)), Japanese);
     assert_eq!(locale::detect_with(env(&[]), || None), English);
-    // 未対応の言語の指定は、その場で英語に決まる（後ろの変数へは進まない）。
     let unsupported = &[("SCRIPTURA_LANGUAGE", "it"), ("LANG", "ja_JP.UTF-8")];
     assert_eq!(
         locale::detect_with(env(unsupported), || Some(Japanese)),
@@ -364,7 +357,6 @@ mod ui {
         assert_eq!(accept_language(&h), Some(Language::French));
         let h = headers(&[("accept-language", "en;q=0.5, zh-Hant;q=0.9, ja;q=0.1")]);
         assert_eq!(accept_language(&h), Some(Language::ChineseTraditional));
-        // 同じ q なら先に書かれたもの。q=0 と不正な q は使わない。
         let h = headers(&[("accept-language", "ko, es, de;q=0")]);
         assert_eq!(accept_language(&h), Some(Language::Korean));
         let h = headers(&[("accept-language", "de;q=0, ja;q=abc")]);
@@ -382,7 +374,6 @@ mod ui {
         let d = detect(&h, 7468);
         assert_eq!(d.language, Language::German);
         assert_eq!(d.preference, Some(Language::German));
-        // 別のポートの Cookie・不正な値は無視する。
         let other = format!("{}=de", cookie_name(9999));
         let h = headers(&[("cookie", &other), ("accept-language", "ja")]);
         assert_eq!(detect(&h, 7468).language, Language::Japanese);
@@ -391,5 +382,19 @@ mod ui {
         let d = detect(&h, 7468);
         assert_eq!((d.language, d.preference), (Language::English, None));
         assert_eq!(detect(&HeaderMap::new(), 7468).language, Language::English);
+    }
+}
+
+/// ホームの「次にやること」が案内する画面名は、その言語のナビの画面名と一致させる。
+#[test]
+fn next_bypass_names_the_worker_screen_as_the_navigation_does() {
+    for language in Language::ALL {
+        let words = dictionary(language);
+        let (text, screen) = (&words["ui.next.bypass"], &words["ui.nav.worker"]);
+        assert!(
+            text.contains(screen.as_str()),
+            "{}: {text} / {screen}",
+            language.tag()
+        );
     }
 }

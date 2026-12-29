@@ -1,7 +1,3 @@
-// 画面表示用の読み取り（状態 DB の処理済み位置・publication の履歴）。
-//
-// 閲覧は副作用なしにする: 状態 DB は存在するときだけ読み取り専用で開く（`open_state_db` は作成・移行を
-// 伴うので使わない）。publication は JSON を読むだけ。どれも読めなければ空を返す（画面は「記録なし」）。
 use std::path::Path;
 
 use rusqlite::params;

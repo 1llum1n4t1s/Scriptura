@@ -133,7 +133,7 @@ fn layout(
         title: title.into(),
         nav,
         csrf: guard::request_csrf(state),
-        flash: views::flash_text(msg),
+        flash: views::flash(msg),
         broken,
         resident: state.is_resident(),
     }
@@ -647,17 +647,17 @@ pub async fn not_found(State(state): State<AppState>) -> Response {
 
 /// 画面の「終了」。サーバーを止める（実行中の run-now は完了を待つ）。
 pub async fn shutdown(State(state): State<AppState>) -> Response {
-    state.shutdown.notify_one();
+    state.request_page_shutdown();
     html(DonePage {
         layout: layout(&state, crate::t!("ui.title.done"), "", None, None),
     })
 }
 
 // ---------------------------------------------------------------------------
-// 概要
+// ホーム
 // ---------------------------------------------------------------------------
 
-/// 注意すべき設定（概要に出す）。旧形式は、設定を保存し直すまで残る変換だけを示す。
+/// 注意すべき設定（ホームに出す）。旧形式は、設定を保存し直すまで残る変換だけを示す。
 fn warnings(c: &Config, legacy: Option<&LegacyNotice>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(l) = legacy {
@@ -670,7 +670,7 @@ fn warnings(c: &Config, legacy: Option<&LegacyNotice>) -> Vec<String> {
 }
 
 /// ホームの「次にやること」。既存のデータ（設定・既知のリポジトリの最新の保守）だけから作り、
-/// 外部のプロセス（診断など）は起動しない。優先順に並べる。
+/// 外部のプロセス（診断など）は起動しない。優先順に並べる。診断の失敗は、表示の後に app.js の `checkDoctor` が足す。
 fn next_actions(cur: &Current, repos: &[RepoRow], watch_empty: bool) -> Vec<NextAction> {
     let mut out = Vec::new();
     if cur.broken.is_some() {
@@ -721,10 +721,10 @@ fn next_actions(cur: &Current, repos: &[RepoRow], watch_empty: bool) -> Vec<Next
     out
 }
 
-/// 概要の「最近の保守」の件数。
+/// ホームの「最近の保守」の件数。
 const OVERVIEW_RUNS: usize = 5;
 
-/// 概要: 警告 → 最近の保守 + リポジトリ一覧。更新・版・設定ファイルは「アプリ」（`/settings/app`）にある。
+/// ホーム: 警告 → 最近の保守 + リポジトリ一覧。更新・版・設定ファイルは「アプリ」（`/settings/app`）にある。
 pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Response {
     let msg = q.msg;
     render_off(&state, "/", move |s| {
@@ -742,8 +742,9 @@ pub async fn overview(State(state): State<AppState>, Query(q): Query<Msg>) -> Re
         } else {
             warnings(&cur.config, cur.legacy.as_ref())
         };
-        let recent_runs = run_views(&cur.config, &crate::runlog::load(None, None, OVERVIEW_RUNS));
-        let activity = activity_view(&cur.config);
+        let page = crate::runlog::load(None, None, OVERVIEW_RUNS);
+        let activity = activity_view(&cur.config, runs_latest(&page));
+        let recent_runs = run_views(&cur.config, &page);
         let next = next_actions(&cur, &repos, watch_empty);
         OverviewPage {
             layout: layout(
@@ -779,7 +780,7 @@ fn activity_phase_label(phase: &str, fixup: u32) -> String {
 }
 
 /// 「実行中」パネルの内容（読み取りだけ。状態フォルダー・DB・ロックを作らない）。
-fn activity_view(config: &Config) -> ActivityView {
+fn activity_view(config: &Config, runs_latest: String) -> ActivityView {
     let now = crate::timing::now_secs() as u64;
     let records = crate::activity::list();
     let waiting = crate::queue::load();
@@ -855,7 +856,7 @@ fn activity_view(config: &Config) -> ActivityView {
         items,
         processes,
         process_error,
-        runs_latest: runs_latest(),
+        runs_latest,
     }
 }
 
@@ -879,10 +880,10 @@ fn cached_processes() -> Result<Vec<crate::activity::ProcInfo>, ()> {
 }
 
 /// 最新の保守履歴の識別値（新しい履歴が付くか、同じ履歴の試行が増えれば変わる。無ければ空）。
-/// 読み取り専用で、DB を作らない。
-fn runs_latest() -> String {
-    crate::runlog::load(None, None, 1)
-        .rows
+/// 画面に出す一覧と同じ読み取りの先頭行から作る（別々に読むと、間に終わった保守の分だけ識別値が先へ進み、
+/// 一覧が取り直されなくなる）。
+fn runs_latest(page: &crate::runlog::Page) -> String {
+    page.rows
         .first()
         .map(|row| format!("{}-{}-{}", row.id, row.attempts, row.run.finished_at))
         .unwrap_or_default()
@@ -894,18 +895,21 @@ pub struct ActivityQuery {
     runs: Option<String>,
 }
 
-/// 概要の「実行中」パネルの断片。ポーリング用で、無操作の自動終了の時間を延ばさない（guard.rs）。
+/// ホームの「実行中」パネルの断片。ポーリング用で、無操作の自動終了の時間を延ばさない（guard.rs）。
 pub async fn activity(State(state): State<AppState>, Query(q): Query<ActivityQuery>) -> Response {
     let show_runs = q.runs.as_deref() == Some("1");
     render_off(&state, "/", move |s| {
         let cur = current(s);
+        // 識別値と「最近の保守」は同じ読み取りから作る（`runs_latest`）。
+        let page = crate::runlog::load(None, None, OVERVIEW_RUNS);
+        let activity = activity_view(&cur.config, runs_latest(&page));
         let recent_runs = if show_runs {
-            run_views(&cur.config, &crate::runlog::load(None, None, OVERVIEW_RUNS))
+            run_views(&cur.config, &page)
         } else {
             Vec::new()
         };
         ActivityFragment {
-            activity: activity_view(&cur.config),
+            activity,
             show_runs,
             recent_runs,
         }
@@ -1163,7 +1167,7 @@ pub async fn update_install(State(state): State<AppState>, headers: HeaderMap) -
             install.keep();
             // 依頼している間に接続が切れて future が捨てられても、印だけが残らないよう、終了の通知もここで出す
             // （`.await` の後の通知と重なっても `notify_one` は許可を 1 つ貯めるだけ。graceful shutdown は処理中の応答を待つ）。
-            worker_state.shutdown.notify_one();
+            worker_state.request_page_shutdown();
         }
         result
     })
@@ -1186,7 +1190,7 @@ pub async fn update_install(State(state): State<AppState>, headers: HeaderMap) -
         PanelInstall::Untrusted => ("untrusted", crate::t!("ui.updates.untrusted").to_string()),
         PanelInstall::Applying(_) => {
             // 応答を返した後にサーバーを終える（`/shutdown` と同じ経路。実行中の run-now は完了を待つ）。
-            state.shutdown.notify_one();
+            state.request_page_shutdown();
             (
                 "applying",
                 if handoff_key.is_some() {

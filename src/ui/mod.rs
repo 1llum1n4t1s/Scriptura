@@ -1,25 +1,3 @@
-// 管理画面（`scriptura ui`）。
-//
-// 方式: axum + askama の SSR。静的な CSS・フォントと少量の JS は実行ファイルへ埋め込み、CDN は使わない。
-// 既定は常駐しない: `scriptura ui` で起動し、Ctrl+C／画面の「終了」（POST + CSRF）／60 分無操作で終わる。
-// `--tray` を付けると、タスクトレイ（Windows）・メニューバー（macOS）に常駐する（`tray`）。常駐は無操作で
-// 終了せず、セッションも失効させない（開いたままのタブのログインが切れない）。アイコンの「開く」のたびに使い捨て鍵を発行し直す。
-// 更新のインストールで常駐が再起動するときは、`handoff` の引き継ぎ鍵（ハッシュだけをファイルに置く）で新しい版へ自動で入り直す。
-// 常駐でポートの引数が 0 でないときは、さらに `sessions` が、ログインを再起動・PC の再起動・ブラウザーの終了をまたいで保つ
-// （専用の Cookie `scriptura_resident_<port>`（400 日）のトークンの SHA-256 だけを状態フォルダーへ最大 16 件置き、CSRF はトークンから導く。
-// ピン止めしたタブのため）。通常起動は従来どおりプロセスごとのログイン（Max-Age なし）。
-//
-// 設計上の要点:
-// - hook の経路とは独立。hook は画面の有無を一切見ない。画面が触るのは設定ファイル（ops 経由の書き込み）、
-//   状態 DB の読み取り（読み取り専用で開く）、doctor の診断だけ。
-// - tokio ランタイムは `run` の中でだけ作る（hook・CLI の経路では初期化しない）。
-// - 保護はすべて `guard` の 1 か所に集める（Host → Origin／Sec-Fetch-Site → Cookie → CSRF）。
-//   ハンドラ個別の検査にすると、新しい POST を足したときに漏れるため。
-// - 危険な変更の二段階確認は `confirm` の純粋関数 `dangers(before, after)` で設定の差分から判定する
-//   （フォームごとのフラグにしない）。設定を変えない危険操作（run-now の push）は固定で足す。
-// - 閲覧（GET）は副作用なし。状態フォルダー・DB・ロックを作らない。
-// - 応答に秘密値を出さない。remote URL は正規化済み（host/owner/repo）だけ、エンジン由来の自由文は
-//   資格情報らしい部分を伏せてから出す（`views::redact`）。
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
@@ -96,6 +74,8 @@ pub struct Inner {
     pub(crate) last_activity: Mutex<Instant>,
     /// 画面の「終了」で通知する。
     pub(crate) shutdown: tokio::sync::Notify,
+    /// 画面の操作（「終了」・更新の適用）で止める。結果の画面の CSS を取れるように、止めるのを少し待つ。
+    page_exit: AtomicBool,
     /// 常駐（`--tray`）か。常駐は無操作でも終了せずログインも失効させないが、コンソールの URL が無いため、
     /// 401 画面とフッターの文言を常駐用に切り替える。通常起動では false のまま。
     resident: AtomicBool,
@@ -191,6 +171,7 @@ impl AppState {
             jobs: Mutex::new(handlers::Jobs::default()),
             last_activity: Mutex::new(Instant::now()),
             shutdown: tokio::sync::Notify::new(),
+            page_exit: AtomicBool::new(false),
             resident: AtomicBool::new(false),
         };
         (Self(Arc::new(inner)), key)
@@ -440,6 +421,12 @@ impl AppState {
         self.shutdown.notified().await;
     }
 
+    /// 画面の操作による終了を通知する（トレイの「終了」は `shutdown` へ直接通知し、待たせない）。
+    pub(crate) fn request_page_shutdown(&self) {
+        self.page_exit.store(true, Ordering::SeqCst);
+        self.shutdown.notify_one();
+    }
+
     /// 実行中の run-now ジョブがあるか（終了時の案内に使う）。
     pub fn has_running_jobs(&self) -> bool {
         self.jobs.lock().map(|j| j.running() > 0).unwrap_or(false)
@@ -478,7 +465,6 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/site/remove", post(handlers::repos_site_remove))
         .route("/repos/run-now", post(handlers::repo_run_now))
         .route("/repos/view", get(handlers::repo_detail))
-        // リポジトリの登録は廃止した。旧画面の POST は断り、旧 `/repos/{n}` は一覧へ転送する。
         .route("/repos/enable", post(handlers::repos_stale))
         .route("/repos/enrollment", post(handlers::repos_stale))
         .route("/repos/pause", post(handlers::repos_stale))
@@ -528,7 +514,6 @@ pub fn router(state: AppState) -> Router {
         .route("/theme", post(locale::choose_theme))
         .fallback(handlers::not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
-        // 表示言語は保護より外側で決める（拒否ページも同じ言語にする）。
         .layer(middleware::from_fn_with_state(
             state.clone(),
             locale::localize,
@@ -536,10 +521,6 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(guard::security_headers))
         .with_state(state)
 }
-
-// ---------------------------------------------------------------------------
-// 起動（`scriptura ui [--port <n>] [--no-open] [--tray]` / `scriptura ui --autostart on|off`）
-// ---------------------------------------------------------------------------
 
 /// 引数の解釈結果。
 #[derive(Debug, PartialEq, Eq)]
@@ -607,8 +588,6 @@ pub fn run(args: &[String]) -> i32 {
         return autostart_command(on);
     }
     if args.tray {
-        // 常駐の前処理。対応外の OS は拒否し、Windows で専用のコンソール窓を持って起動されたとき
-        // （スタートメニュー・Explorer・更新器からの起動）は、窓を持たない形で起動し直して終わる。
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             eprintln!("{}", crate::t!("ui.cli.tray_unsupported"));
@@ -651,7 +630,6 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     });
-    // spawn_blocking の run-now が残っていれば、ランタイムの破棄が完了を待つ（保守の途中で切らない）。
     drop(runtime);
     code
 }
@@ -721,6 +699,9 @@ fn announce(port: u16, key: &str, open: bool, resident: bool) {
     }
 }
 
+/// 画面の操作で止めるときに、結果の画面の CSS などを返すために待つ時間。
+const PAGE_EXIT_GRACE: Duration = Duration::from_secs(1);
+
 /// サーバーの本体。`resident`（常駐）では 60 分無操作でも終了せず、セッションも失効させない。
 async fn serve(listener: tokio::net::TcpListener, state: AppState, resident: bool) -> i32 {
     let app = router(state.clone());
@@ -729,7 +710,6 @@ async fn serve(listener: tokio::net::TcpListener, state: AppState, resident: boo
         let idle = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                // 常駐は終了もログアウトもしない（トレイの「開く」は使い捨て鍵を発行し直すだけ）。
                 if !resident && waiter.idle_for() >= IDLE_LIMIT && !waiter.has_running_jobs() {
                     println!("{}", crate::t!("ui.cli.idle_exit"));
                     break;
@@ -738,7 +718,12 @@ async fn serve(listener: tokio::net::TcpListener, state: AppState, resident: boo
         };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => println!("{}", crate::t!("ui.cli.exit_ctrl_c")),
-            _ = waiter.shutdown_requested() => println!("{}", crate::t!("ui.cli.exit_button")),
+            _ = waiter.shutdown_requested() => {
+                println!("{}", crate::t!("ui.cli.exit_button"));
+                if waiter.page_exit.load(Ordering::SeqCst) {
+                    tokio::time::sleep(PAGE_EXIT_GRACE).await;
+                }
+            }
             _ = idle => {}
         }
         if waiter.has_running_jobs() {
@@ -777,8 +762,6 @@ fn run_resident(runtime: tokio::runtime::Runtime, args: Args) -> i32 {
     let (listener, port) = match runtime.block_on(bind(args.port)) {
         Ok(bound) => bound,
         Err(message) => {
-            // 既に常駐中なら、2 つ目は起動しない。ブラウザーを開く起動なら既存の常駐へ「開く」を頼む
-            // （`--no-open` のログオン時の起動などは、黙って終わる）。
             if tray::notify_existing(args.open) {
                 if args.open {
                     println!("{}", crate::t!("ui.cli.tray_already"));
@@ -792,7 +775,6 @@ fn run_resident(runtime: tokio::runtime::Runtime, args: Args) -> i32 {
     let (state, key) = AppState::new(Store::current(), port);
     state.set_resident();
     state.adopt_handoff();
-    // `--port 0`（実ポートが毎回変わる）と、それを引き継ぐ `--session-only` ではログインを保存しない。
     if args.port != 0 && !args.session_only {
         state.adopt_sessions();
     }
@@ -810,15 +792,12 @@ fn run_resident(runtime: tokio::runtime::Runtime, args: Args) -> i32 {
     let tray_failed = match tray::run(&control) {
         Ok(()) => false,
         Err(e) => {
-            // アイコンを出せない常駐は、止める手段が画面の「終了」しか無くなる。常駐をやめて終わる。
             eprintln!("{}", crate::t!("ui.cli.tray_failed", error = e));
             true
         }
     };
-    // トレイが終わったらサーバーも止める（サーバーが先に止まっていれば何も起きない）。
     state.shutdown.notify_one();
     let code = runtime.block_on(server).unwrap_or(1);
-    // spawn_blocking の run-now が残っていれば、ランタイムの破棄が完了を待つ（保守の途中で切らない）。
     drop(runtime);
     if tray_failed { 1 } else { code }
 }
@@ -838,12 +817,9 @@ pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool
     let mut c = Command::new(exe);
     c.args(resident_args(port, open, session_only))
         .arg("--detached");
-    // 標準入出力は null に差し替える（呼び出し元のパイプを常駐が持ち続けないように）。Rust が開く他の
-    // ファイル記述子は close-on-exec なので引き継がれない。
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // 端末の Ctrl+C を受けないよう、別のプロセスグループにする。
     c.process_group(0);
     c.spawn().is_ok()
 }
@@ -867,7 +843,6 @@ pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    // Windows のパスに `"` は含まれないので、実行ファイルを引用符で囲めば足りる。引数は空白を含まない定数と数字だけ。
     let mut line = format!("\"{}\"", exe.display());
     for arg in resident_args(port, open, session_only)
         .iter()
@@ -884,8 +859,6 @@ pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
-    // 文字列は null 終端で、コマンドラインは書き換え可能なバッファ（CreateProcessW の要件）。環境と作業フォルダーは
-    // 呼び出し元のものを引き継ぐ（SCRIPTURA_HOME などの隔離を保つ）。
     let ok = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -903,7 +876,6 @@ pub fn spawn_resident(port: Option<u16>, open: bool, session_only: bool) -> bool
     if ok == 0 {
         return false;
     }
-    // 子の終了は待たない。受け取ったハンドルだけを閉じる。
     unsafe {
         CloseHandle(info.hThread);
         CloseHandle(info.hProcess);
@@ -966,8 +938,6 @@ fn open_browser(url: &str) -> bool {
         .spawn()
     {
         Ok(mut child) => {
-            // 常駐中は「開く」のたびに起動するため、終了を待つ者がいないと Unix ではゾンビが残る。
-            // 短命のスレッドで回収する（待たずに戻る。スレッドを作れなければ回収は諦める）。
             let _ = std::thread::Builder::new()
                 .name("open-browser-reaper".into())
                 .spawn(move || {
@@ -1014,7 +984,6 @@ mod tests {
         assert!(parse_args(&s(&["--port"])).is_err());
         assert!(parse_args(&s(&["--port", "70000"])).is_err());
         assert!(parse_args(&s(&["--json"])).is_err());
-        // 常駐と自動起動の引数。
         let tray = parse_args(&s(&["--tray", "--detached", "--no-open"])).unwrap();
         assert!(tray.tray && tray.detached && !tray.open);
         assert_eq!(
@@ -1027,7 +996,6 @@ mod tests {
         );
         assert!(parse_args(&s(&["--autostart"])).is_err());
         assert!(parse_args(&s(&["--autostart", "maybe"])).is_err());
-        // 常駐の起動引数（更新後の再起動にも使う）は、自分の引数の解釈で受け付けられる形になる。
         #[cfg(any(windows, target_os = "macos"))]
         {
             assert_eq!(

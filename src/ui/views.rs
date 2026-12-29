@@ -10,6 +10,13 @@ use std::sync::LazyLock;
 use askama::Template;
 use regex::Regex;
 
+/// 直前の操作の結果の通知。
+pub struct Flash {
+    pub text: &'static str,
+    /// 状態クラス（`status-ok` / `status-warn`）。何も変わらなかった通知は空（中立）。
+    pub class: &'static str,
+}
+
 /// 全画面共通の枠の値。
 pub struct Layout {
     pub title: String,
@@ -18,7 +25,7 @@ pub struct Layout {
     /// 全フォームに埋め込む CSRF トークン。
     pub csrf: String,
     /// 直前の操作の結果（固定文言だけ。URL の値をそのまま出さない）。
-    pub flash: Option<&'static str>,
+    pub flash: Option<Flash>,
     /// 設定ファイルが壊れているときの注意（先頭行だけ）。
     pub broken: Option<String>,
     /// 常駐（`--tray`）か。フッターの文言を切り替える。
@@ -121,8 +128,9 @@ pub(crate) fn format_time_in(raw: &str, tz: &jiff::tz::TimeZone, seconds: bool) 
 }
 
 /// 直前の操作の結果の文言（`?msg=` のコード → 固定文言）。未知のコードは表示しない。
-pub fn flash_text(code: Option<&str>) -> Option<&'static str> {
-    Some(match code? {
+pub fn flash(code: Option<&str>) -> Option<Flash> {
+    let code = code?;
+    let text = match code {
         "saved" => crate::t!("ui.flash.saved"),
         "unchanged" => crate::t!("ui.flash.unchanged"),
         "restored" => crate::t!("ui.flash.restored"),
@@ -135,7 +143,13 @@ pub fn flash_text(code: Option<&str>) -> Option<&'static str> {
         "models_nokey" => crate::t!("ui.flash.models_nokey"),
         "models_busy" => crate::t!("ui.flash.models_busy"),
         _ => return None,
-    })
+    };
+    let class = match code {
+        "unchanged" => "",
+        "models_failed" | "models_nokey" | "models_busy" => "status-warn",
+        _ => "status-ok",
+    };
+    Some(Flash { text, class })
 }
 
 /// 画面下部（フッター）の言語の選択欄の選択肢（先頭は「自動」。言語名はその言語自身の表記で、訳さない）。
@@ -260,7 +274,7 @@ pub struct ConfirmPage {
     pub back: String,
 }
 
-/// 確認画面の危険 1 行。括弧より前（操作と対象のパス）を強調し、括弧の補足は通常の太さにする。
+/// 確認画面の危険 1 行。括弧の補足より前（操作と対象のパス）を強調し、補足は通常の太さにする。
 /// 文言は変えず、先頭側を `\` と `/` の後で折り返せる断片に分けるだけ（長いパスが語の途中で折れないように）。
 pub struct DangerLine {
     pub lead: Vec<String>,
@@ -269,8 +283,7 @@ pub struct DangerLine {
 
 impl DangerLine {
     pub fn new(text: &str) -> Self {
-        let cut = text.find(['（', '(']).unwrap_or(text.len());
-        let (lead, note) = text.split_at(cut);
+        let (lead, note) = text.split_at(note_start(text));
         let mut parts = Vec::new();
         let mut cur = String::new();
         for c in lead.chars() {
@@ -287,6 +300,27 @@ impl DangerLine {
             note: note.to_string(),
         }
     }
+}
+
+/// 補足の開始位置。閉じ括弧で終わる文は、対応する開き括弧を深さを数えて後ろから探す（パスに括弧があっても
+/// 途中で切らない）。それ以外と、対応が取れない文は、最初の開き括弧。
+fn note_start(text: &str) -> usize {
+    if text.ends_with([')', '）']) {
+        let mut depth = 0usize;
+        for (i, c) in text.char_indices().rev() {
+            match c {
+                ')' | '）' => depth += 1,
+                '(' | '（' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    text.find(['（', '(']).unwrap_or(text.len())
 }
 
 #[derive(Template)]
@@ -321,7 +355,7 @@ pub struct WatchFolder {
     pub missing: bool,
 }
 
-/// 概要: 警告 → 最近の保守（新しい順 5 件）+ リポジトリ一覧。
+/// ホーム: 警告 → 最近の保守（新しい順 5 件）+ リポジトリ一覧。
 #[derive(Template)]
 #[template(path = "ui/overview.html")]
 pub struct OverviewPage {
@@ -819,6 +853,30 @@ impl OverviewPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn danger_note_is_the_trailing_parenthesis_group() {
+        for (lead, note) in [
+            ("Add D:/a (x86)/b to the folders ", "(a (nested) note)"),
+            ("监视 D:/软件（旧）/库 ", "（说明）"),
+            ("D:/a (x)/b を追加します", "（補足（入れ子）です）"),
+            ("設定（bypass）にします", "（補足）"),
+            // 閉じ括弧で終わらない文は、最初の括弧から後ろが補足。
+            ("Run without checks ", "(bypass): it will no longer ask"),
+            ("no parenthesis", ""),
+            ("unbalanced", ")"),
+        ] {
+            let text = format!("{lead}{note}");
+            let line = DangerLine::new(&text);
+            // 「)」だけで開き括弧が無い文は、分けない。
+            let want = if note == ")" {
+                (text.clone(), String::new())
+            } else {
+                (lead.to_string(), note.to_string())
+            };
+            assert_eq!((line.lead.concat(), line.note), want);
+        }
+    }
 
     fn app_page(updates: UpdatePanel) -> String {
         AppPage {

@@ -1,14 +1,3 @@
-// 管理画面の表示言語（共通仕様「8. ローカライズ」の Web 画面の規則）。
-//
-// 判定順: 明示の選択（Cookie `scriptura-language-<port>`）→ `Accept-Language`（q 値つきの最良一致）→ 英語。
-// 判定した言語は、要求 1 件の処理の間だけ `crate::locale::current()` が返すよう task-local で包む
-// （テンプレート・ハンドラ・ops/エンジン由来の文言が同じ言語になる）。spawn_blocking へ渡す処理は
-// task-local が引き継がれないので、ハンドラ側で `crate::locale::scoped` を使って同じ言語を渡す。
-//
-// テーマ（ライト・ダーク）の明示選択も同じ形で Cookie `scriptura-theme-<port>` と `POST /theme` に持つ。
-//
-// 言語の選択欄は `POST /language`（他の POST と同じく guard が Host・Origin・Cookie・CSRF を検査する）。
-// 閲覧（GET）では Cookie を書かない（GET は副作用なしの契約）。
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -151,7 +140,7 @@ pub async fn localize(State(state): State<AppState>, req: Request, next: Next) -
 /// `POST /language`。言語の明示選択を Cookie に保存して、元の画面へ戻す。
 /// `language` は対応言語のタグか `auto`（Cookie を消して自動判定へ戻す）。戻り先はフォームの `back`
 /// （選択欄を描いた GET 画面のパスとクエリ）。安全なパスでなければ（別サイトや `//host` を含む）
-/// 概要へ戻す。
+/// ホームへ戻す。
 pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
     choose_preference(&state, &req, "language", cookie_name(state.port()), |tag| {
         Language::from_tag(tag).map(Language::tag)

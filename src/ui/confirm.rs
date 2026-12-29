@@ -1,10 +1,3 @@
-// 危険な変更の二段階確認と、表示用の行差分。
-//
-// 判定は設定の差分から行う純粋関数 `dangers(before, after)`。フォームごとのフラグにしないので、
-// どの画面から同じ変更をしても（履歴の復元を含む）同じ規則で確認を挟む。
-// 1 回目の POST では書き込まず、変更点の一覧と 1 回限りの nonce を返す。nonce は
-// 「送信先・版・フォーム内容（csrf と confirm を除く）」の SHA-256 に結び付け、10 分で失効する。
-// 2 回目の POST は同じ内容・同じ版でなければ通らない（内容の改変・nonce の使い回しを拒否）。
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -33,8 +26,6 @@ pub fn dangers(before: &Config, after: &Config) -> Vec<String> {
         list.iter().any(|p| normalize_root(p, windows) == key)
     };
     let mut out = Vec::new();
-    // 範囲が広がると、その配下のリポジトリで push のたびに worker が動き、利用料金が発生して、commit と push が
-    // 自動で行われる。広がる前の push は処理しない（広げる操作が記録する）。
     for path in after
         .watch
         .folders
@@ -142,7 +133,6 @@ pub fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
             .chain(b.iter().map(|l| ('+', l.to_string())))
             .collect();
     }
-    // dp[i][j] = a[i..] と b[j..] の LCS の長さ。
     let (n, m) = (a.len(), b.len());
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {

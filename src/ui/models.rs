@@ -1,15 +1,3 @@
-// worker 設定のモデル名の選択肢（固定の一覧 + 明示の更新操作で取得した一覧）。
-//
-// 1 文字違いで worker が動かなくなる値（モデル名）は、自由入力ではなく選択肢から選ばせる。取得の考え方は
-// ReplaceTranslator（providers.js の buildModelsRequest / parseModels / filterTranslationModels、
-// service_worker.js の sortNewest）と同じ:
-// - 通信するのは明示の更新操作（POST /settings/worker/models）のときだけ。画面を開いても通信しない。
-// - 失敗したら古い取得結果（プロセス内メモリ）、無ければ固定の一覧に戻す。
-// - ID が `claude-` で始まり、埋め込み・音声・画像などと `latest` を含むものを除き、作成日時の新しい順に上位 10 件。
-//
-// Scriptura は Anthropic の API キーを保存・設定しない。キーは環境変数 `ANTHROPIC_API_KEY` が既にあるときだけ
-// 使い、値は保存・ログ・画面・エラー文のどこにも出さない（エラーは種別だけに丸める）。取得結果はディスクへ
-// 書かない（プロセス内のキャッシュだけ）。
 use std::{
     sync::{
         Mutex,
@@ -221,7 +209,6 @@ pub fn parse_top(body: &str) -> Result<Vec<Fetched>, RefreshError> {
     });
     static ROLLING: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"(?i)latest").unwrap());
-    // `--model` へ渡す値なので、ID は安全な文字だけに限る（改ざん・想定外の応答への備え）。
     static SAFE_ID: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^claude-[A-Za-z0-9._\-]{1,90}$").unwrap());
     let json: Value = serde_json::from_str(body).map_err(|_| RefreshError::Parse)?;
@@ -256,7 +243,6 @@ pub fn parse_top(body: &str) -> Result<Vec<Fetched>, RefreshError> {
             },
         ));
     }
-    // 作成日時の新しい順（同時刻は応答の順を保つ安定ソート）。
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows.into_iter().take(TOP).map(|(_, f)| f).collect())
 }
@@ -412,7 +398,6 @@ mod tests {
         let (url, handle) = stub("200 OK", "not json".into());
         assert_eq!(fetch(&url, "k"), Err(RefreshError::Parse));
         handle.join().unwrap();
-        // 繋がらない（待ち受けの無いポート）は Network。
         let closed = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/", l.local_addr().unwrap())

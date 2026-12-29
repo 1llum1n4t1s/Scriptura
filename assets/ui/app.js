@@ -1,6 +1,6 @@
 "use strict";
 // Scriptura 管理画面の少量の JS（CSP で同一オリジンのファイルだけを許可。インライン script は使わない）。
-// 役割は文字数カウンター・選択欄とチェックボックスの自動送信・「アプリ」画面の「アプリの更新」パネルの操作・概要の「実行中」パネルと実行状況の自動更新・ページ遷移の View Transitions の名前付けだけ。送信内容の検査はすべてサーバー側で行う（ここでの表示は目安）。
+// 役割は文字数カウンター・選択欄とチェックボックスの自動送信・「アプリ」画面の「アプリの更新」パネルの操作・ホームの「次にやること」への診断の失敗の追加・「実行中」パネルと実行状況の自動更新・ページ遷移の View Transitions の名前付けだけ。送信内容の検査はすべてサーバー側で行う（ここでの表示は目安）。
 // 単位の文言は表示言語に合わせてサーバーが body の data 属性に入れる（CSP のためインライン script は使わない）。
 (() => {
   const encoder = new TextEncoder();
@@ -51,6 +51,8 @@
     if (panel) setupUpdates(panel);
     const activity = document.querySelector("[data-activity]");
     if (activity) setupActivity(activity);
+    const next = document.querySelector("[data-doctor-check]");
+    if (next) checkDoctor(next);
     const job = document.querySelector("[data-job]");
     if (job) setupJob(job);
   });
@@ -91,7 +93,58 @@
     event.viewTransition.finished.finally(() => { target.style.viewTransitionName = ""; });
   });
 
-  // 概要の「実行中」パネル。2 秒ごとに GET /activity（サーバーが作る HTML の断片）を取り、パネルの中身だけを置き換える。
+  // ホームの「次にやること」に診断の失敗を足す。診断は外部のプロセスを起動して時間がかかるので、ホームの表示は
+  // 待たせず、開いた後に 1 回だけ GET /doctor（診断の画面と同じ結果）を取る。結果が出るまでは「対応なし」と言わない。
+  async function checkDoctor(panel) {
+    const none = panel.querySelector("[data-next-none]");
+    const noneText = none ? none.textContent : "";
+    // 読み上げは、最初から空で置いてある status にだけ出す（失敗と「確認できない」のときだけ）。
+    const status = panel.querySelector("[data-next-status]");
+    const announce = message => { if (status) status.textContent = message; };
+    if (none) none.textContent = panel.dataset.checking;
+    let ok = null;
+    try {
+      const response = await fetch("/doctor", {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { "Accept": "text/html" },
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      const result = doc.querySelector("[data-doctor-ok]");
+      if (result) ok = result.dataset.doctorOk === "true";
+    } catch (_) { /* 確認できなかったものとして示す */ }
+    if (ok === true) {
+      if (none) none.textContent = noneText;
+      return;
+    }
+    if (ok === null) {
+      announce(panel.dataset.unknown);
+      if (none) { none.textContent = panel.dataset.unknown; return; }
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = panel.dataset.unknown;
+      panel.querySelector(".next-list").after(note);
+      return;
+    }
+    announce(panel.dataset.failed);
+    const link = document.createElement("a");
+    link.href = "/doctor";
+    link.textContent = panel.dataset.failed;
+    const item = document.createElement("li");
+    item.append(link);
+    let list = panel.querySelector(".next-list");
+    if (!list) {
+      list = document.createElement("ol");
+      list.className = "next-list";
+      none.after(list);
+      none.remove();
+    }
+    list.prepend(item);
+  }
+
+  // ホームの「実行中」パネル。2 秒ごとに GET /activity（サーバーが作る HTML の断片）を取り、パネルの中身だけを置き換える。
   // 経過・残りの秒は取得の間も 1 秒ごとにここで進める（サーバー時刻との差を補正）。JS が無い環境では、開いた時点の表示のまま。
   function setupActivity(panel) {
     const POLL_MS = 2000;
