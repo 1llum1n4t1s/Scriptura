@@ -110,15 +110,15 @@ chmod 755 "$appimage"
 # 版付きの不変名の AppImage も置く（固定名は最新版を指す URL として毎回置き換える）。
 cp "$appimage" "$packages/$pack_id-$version-$channel.AppImage"
 
-# nupkg を、アプリが適用前に行うのと同じ規則で確かめる: 曖昧な名前が無く、lib/app/ 直下の AppImage がちょうど1つ。
+# nupkg を、アプリが適用前に行うのと同じ規則で確かめる: 曖昧な名前が無く、AppImage が全体でちょうど1つで、それが lib/app/ 直下にある。
 python3 - "$nupkg" <<'PY'
 import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1]).namelist()
 for name in names:
-    if "\\" in name or ":" in name or name.startswith("/") or ".." in name.split("/"):
+    if "\\" in name or ":" in name or any(not part or part.endswith((".", " ")) for part in name.removesuffix("/").split("/")):
         sys.exit(f"Entry name not allowed: {name}")
-appimages = [n for n in names if n.startswith("lib/app/") and "/" not in n[len("lib/app/"):] and n.lower().endswith(".appimage")]
-if len(appimages) != 1:
+appimages = [n for n in names if n.lower().endswith(".appimage")]
+if len(appimages) != 1 or not appimages[0].startswith("lib/app/") or "/" in appimages[0][len("lib/app/"):]:
     sys.exit(f"The package must contain exactly one AppImage: {appimages}")
 PY
 echo 'Unsigned AppImage package (Linux trusts HTTPS and the feed hashes; see trust.rs).'

@@ -4,8 +4,9 @@
 # クラウド鍵で署名するため、SimplySign Desktop の接続やワンタイムコードの手入力が要らない。
 # 事前に `sigilune setup` で Certum アカウントと TOTP 登録情報を資格情報マネージャーへ登録しておく。
 #
-# GitHub Actions では `uses: 1llum1n4t1s/Sigilune@v1` が PATH へ導入し、資格情報は
-# Environment "release" の Secrets を環境変数 SIGILUNE_EMAIL / SIGILUNE_TOTP_URI で渡す。
+# GitHub Actions（release-velopack.yml）では、Sigilune の v1 タグを git で取得して install.ps1 で導入し、
+# 場所を SIGILUNE_EXE で渡す。資格情報は Environment "r2-release" の Secrets を環境変数
+# SIGILUNE_EMAIL / SIGILUNE_TOTP_URI で渡す。
 #
 # 実行ファイルの場所は 環境変数 SIGILUNE_EXE → PATH 上の sigilune.exe → %USERPROFILE%\.local\Sigilune\bin\sigilune.exe の順。
 # 同じフォルダーに sigilune_dlib.dll が必要。

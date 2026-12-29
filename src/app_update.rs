@@ -41,7 +41,8 @@
 //! （`SCRIPTURA_DB` だけで隔離したテストで、実際の状態フォルダーに触れないため）。
 //!
 //! # フィード
-//! 更新元の生成は [`update_source`] の 1 か所に閉じる。
+//! 更新元の生成は [`update_source`] の 1 か所に閉じる。どの更新元も [`source::GuardedSource`] で包み、
+//! フィードの項目の制限・取得直後の署名者の検証・通信の時間制限を足す。
 use crate::{connect, paths};
 use serde_json::{Value, json};
 use std::{
@@ -61,6 +62,8 @@ mod logon;
 pub(crate) mod processes;
 // 登録の要否の判定と状態の読み書き（全 OS 共通）。
 mod registration;
+// 更新元を包む検査と時間制限。
+mod source;
 mod trust;
 
 /// 本番の更新元（バケット直下）。`releases.<channel>.json` と `*-full.nupkg` をここから配信する。
@@ -274,9 +277,13 @@ fn should_check(settings: &AutoUpdateSettings, now: u64) -> bool {
 fn update_source() -> Box<dyn UpdateSource> {
     #[cfg(feature = "update-feed-test")]
     if let Some(directory) = std::env::var_os("SCRIPTURA_UPDATE_FEED_DIR") {
-        return Box::new(velopack::sources::FileSource::new(PathBuf::from(directory)));
+        return Box::new(source::GuardedSource::folder(PathBuf::from(directory)));
     }
-    Box::new(velopack::sources::HttpSource::new(FEED_URL))
+    Box::new(source::GuardedSource::http(
+        FEED_URL,
+        source::FEED_TIMEOUT,
+        source::DOWNLOAD_TIMEOUT,
+    ))
 }
 
 /// 表示用の更新元（feed-test の差し替えも反映する）。
@@ -666,17 +673,59 @@ enum CheckOutcome {
     RemoteIsEmpty,
 }
 
-/// 確認・取得を 1 回行う。新版があれば取得だけして、適用はしない。
-fn check_and_download(manager: &UpdateManager) -> Result<CheckOutcome, String> {
+/// 確認・取得の失敗。
+#[derive(Debug, PartialEq, Eq)]
+enum FetchError {
+    /// 通信・更新元・置き場の不具合。
+    Failed(String),
+    /// 取得したパッケージが署名などの検証に通らなかった（確定させていない）。
+    Untrusted(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(reason) => f.write_str(reason),
+            Self::Untrusted(reason) => write!(f, "untrusted: {reason}"),
+        }
+    }
+}
+
+/// 確定済みの取得ファイルがフィードと一致しなければ消す。Velopack は同名のファイルがあるだけで取得済みと
+/// みなすため、確定後に壊れたファイルは、消さないと取り直されない。呼び出し側が `app-update.lock` を持つ。
+fn discard_mismatched(packages: &Path, asset: &velopack::VelopackAsset) -> std::io::Result<()> {
+    if !source::simple_file_name(&asset.FileName) {
+        return Ok(());
+    }
+    let file = packages.join(&asset.FileName);
+    if fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file())
+        && !source::matches_feed(&file, asset)
+    {
+        fs::remove_file(&file)?;
+    }
+    Ok(())
+}
+
+/// 確認・取得を 1 回行う。新版があれば取得だけして、適用はしない。`packages` は取得先のフォルダー。
+fn check_and_download(
+    manager: &UpdateManager,
+    packages: &Path,
+) -> Result<CheckOutcome, FetchError> {
     let check = manager
         .check_for_updates()
-        .map_err(|error| format!("update check failed: {error}"))?;
+        .map_err(|error| FetchError::Failed(format!("update check failed: {error}")))?;
     Ok(match check {
         UpdateCheck::UpdateAvailable(info) => {
+            discard_mismatched(packages, &info.TargetFullRelease).map_err(|error| {
+                FetchError::Failed(format!("broken update package not removed: {error}"))
+            })?;
             // 取得済みなら即座に戻る。Velopack が .partial から原子的に確定し、フィードのハッシュと照合する。
-            manager
-                .download_updates(&info, None)
-                .map_err(|error| format!("update download failed: {error}"))?;
+            manager.download_updates(&info, None).map_err(
+                |error| match source::untrusted_reason(&error) {
+                    Some(reason) => FetchError::Untrusted(reason.to_string()),
+                    None => FetchError::Failed(format!("update download failed: {error}")),
+                },
+            )?;
             CheckOutcome::Downloaded(info.TargetFullRelease.Version.clone())
         }
         UpdateCheck::NoUpdateAvailable => CheckOutcome::UpToDate,
@@ -684,9 +733,18 @@ fn check_and_download(manager: &UpdateManager) -> Result<CheckOutcome, String> {
     })
 }
 
+/// 導入先の更新元と取得先で、確認・取得を 1 回行う。
+fn fetch(manager: &UpdateManager) -> Result<CheckOutcome, FetchError> {
+    let locator =
+        locate().ok_or_else(|| FetchError::Failed("not a managed installation".to_string()))?;
+    check_and_download(manager, &locator.get_packages_dir())
+}
+
 /// ロックを持った状態で確認・取得し、結果の時刻を記録する（成功・失敗のどちらも 24 時間の間引きに数える）。
-fn checked_cycle(state_dir: &Path, label: &str) -> Result<CheckOutcome, String> {
-    let result = manager().and_then(|manager| check_and_download(&manager));
+fn checked_cycle(state_dir: &Path, label: &str) -> Result<CheckOutcome, FetchError> {
+    let result = manager()
+        .map_err(FetchError::Failed)
+        .and_then(|manager| fetch(&manager));
     // 失敗した時刻も記録し、24 時間は再試行しない。現行版で動き続ける。
     record_attempt(state_dir, result.is_ok());
     match &result {
@@ -697,23 +755,25 @@ fn checked_cycle(state_dir: &Path, label: &str) -> Result<CheckOutcome, String> 
 }
 
 /// 時期なら、ロックを取って確認・取得する（自動の確認。`after_hook` とログオン時の `update-apply` が使う）。
-fn background_cycle(state_dir: &Path, label: &str) {
+/// 戻り値は、今回の取得が検証で拒否された場合の理由。
+fn background_cycle(state_dir: &Path, label: &str) -> Option<String> {
     if !should_check(&load_settings(state_dir), now_unix()) {
-        return;
+        return None;
     }
     // 他のプロセス（別セッションの hook など）が確認・取得中なら何もしない（二重取得しない）。
-    let Some(_lock) = try_lock(state_dir) else {
-        return;
-    };
+    let _lock = try_lock(state_dir)?;
     // ロックを取る間に、別のプロセスが確認を終えていることがある。読み直して判定し直す。
     if !should_check(&load_settings(state_dir), now_unix()) {
-        return;
+        return None;
     }
     // 更新の適用中は、確認・取得も始めない（更新器が導入先のプロセスを終了するため）。
     if applying_now(state_dir) {
-        return;
+        return None;
     }
-    let _ = checked_cycle(state_dir, label);
+    match checked_cycle(state_dir, label) {
+        Err(FetchError::Untrusted(reason)) => Some(reason),
+        _ => None,
+    }
 }
 
 /// `hook` の本処理（`maintenance::run()`）が終わった後に、同期で 1 回だけ呼ぶ。
@@ -731,7 +791,7 @@ pub fn after_hook() {
     }
     let state_dir = paths::state_dir();
     guarded(Some(&state_dir), "auto-update", || {
-        background_cycle(&state_dir, "auto-update")
+        background_cycle(&state_dir, "auto-update");
     });
 }
 
@@ -794,8 +854,9 @@ pub fn update_apply() -> Result<ApplyOutcome, String> {
         return Ok(ApplyOutcome::Disabled);
     }
     // hook がしばらく動いていない利用者のために、ここでも同じ条件で確認・取得する（ネットワークが無くても続ける）。
+    let mut refused = None;
     guarded(Some(&state_dir), "logon-check", || {
-        background_cycle(&state_dir, "logon-check")
+        refused = background_cycle(&state_dir, "logon-check");
     });
     // 確認・取得の後、適用の依頼まで `app-update.lock` を持つ（パネルのインストールなど他の適用と直列にする）。
     let Some(_lock) = try_lock(&state_dir) else {
@@ -807,7 +868,8 @@ pub fn update_apply() -> Result<ApplyOutcome, String> {
     };
     let manager = manager()?;
     let Some(pending) = manager.get_update_pending_restart() else {
-        return Ok(ApplyOutcome::NothingPending);
+        // 取得時に検証で拒否したときは、何も無かったことにせず untrusted（終了コード 2）で知らせる。
+        return Ok(refused.map_or(ApplyOutcome::NothingPending, ApplyOutcome::Untrusted));
     };
     // このプロセスの終了を待って適用する。更新器は別プロセスとして続行する。再起動はしない。ただし、
     // ログオン時の常駐が ON のときだけ、入れ替えの後に更新器が新しい版の常駐を起動する。
@@ -883,7 +945,7 @@ fn apply_pending(
     if !package.is_file() {
         return Err("The pending update package is missing.".into());
     }
-    if let Err(error) = trust::verify_package(&package) {
+    if let Err(error) = trust::verify_package(&package, &locator.get_manifest_id()) {
         log_line(state_dir, &format!("{label}: refused: {error}"));
         return Ok(ApplyOutcome::Untrusted(error.to_string()));
     }
@@ -943,26 +1005,38 @@ pub fn panel_check() -> PanelCheck {
             .check_for_updates()
             .map_err(|error| format!("update check failed: {error}"))
     });
+    finish_panel_check(&state_dir, checked)
+}
+
+/// 画面の確認の結果を記録して返す。新しい版があるときは成功時刻を記録しない（確認は取得しないので、
+/// 記録すると自動の取得が最大 24 時間止まる）。
+fn finish_panel_check(state_dir: &Path, checked: Result<UpdateCheck, String>) -> PanelCheck {
     match checked {
-        Ok(check) => {
-            record_attempt(&state_dir, true);
-            match check {
-                UpdateCheck::UpdateAvailable(info) => {
-                    let version = info.TargetFullRelease.Version.clone();
-                    log_line(&state_dir, &format!("panel-check: update {version}"));
-                    PanelCheck::Available(version)
-                }
-                UpdateCheck::NoUpdateAvailable | UpdateCheck::RemoteIsEmpty => {
-                    log_line(&state_dir, "panel-check: up to date");
-                    PanelCheck::UpToDate
-                }
-            }
+        Ok(UpdateCheck::UpdateAvailable(info)) => {
+            let version = info.TargetFullRelease.Version.clone();
+            log_line(state_dir, &format!("panel-check: update {version}"));
+            PanelCheck::Available(version)
+        }
+        Ok(UpdateCheck::NoUpdateAvailable | UpdateCheck::RemoteIsEmpty) => {
+            record_attempt(state_dir, true);
+            log_line(state_dir, "panel-check: up to date");
+            PanelCheck::UpToDate
         }
         Err(error) => {
-            record_attempt(&state_dir, false);
-            log_line(&state_dir, &format!("panel-check failed: {error}"));
+            record_attempt(state_dir, false);
+            log_line(state_dir, &format!("panel-check failed: {error}"));
             PanelCheck::Failed
         }
+    }
+}
+
+/// 画面のインストールで、取得の後に保留中の版が無いときの結果。取得できたはずの版が保留に現れないのは
+/// 失敗であり、「最新」とは扱わない。
+fn install_without_pending(fetched: &Result<CheckOutcome, FetchError>) -> PanelInstall {
+    match fetched {
+        Ok(CheckOutcome::UpToDate | CheckOutcome::RemoteIsEmpty) => PanelInstall::UpToDate,
+        Ok(CheckOutcome::Downloaded(_)) | Err(FetchError::Failed(_)) => PanelInstall::Failed,
+        Err(FetchError::Untrusted(_)) => PanelInstall::Untrusted,
     }
 }
 
@@ -1006,17 +1080,13 @@ pub fn panel_install(
         }
     };
     // 確認・取得に失敗しても、取得済みの更新があれば続けて適用する（結果は時刻の記録と、更新が無いときの失敗の判定に使う）。
-    let fetched = check_and_download(&manager);
+    let fetched = check_and_download(&manager, &locator.get_packages_dir());
     record_attempt(&state_dir, fetched.is_ok());
     if let Err(error) = &fetched {
         log_line(&state_dir, &format!("panel-install failed: {error}"));
     }
     let Some(pending) = manager.get_update_pending_restart() else {
-        return if fetched.is_err() {
-            PanelInstall::Failed
-        } else {
-            PanelInstall::UpToDate
-        };
+        return install_without_pending(&fetched);
     };
     match apply_pending(
         &locator,
@@ -1126,7 +1196,7 @@ pub fn update_command(action: UpdateAction) -> Result<Value, String> {
                 Err(error) => json!({
                     "ok": false, "action": "check", "status": "failed", "managed": true,
                     "currentVersion": context.version,
-                    "error": error,
+                    "error": error.to_string(),
                     "message": crate::t!("setup.check_failed"),
                 }),
             })
@@ -1600,6 +1670,315 @@ mod tests {
         let items = doctor_items(true, true);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["id"], "setup");
+    }
+
+    /// 正規の形（nuspec・主実行ファイル・Squirrel.exe）で未署名のダミー nupkg。
+    fn dummy_package(version: &str) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let nuspec = format!(
+            "<?xml version=\"1.0\"?><package><metadata><id>ScripturaTest</id><version>{version}</version><mainExe>scriptura.exe</mainExe><channel>win</channel></metadata></package>"
+        );
+        for (name, body) in [
+            ("ScripturaTest.nuspec", nuspec.as_str()),
+            ("lib/app/scriptura.exe", "unsigned main"),
+            ("lib/app/Squirrel.exe", "unsigned updater"),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// フィードの 1 項目（ハッシュとサイズは `bytes` のもの）。
+    fn asset(dir: &Path, file_name: &str, kind: &str, bytes: &[u8]) -> velopack::VelopackAsset {
+        let file = dir.join("hash-input");
+        fs::write(&file, bytes).unwrap();
+        let (sha1, sha256) = velopack::misc::calculate_sha1_sha256(&file).unwrap();
+        velopack::VelopackAsset {
+            PackageId: "ScripturaTest".into(),
+            Version: "1.0.1".into(),
+            Type: kind.into(),
+            FileName: file_name.into(),
+            SHA1: sha1,
+            SHA256: sha256,
+            Size: bytes.len() as u64,
+            ..Default::default()
+        }
+    }
+
+    struct MockSource {
+        assets: Vec<velopack::VelopackAsset>,
+        body: Vec<u8>,
+    }
+
+    impl UpdateSource for MockSource {
+        fn get_release_feed(
+            &self,
+            _: &str,
+            _: &velopack::bundle::Manifest,
+            _: &str,
+        ) -> Result<velopack::VelopackAssetFeed, velopack::Error> {
+            Ok(velopack::VelopackAssetFeed {
+                Assets: self.assets.clone(),
+            })
+        }
+
+        fn download_release_entry(
+            &self,
+            _: &velopack::VelopackAsset,
+            local_file: &Path,
+            _: Option<std::sync::mpsc::Sender<i16>>,
+        ) -> Result<(), velopack::Error> {
+            fs::write(local_file, &self.body)?;
+            Ok(())
+        }
+    }
+
+    /// `dir` を導入先に見立てた UpdateManager（版 1.0.0。Update.exe は印の内容）。
+    fn test_manager(dir: &Path, source: MockSource) -> UpdateManager {
+        fs::write(dir.join("Update.exe"), "original updater").unwrap();
+        fs::write(
+            dir.join("sq.version"),
+            "<?xml version=\"1.0\"?><package><metadata><id>ScripturaTest</id><version>1.0.0</version><mainExe>scriptura.exe</mainExe><channel>win</channel></metadata></package>",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("packages")).unwrap();
+        UpdateManager::new_boxed(wrap(source), None, Some(test_config(dir))).unwrap()
+    }
+
+    fn test_config(dir: &Path) -> velopack::locator::VelopackLocatorConfig {
+        velopack::locator::VelopackLocatorConfig {
+            RootAppDir: dir.to_path_buf(),
+            UpdateExePath: dir.join("Update.exe"),
+            PackagesDir: dir.join("packages"),
+            ManifestPath: dir.join("sq.version"),
+            CurrentBinaryDir: dir.to_path_buf(),
+            IsPortable: true,
+        }
+    }
+
+    fn wrap(mock: MockSource) -> Box<dyn UpdateSource> {
+        let copy = MockSource {
+            assets: mock.assets.clone(),
+            body: mock.body.clone(),
+        };
+        Box::new(source::GuardedSource::new(
+            Box::new(mock),
+            Box::new(copy),
+            source::verify_download,
+        ))
+    }
+
+    /// 署名の検証を通したことにする（未署名のダミーで、取得の他の経路を確かめる）。
+    fn accept(_: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn fetch_in(manager: &UpdateManager, dir: &Path) -> Result<CheckOutcome, FetchError> {
+        check_and_download(manager, &dir.join("packages"))
+    }
+
+    const NAME: &str = "ScripturaTest-1.0.1-full.nupkg";
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_unsigned_download_is_never_kept_nor_allowed_to_replace_the_updater() {
+        let dir = scratch();
+        let body = dummy_package("1.0.1");
+        let assets = vec![asset(&dir, NAME, "Full", &body)];
+        let manager = test_manager(&dir, MockSource { assets, body });
+        let result = fetch_in(&manager, &dir);
+        assert!(
+            matches!(result, Err(FetchError::Untrusted(_))),
+            "{result:?}"
+        );
+        assert_eq!(install_without_pending(&result), PanelInstall::Untrusted);
+        // 確定した nupkg も、取得途中のファイルも残さない。
+        assert!(!dir.join("packages").join(NAME).exists());
+        assert!(
+            !dir.join("packages")
+                .join(NAME)
+                .with_extension("partial")
+                .exists()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("Update.exe")).unwrap(),
+            "original updater"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 署名の検査の読み手と Velopack の読み手で名前が食い違う nupkg は、署名を見る前に拒否し、
+    /// `Update.exe` を置き換えさせない。
+    #[test]
+    fn a_package_whose_entry_names_differ_between_readers_never_replaces_the_updater() {
+        let dir = scratch();
+        let nuspec = "<?xml version=\"1.0\"?><package><metadata><id>ScripturaTest</id><version>1.0.1</version><mainExe>scriptura.exe</mainExe><channel>win</channel></metadata></package>";
+        let body = trust::test_zip::build(&[
+            ("ScripturaTest.nuspec", nuspec, &[]),
+            ("lib/app/scriptura.exe", "main", &[]),
+            (
+                "lib/app/notes.txt",
+                "payload",
+                &["lib/app/notes.dat", "lib/app/Squirrel.exe"],
+            ),
+        ]);
+        let assets = vec![asset(&dir, NAME, "Full", &body)];
+        let source = || MockSource {
+            assets: assets.clone(),
+            body: body.clone(),
+        };
+        test_manager(&dir, source());
+        let guarded = source::GuardedSource::new(Box::new(source()), Box::new(source()), |path| {
+            trust::open_package(path).map(|_| ())
+        });
+        let manager =
+            UpdateManager::new_boxed(Box::new(guarded), None, Some(test_config(&dir))).unwrap();
+        let result = fetch_in(&manager, &dir);
+        assert!(
+            matches!(result, Err(FetchError::Untrusted(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("Update.exe")).unwrap(),
+            "original updater"
+        );
+        assert!(!dir.join("packages").join(NAME).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_feed_with_delta_or_path_like_entries_is_refused() {
+        let body = dummy_package("1.0.1");
+        for (name, kind) in [
+            ("../ScripturaTest-1.0.1-full.nupkg", "Full"),
+            (r"..\ScripturaTest-1.0.1-full.nupkg", "Full"),
+            ("sub/ScripturaTest-1.0.1-full.nupkg", "Full"),
+            ("C:ScripturaTest-1.0.1-full.nupkg", "Full"),
+            ("..", "Full"),
+            ("", "Full"),
+            ("ScripturaTest-1.0.1-delta.nupkg", "Delta"),
+        ] {
+            let dir = scratch();
+            let mut assets = vec![asset(&dir, NAME, "Full", &body)];
+            assets.push(asset(&dir, name, kind, &body));
+            let manager = test_manager(
+                &dir,
+                MockSource {
+                    assets,
+                    body: body.clone(),
+                },
+            );
+            let result = fetch_in(&manager, &dir);
+            assert!(
+                matches!(result, Err(FetchError::Failed(_))),
+                "{name} {kind}: {result:?}"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_silent_server_does_not_block_the_update_source() {
+        // 接続は受け付けるが応答しないサーバー。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel();
+        let dir = scratch();
+        let target = dir.join("download.partial");
+        std::thread::spawn(move || {
+            let limit = Duration::from_millis(500);
+            let source = source::GuardedSource::http(&url, limit, limit);
+            let feed = source.get_release_feed("win", &Default::default(), "id");
+            let package = source.download_release_entry(
+                &velopack::VelopackAsset {
+                    FileName: NAME.into(),
+                    ..Default::default()
+                },
+                &target,
+                None,
+            );
+            let _ = done.send((feed.is_err(), package.is_err()));
+        });
+        let outcome = wait.recv_timeout(Duration::from_secs(30));
+        drop(listener);
+        assert_eq!(outcome, Ok((true, true)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finding_a_new_version_on_the_panel_does_not_delay_the_automatic_download() {
+        let dir = scratch();
+        let found = UpdateCheck::UpdateAvailable(Box::default());
+        assert!(matches!(
+            finish_panel_check(&dir, Ok(found)),
+            PanelCheck::Available(_)
+        ));
+        assert!(should_check(&load_settings(&dir), now_unix()));
+        assert_eq!(
+            finish_panel_check(&dir, Ok(UpdateCheck::NoUpdateAvailable)),
+            PanelCheck::UpToDate
+        );
+        assert!(load_settings(&dir).last_checked_at.is_some());
+        assert_eq!(
+            finish_panel_check(&dir, Err("offline".into())),
+            PanelCheck::Failed
+        );
+        assert!(load_settings(&dir).last_failed_at.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_download_that_leaves_nothing_pending_is_not_reported_as_up_to_date() {
+        assert_eq!(
+            install_without_pending(&Ok(CheckOutcome::Downloaded("1.0.1".into()))),
+            PanelInstall::Failed
+        );
+        assert_eq!(
+            install_without_pending(&Ok(CheckOutcome::UpToDate)),
+            PanelInstall::UpToDate
+        );
+    }
+
+    #[test]
+    fn a_broken_downloaded_package_is_fetched_again() {
+        let dir = scratch();
+        let body = dummy_package("1.0.1");
+        let assets = vec![asset(&dir, NAME, "Full", &body)];
+        // 署名の検証は別のテストで確かめるので、ここでは通す。
+        let source = source::GuardedSource::new(
+            Box::new(MockSource {
+                assets: assets.clone(),
+                body: body.clone(),
+            }),
+            Box::new(MockSource {
+                assets: assets.clone(),
+                body: body.clone(),
+            }),
+            accept,
+        );
+        drop(test_manager(
+            &dir,
+            MockSource {
+                assets,
+                body: body.clone(),
+            },
+        ));
+        let config = test_config(&dir);
+        let manager = UpdateManager::new_boxed(Box::new(source), None, Some(config)).unwrap();
+        let file = dir.join("packages").join(NAME);
+        // 途中で切れた確定済みのファイルと、大きさは同じで中身が違うファイル。
+        let mut flipped = body.clone();
+        flipped[body.len() / 2] ^= 1;
+        for broken in [body[..body.len() / 2].to_vec(), flipped] {
+            fs::write(&file, broken).unwrap();
+            fetch_in(&manager, &dir).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), body);
+            assert!(manager.get_update_pending_restart().is_some());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

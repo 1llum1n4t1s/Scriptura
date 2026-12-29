@@ -167,31 +167,76 @@ cp "$setup" "$packages/$pack_id-$version-osx-Setup.pkg"
 # nupkg を UpdateMac と同じ規則（lib/<任意>/ を外す、*.__symlink はリンクとして復元、ファイルは 755）で展開し、
 # アプリが適用前に行うのと同じ検査を通す。主実行ファイルと UpdateMac はちょうど1つずつであること。
 app="$work/verify/Scriptura.app"
-python3 - "$nupkg" "$app" <<'PY'
+python3 - "$nupkg" "$app" "$pack_id" <<'PY'
 import os, re, sys, zipfile
-nupkg, app = sys.argv[1:]
+import xml.etree.ElementTree as ElementTree
+nupkg, app, pack_id = sys.argv[1:]
 prefix = re.compile(r"lib[\\/][^\\/]*[\\/]")
 main = updater = 0
 links = []
+seen = set()
 with zipfile.ZipFile(nupkg) as archive:
+    # manifest（最初の *.nuspec）の id と mainExe。
+    nuspec = next((info for info in archive.infolist() if info.filename.endswith(".nuspec")), None)
+    if nuspec is None:
+        sys.exit("The package has no manifest.")
+    values = {}
+    for element in ElementTree.fromstring(archive.read(nuspec)).iter():
+        field = element.tag.rsplit("}", 1)[-1]
+        if field in ("id", "mainExe"):
+            if field in values:
+                sys.exit(f"The manifest repeats {field}.")
+            values[field] = element.text or ""
+    if values != {"id": pack_id, "mainExe": "scriptura"}:
+        sys.exit("The manifest has a value that the app does not allow.")
     for info in archive.infolist():
         name = info.filename
-        if "\\" in name or ":" in name or name.startswith("/") or ".." in name.split("/"):
+        if not name.isascii() or "\\" in name or ":" in name or any(not part or part.endswith((".", " ")) for part in name.removesuffix("/").split("/")):
             sys.exit(f"Entry name not allowed: {name}")
+        # 重複は、展開する項目は lib/<任意>/ を除いた書き出し先（リンクは作るリンクのパス）で比べる。
+        extracted = bool(prefix.search(name)) and not name.endswith("/")
+        # 展開は名前の途中の lib/<任意>/ も除くので、展開対象は lib/app/ 配下で、除去が先頭だけのものにする。
+        if extracted and (not name.startswith("lib/app/") or prefix.search(name[len("lib/app/"):])):
+            sys.exit(f"Entry name not allowed: {name}")
+        written = re.sub(r".__symlink$", "", prefix.sub("", name, count=1)) if extracted else name
+        key = (extracted, written.casefold())
+        if key in seen:
+            sys.exit(f"Duplicate entry name: {name}")
+        seen.add(key)
         main += name.lower() == "lib/app/contents/macos/scriptura"
         updater += name.lower() == "lib/app/contents/macos/updatemac"
-        if not prefix.match(name) or name.endswith("/"):
+        if not extracted:
             continue
         relative = prefix.sub("", name, count=1)
         target = os.path.join(app, relative)
-        if relative.endswith(".__symlink"):
-            links.append((target[: -len(".__symlink")], archive.read(info).decode().rstrip("/")))
+        # crate の判定（.__symlink$ の先頭の . は任意の1文字）に合わせる。
+        if re.search(r".__symlink$", relative):
+            links.append((re.sub(r".__symlink$", "", relative), archive.read(info).decode().rstrip("/")))
             continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "wb") as out:
             out.write(archive.read(info))
         os.chmod(target, 0o755)
+# アプリ側（trust.rs の check_mac_links）と同じく、バンドルの外へ出るリンクと、別のリンクを親にする
+# リンクを拒否する。
+link_paths = {link.rstrip("/").lower() for link, _ in links}
 for link, destination in links:
+    parts = link.rstrip("/").lower().split("/")
+    if any("/".join(parts[:end]) in link_paths for end in range(1, len(parts))):
+        sys.exit(f"Link under another link: {link}")
+    if not link.isascii() or not destination.isascii() or not destination or destination.startswith("/") or "\0" in destination:
+        sys.exit(f"Link not allowed: {link}")
+    resolved = parts[:-1]
+    for part in destination.lower().split("/"):
+        if part == "..":
+            # 途中のどこかがリンクなら、".." はリンク先から戻るので見かけより外へ出られる。
+            if not resolved or any("/".join(resolved[:end]) in link_paths for end in range(1, len(resolved) + 1)):
+                sys.exit(f"Link points outside the application: {link}")
+            resolved.pop()
+        elif part not in ("", "."):
+            resolved.append(part)
+for link, destination in links:
+    link = os.path.join(app, link)
     os.makedirs(os.path.dirname(link), exist_ok=True)
     os.symlink(destination, link)
 if main != 1 or updater != 1:

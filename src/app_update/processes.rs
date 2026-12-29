@@ -35,9 +35,13 @@ use std::path::PathBuf;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn normalize(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    text.strip_prefix("//?/")
-        .unwrap_or(&text)
-        .to_ascii_lowercase()
+    match text.strip_prefix("//?/UNC/") {
+        Some(share) => format!("//{share}").to_ascii_lowercase(),
+        None => text
+            .strip_prefix("//?/")
+            .unwrap_or(&text)
+            .to_ascii_lowercase(),
+    }
 }
 
 /// `candidate` が `root` の配下か（`root` 自身は含めない。`/a/b` と `/a/bc` を取り違えない）。
@@ -54,15 +58,15 @@ pub fn is_under(root: &Path, candidate: &Path) -> bool {
 /// 列挙できないとき（権限不足など個々のプロセスの失敗は読み飛ばす）。全体が失敗したら Err。
 #[cfg(not(target_os = "linux"))]
 pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
-    // macOS の proc_pidpath はリンクを解決した実体のパスを返す。導入先のパスにリンク（/var → /private/var
-    // など）が含まれていると前方一致が外れ、「誰も動いていない」と誤って適用してしまうため、実体へ揃える。
-    #[cfg(target_os = "macos")]
+    // macOS の proc_pidpath と Windows の QueryFullProcessImageNameW はリンクを解決した実体のパスを返す。
+    // 導入先のパスにリンク（/var → /private/var、ジャンクションなど）が含まれていると前方一致が外れ、
+    // 「誰も動いていない」と誤って適用してしまうため、実体でも照合する（指定どおりのパスの一致も残す）。
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    #[cfg(target_os = "macos")]
-    let root = canonical.as_path();
     Ok(list_processes()?
         .into_iter()
-        .filter(|(pid, image)| *pid != own_pid && is_under(root, image))
+        .filter(|(pid, image)| {
+            *pid != own_pid && (is_under(root, image) || is_under(&canonical, image))
+        })
         .map(|(pid, _)| pid)
         .collect())
 }
@@ -297,12 +301,14 @@ pub(crate) fn same_image_pids() -> std::io::Result<Vec<u32>> {
     #[cfg(not(target_os = "linux"))]
     {
         let own = std::env::current_exe()?;
-        #[cfg(target_os = "macos")]
-        let own = std::fs::canonicalize(&own).unwrap_or(own);
+        let canonical = normalize(&std::fs::canonicalize(&own).unwrap_or_else(|_| own.clone()));
         let own = normalize(&own);
         Ok(list_processes()?
             .into_iter()
-            .filter(|(_, image)| normalize(image) == own)
+            .filter(|(_, image)| {
+                let image = normalize(image);
+                image == own || image == canonical
+            })
             .map(|(pid, _)| pid)
             .collect())
     }
@@ -527,6 +533,51 @@ mod tests {
             Path::new(r"C:\Users\a\AppData\Local\ScripturaApp2\x.exe")
         ));
         assert!(!is_under(root, root));
+    }
+
+    /// 導入先がジャンクション経由でも、そこから起動した別プロセスを見つけられる。
+    #[cfg(windows)]
+    #[test]
+    fn a_running_process_behind_a_junction_is_detected() {
+        use std::process::{Command, Stdio};
+        let base = std::env::temp_dir().join(format!("scriptura-procs-{}", uuid::Uuid::new_v4()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(
+            Path::new(&system).join(r"System32\PING.EXE"),
+            real.join("ping.exe"),
+        )
+        .unwrap();
+        let link = base.join("link");
+        let made = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut child = Command::new(link.join("ping.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = (0..50).any(|_| {
+            let found = others_in(&link, std::process::id())
+                .unwrap()
+                .contains(&child.id());
+            if !found {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            found
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        // リンク自体を先に外してから、実体を消す。
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(found, "the child process was not detected");
     }
 
     /// 導入先（.app）配下から動いている別プロセスを、リンクを含むパスで指定しても見つけられる。

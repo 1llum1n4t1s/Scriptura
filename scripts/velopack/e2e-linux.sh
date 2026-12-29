@@ -23,13 +23,13 @@
 #      AppImage が 9.0.1 になる。更新後の起動は版だけを更新し、hook の登録はパスが同じなので変えない。保留が無くなれば nothingPending。
 #   E. `uninstall-setup` は予定だけを示し、`--apply` で自分の登録・autostart・登録の状態だけを外す（他者の hook は残る）。
 #
-# 【Rust 側の出力に合わせて要確認】アプリ側（src/app_update*）の実装が確定するまで次を推定で書いている。
-# 実装と食い違ったら、ここの判定だけを直す（シナリオの意図は変えない）:
+# 判定は次のアプリ側（src/app_update*）の出力に合わせて固定している。出力を変えたら、ここの判定も直す
+# （シナリオの意図は変えない）:
 #   1. setup-registration.json: キー名に依存しないよう、「全ての文字列・値の中に AppImage のパス・版・"registered" がある」
 #      という形で判定している（assert_registration）。登録の結果の語は design.md の registered / plugin / failed に従う。
 #   2. app-update.log の「取得した」行: Rust 側の `<label>: Downloaded("9.0.1")` を含む行を数える（DOWNLOAD_LOG_PATTERN）。
-#   3. update-apply の標準出力 JSON: Remnifold と同じ形 {"status":"busy|untrusted|applied|nothingPending","version":...}
-#      を想定（busy は終了コード 0、untrusted は 2）。uninstall-setup は status が planned / removed。
+#   3. update-apply の標準出力 JSON: {"status":"busy|untrusted|applied|nothingPending","version":...}
+#      （busy は終了コード 0、untrusted は 2）。uninstall-setup は status が planned / removed。
 #   4. autostart の .desktop: `X-Scriptura-Executable=<AppImage>` と、SCRIPTURA_HOME を引き継ぐ
 #      `Exec=/usr/bin/env "SCRIPTURA_HOME=..." "<AppImage>" update-apply` の行（Remnifold の logon と同じ書式）。
 #   5. 引数なしの起動は端末でなくても標準入力を待たず終了する（Velopack 管理下では登録と案内の表示だけ）。

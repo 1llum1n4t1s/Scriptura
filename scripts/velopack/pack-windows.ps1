@@ -137,7 +137,7 @@ try {
         $candidate = Join-Path $repo $optional
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { Copy-Item -LiteralPath $candidate -Destination $payload }
     }
-    # packId は作業フォルダー %LOCALAPPDATA%\remnifold と衝突しない名前にする（Velopack の導入先は
+    # packId は設定と状態の置き場 %LOCALAPPDATA%\Scriptura と衝突しない名前にする（Velopack の導入先は
     # %LOCALAPPDATA%\<packId>）。従来の install の導入先（Programs\Scriptura）とも別。
     # 本番はスタートメニュー直下（StartMenuRoot）。テスト用の packId の梱包は None にして、
     # 検証でインストールしても利用者の実プロファイルへ .lnk を作らない（vpk 1.2.161 は `--shortcuts None` を受け付ける）。
@@ -175,31 +175,88 @@ try {
             !$signature.TimeStamperCertificate) {
             throw 'Setup failed Authenticode verification (signer and timestamp).'
         }
-        # アプリ（src/app_update/trust.rs）は適用前に、nupkg 内の全ての PE（.exe・.dll）の署名者を同じ CN で
-        # 照合し、主実行ファイルと更新器（Squirrel.exe）がちょうど1つずつあることも要求する。
-        # 配信前に同じ検査を通し、ここで通らない一式は配信しない（配信すると、全利用者の更新が適用前に拒否される）。
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $nupkg = Join-Path $packages "$PackId-$PackVersion-full.nupkg"
-        $archive = [IO.Compression.ZipFile]::OpenRead($nupkg)
-        try {
-            $names = @($archive.Entries | ForEach-Object { $_.FullName })
-            if (@($names | Where-Object { $_ -ieq 'lib/app/scriptura.exe' }).Count -ne 1) { throw 'The full nupkg must contain exactly one lib/app/scriptura.exe.' }
-            if (@($names | Where-Object { $_ -ieq 'lib/app/Squirrel.exe' }).Count -ne 1) { throw 'The full nupkg must contain exactly one lib/app/Squirrel.exe.' }
+    }
+    # アプリ（src/app_update/trust.rs）は適用前に、nupkg の項目名と manifest の値を確かめ、PE になり得る全ての
+    # ファイルの署名者を同じ CN で照合する。配信前に同じ規則を通し、ここで通らない一式は配信しない
+    # （配信すると、全利用者の更新が適用前に拒否される）。名前と manifest は未署名の梱包でも確かめる。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $nupkg = Join-Path $packages "$PackId-$PackVersion-full.nupkg"
+    $archive = [IO.Compression.ZipFile]::OpenRead($nupkg)
+    try {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $main = 0
+        $updater = 0
+        $squirrels = 0
+        $manifests = @()
+        $nuspec = $null
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            # アプリより厳しく ASCII だけを許す（大小無視の重複の判定を、アプリと食い違わせないため）。
+            if ($name -cmatch '[^\x20-\x7E]|[\\:~]' -or
+                @(($name -replace '/$') -split '/' | Where-Object { $_ -eq '' -or $_ -match '[. ]$' }).Count) {
+                throw "Entry name not allowed: $name"
+            }
+            # 展開は名前の途中の lib/<任意>/ も除くので、展開対象は lib/app/ 配下で、除去が先頭だけのものにする。
+            $written = $name
+            $isExtracted = $name -cmatch 'lib/[^/]*/' -and !$name.EndsWith('/')
+            if ($isExtracted) {
+                if (!$name.StartsWith('lib/app/', [StringComparison]::Ordinal) -or $name.Substring(8) -cmatch 'lib/[^/]*/') {
+                    throw "Entry name not allowed: $name"
+                }
+                $written = $name.Substring(8)
+                if ($written -cmatch '.__symlink$') { throw "Entry name not allowed: $name" }
+                if ($written -ieq 'sq.version') { $manifests += $entry }
+            }
+            if (!$seen.Add("$isExtracted|$written")) { throw "Duplicate entry name: $name" }
+            if ($null -eq $nuspec -and $name.EndsWith('.nuspec', [StringComparison]::Ordinal)) { $nuspec = $entry }
+            if ($name -ieq 'lib/app/scriptura.exe') { $main++ }
+            if ($name -ieq 'lib/app/Squirrel.exe') { $updater++ }
+            if ($name -imatch 'squirrel\.exe$') { $squirrels++ }
+        }
+        if ($main -ne 1 -or $updater -ne 1 -or $squirrels -ne 1) {
+            throw 'The full nupkg must contain exactly one lib/app/scriptura.exe and one lib/app/Squirrel.exe.'
+        }
+        if ($null -eq $nuspec) { throw 'The full nupkg has no manifest.' }
+        foreach ($entry in @($nuspec) + $manifests) {
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { [xml] $manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $value = @{}
+            foreach ($field in 'id', 'mainExe', 'runtimeDependencies', 'title', 'authors', 'shortcutLocations', 'shortcutAumid') {
+                $nodes = @($manifest.SelectNodes("//*[local-name()='$field']"))
+                if ($nodes.Count -gt 1) { throw "$($entry.FullName) repeats $field." }
+                $value[$field] = if ($nodes.Count) { $nodes[0].InnerText } else { '' }
+            }
+            if ($value.id -cne $PackId -or
+                $value.mainExe -cne 'scriptura.exe' -or
+                $value.runtimeDependencies -ne '' -or
+                $value.title -cnotin '', 'Scriptura', $PackId -or
+                $value.authors -cnotin '', 'Kagayoi' -or
+                $value.shortcutLocations -cnotin '', 'None', 'StartMenuRoot' -or
+                $value.shortcutAumid -cnotin '', "velopack.$PackId") {
+                throw "$($entry.FullName) has a value that the app does not allow."
+            }
+        }
+        if ($Sign) {
+            $peExtensions = '.exe', '.dll', '.sys', '.ocx', '.cpl', '.scr', '.com', '.drv', '.efi', '.mui', '.node', '.pyd', '.ax', '.acm', '.tsp', '.winmd'
             $verified = 0
-            foreach ($entry in @($archive.Entries | Where-Object { $_.FullName -match '(?i)\.(exe|dll)$' })) {
+            foreach ($entry in @($archive.Entries | Where-Object { !$_.FullName.EndsWith('/') })) {
                 $extracted = Join-Path $temp ("verify-{0}.bin" -f [Guid]::NewGuid().ToString('N'))
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $extracted)
-                $inner = Get-AuthenticodeSignature -LiteralPath $extracted
-                Remove-Item -LiteralPath $extracted -Force
-                if ($inner.Status -ne 'Valid' -or $inner.SignerCertificate.Subject -notlike "CN=$signerCommonName*") {
-                    throw "$($entry.FullName) inside the full nupkg failed Authenticode verification ($($inner.Status))."
+                $stream = [IO.File]::OpenRead($extracted)
+                try { $isPe = $stream.ReadByte() -eq 0x4D -and $stream.ReadByte() -eq 0x5A } finally { $stream.Dispose() }
+                if ($isPe -or [IO.Path]::GetExtension($entry.FullName) -in $peExtensions) {
+                    $inner = Get-AuthenticodeSignature -LiteralPath $extracted
+                    if ($inner.Status -ne 'Valid' -or $inner.SignerCertificate.Subject -notlike "CN=$signerCommonName*") {
+                        throw "$($entry.FullName) inside the full nupkg failed Authenticode verification ($($inner.Status))."
+                    }
+                    $verified++
                 }
-                $verified++
+                Remove-Item -LiteralPath $extracted -Force
             }
             Write-Host "Verified the signer of $verified executable(s) inside the full nupkg."
-        } finally {
-            $archive.Dispose()
         }
+    } finally {
+        $archive.Dispose()
     }
     Get-FileHash -LiteralPath $setup -Algorithm SHA256
 } finally {
