@@ -19,7 +19,7 @@
   <form method="post" action="/repos/watch/add" class="stack">
     <input type="hidden" name="csrf" value="{{ layout.csrf }}">
     <input type="hidden" name="revision" value="{{ revision }}">
-    <label>{{ crate::locale::tr("ui.repos.folder_label") }}<input name="path" required placeholder="D:\Dev"></label>
+    <label>{{ crate::locale::tr("ui.repos.folder_label") }}<input name="path" required placeholder="{{ crate::ui::views::example_path("") }}"></label>
     <p class="note">{{ crate::locale::tr("ui.repos.folder_note") }}</p>
     <div class="actions"><button class="primary" type="submit">{{ crate::locale::tr("ui.repos.folder_add") }}</button></div>
   </form>
@@ -39,7 +39,7 @@
   <form method="post" action="/repos/exclude/add" class="stack">
     <input type="hidden" name="csrf" value="{{ layout.csrf }}">
     <input type="hidden" name="revision" value="{{ revision }}">
-    <label>{{ crate::locale::tr("ui.repos.exclude_label") }}<input name="path" required placeholder="D:\Dev\Scratch"></label>
+    <label>{{ crate::locale::tr("ui.repos.exclude_label") }}<input name="path" required placeholder="{{ crate::ui::views::example_path("Scratch") }}"></label>
     <div class="actions"><button type="submit">{{ crate::locale::tr("ui.repos.exclude_add") }}</button></div>
   </form>
 </section>
@@ -69,7 +69,7 @@
     <input type="hidden" name="csrf" value="{{ layout.csrf }}">
     <input type="hidden" name="revision" value="{{ revision }}">
     <input type="hidden" name="from" value="watch">
-    <label>{{ crate::locale::tr("ui.watch.site_label") }}<input name="path" required placeholder="D:\Dev\my-site"></label>
+    <label>{{ crate::locale::tr("ui.watch.site_label") }}<input name="path" required placeholder="{{ crate::ui::views::example_path("my-site") }}"></label>
     <div class="actions"><button type="submit">{{ crate::locale::tr("ui.watch.site_add") }}</button></div>
   </form>
 </section>

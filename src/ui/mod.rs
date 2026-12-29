@@ -1,6 +1,6 @@
 // 管理画面（`scriptura ui`）。
 //
-// 方式: axum + askama の SSR。静的な CSS と少量の JS は実行ファイルへ埋め込み、CDN は使わない。
+// 方式: axum + askama の SSR。静的な CSS・フォントと少量の JS は実行ファイルへ埋め込み、CDN は使わない。
 // 既定は常駐しない: `scriptura ui` で起動し、Ctrl+C／画面の「終了」（POST + CSRF）／60 分無操作で終わる。
 // `--tray` を付けると、タスクトレイ（Windows）・メニューバー（macOS）に常駐する（`tray`）。常駐は無操作で
 // 終了せず、セッションも失効させない（開いたままのタブのログインが切れない）。アイコンの「開く」のたびに使い捨て鍵を発行し直す。
@@ -16,7 +16,7 @@
 // - 保護はすべて `guard` の 1 か所に集める（Host → Origin／Sec-Fetch-Site → Cookie → CSRF）。
 //   ハンドラ個別の検査にすると、新しい POST を足したときに漏れるため。
 // - 危険な変更の二段階確認は `confirm` の純粋関数 `dangers(before, after)` で設定の差分から判定する
-//   （フォームごとのフラグにしない）。設定を変えない危険操作（run-now・有効化・登録解除）は固定で足す。
+//   （フォームごとのフラグにしない）。設定を変えない危険操作（run-now の push）は固定で足す。
 // - 閲覧（GET）は副作用なし。状態フォルダー・DB・ロックを作らない。
 // - 応答に秘密値を出さない。remote URL は正規化済み（host/owner/repo）だけ、エンジン由来の自由文は
 //   資格情報らしい部分を伏せてから出す（`views::redact`）。
@@ -38,6 +38,7 @@ use axum::{
 use crate::config::Store;
 
 mod confirm;
+mod extract;
 mod guard;
 mod handlers;
 mod handoff;
@@ -95,7 +96,7 @@ pub struct Inner {
     pub(crate) last_activity: Mutex<Instant>,
     /// 画面の「終了」で通知する。
     pub(crate) shutdown: tokio::sync::Notify,
-    /// 常駐（`--tray`）か。常駐は無操作でも終了せずログインが失効するだけで、コンソールの URL も無いため、
+    /// 常駐（`--tray`）か。常駐は無操作でも終了せずログインも失効させないが、コンソールの URL が無いため、
     /// 401 画面とフッターの文言を常駐用に切り替える。通常起動では false のまま。
     resident: AtomicBool,
 }
@@ -365,6 +366,7 @@ impl AppState {
     }
 
     /// ログインを保存する常駐か（`sessions` が有効）。
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn saves_logins(&self) -> bool {
         self.sessions
             .lock()
@@ -452,6 +454,14 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/app.css", get(handlers::asset_css))
         .route("/assets/app.js", get(handlers::asset_js))
         .route("/assets/icon.png", get(handlers::asset_icon))
+        .route(
+            "/assets/fonts/ibm-plex-sans-jp-3.0.0-regular.woff2",
+            get(handlers::asset_font_regular),
+        )
+        .route(
+            "/assets/fonts/ibm-plex-sans-jp-3.0.0-semibold.woff2",
+            get(handlers::asset_font_semibold),
+        )
         .route("/", get(handlers::overview))
         .route("/activity", get(handlers::activity))
         .route("/repos", get(handlers::repos))

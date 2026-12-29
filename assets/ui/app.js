@@ -34,9 +34,9 @@
   };
   document.addEventListener("DOMContentLoaded", () => {
     for (const counter of document.querySelectorAll(".counter[data-for]")) {
-      const form = counter.closest("form");
-      const area = form && form.querySelector(`textarea[name="${counter.dataset.for}"]`);
-      if (!area) continue;
+      // 欄は別のフォームに属すことも、同じ name が複数あることもあるので、id で結び付ける。
+      const area = document.getElementById(counter.dataset.for);
+      if (!(area instanceof HTMLTextAreaElement)) continue;
       area.addEventListener("input", () => update(area, counter));
       update(area, counter);
     }
@@ -358,10 +358,16 @@
     const waitForRestart = async handoffKey => {
       let wasDown = false;
       const baseline = instance;
-      for (let i = 0; i < 90; i += 1) {
+      // 締め切りは回数ではなく開始の時刻から数える（応答を待つ時間も含めて 180 秒）。
+      const deadline = Date.now() + 180000;
+      while (Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 2000));
         try {
-          const response = await fetch("/", { cache: "no-store", credentials: "same-origin" });
+          const response = await fetch("/", {
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: AbortSignal.timeout(5000),
+          });
           const current = response.headers.get("x-scriptura-instance") || "";
           const replaced = response.status === 200 && baseline !== "" && current !== "" && current !== baseline;
           if (response.status === 401 || (response.status === 200 && wasDown) || replaced) {
@@ -372,7 +378,11 @@
             }
             return;
           }
-        } catch (_) { wasDown = true; /* 停止中・起動中。待ち続ける */ }
+        } catch (error) {
+          // 接続できないのは停止中・起動中。期限切れは応答が遅いだけのことがあるので、落ちたとは扱わない
+          // （遅い旧サーバーの次の 200 を再起動と誤認して、引き継ぎ鍵を旧サーバーへ使わないため）。
+          if (!error || error.name !== "TimeoutError") wasDown = true;
+        }
       }
       show(text("msgDone"));
     };

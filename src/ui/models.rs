@@ -239,8 +239,8 @@ pub fn parse_top(body: &str) -> Result<Vec<Fetched>, RefreshError> {
         }
         let created = m["created_at"]
             .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map_or(0, |t| t.timestamp());
+            .and_then(crate::config::parse_rfc3339)
+            .map_or(0, |(t, _)| t.as_second());
         let name: String = m["display_name"]
             .as_str()
             .unwrap_or_default()

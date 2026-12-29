@@ -26,7 +26,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// 見出しの直後に出す「ここでできること」の 1 行（左レールの行き先と同じ名前の画面だけ。エラー・確認・完了は無し）。
+    /// 見出しの直後に出す「ここでできること」の 1 行（上の帯の行き先と同じ名前の画面だけ。エラー・確認・完了は無し）。
     pub fn lead(&self) -> Option<&'static str> {
         Some(match self.nav {
             "overview" => crate::t!("ui.lead.overview"),
@@ -63,6 +63,22 @@ pub fn redact(text: &str) -> String {
     TOKENS.replace_all(&text, "***").into_owned()
 }
 
+/// 入力例のパス。書式は OS に合わせる（`name` が空なら開発フォルダー自体）。
+pub fn example_path(name: &str) -> String {
+    let (base, separator) = if cfg!(windows) {
+        (r"D:\Dev", '\\')
+    } else if cfg!(target_os = "macos") {
+        ("/Users/you/Dev", '/')
+    } else {
+        ("/home/you/Dev", '/')
+    };
+    if name.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{separator}{name}")
+    }
+}
+
 /// パスの末尾（フォルダー名）。一覧では短い名前で見分け、フルパスは title と小字で添える。区切りは `/` と `\` の両方。
 pub fn folder_name(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -83,31 +99,25 @@ pub fn short_sha(sha: &str) -> String {
 /// そのまま返す（表示だけの整形で、保存形式・CLI の JSON は変えない）。管理画面は 127.0.0.1 なので、
 /// ブラウザーと同じ時計になる。
 pub fn local_time(raw: &str) -> String {
-    format_time_in(raw, &chrono::Local, false)
+    format_time_in(raw, &jiff::tz::TimeZone::system(), false)
 }
 
 /// `local_time` の秒つき（`YYYY-MM-DD HH:MM:SS`）。履歴・進行状況のように秒まで要る箇所向け。
 pub fn local_time_secs(raw: &str) -> String {
-    format_time_in(raw, &chrono::Local, true)
+    format_time_in(raw, &jiff::tz::TimeZone::system(), true)
 }
 
 /// 時刻の整形の本体（タイムゾーンを引数に取り、テストで固定できる）。
-pub(crate) fn format_time_in<Tz>(raw: &str, tz: &Tz, seconds: bool) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
-    match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
-        Ok(t) => t
-            .with_timezone(tz)
-            .format(if seconds {
-                "%Y-%m-%d %H:%M:%S"
-            } else {
-                "%Y-%m-%d %H:%M"
-            })
-            .to_string(),
-        Err(_) => raw.to_string(),
+pub(crate) fn format_time_in(raw: &str, tz: &jiff::tz::TimeZone, seconds: bool) -> String {
+    let Some((time, leap)) = crate::config::parse_rfc3339(raw.trim()) else {
+        return raw.to_string();
+    };
+    let at = tz.to_datetime(time);
+    let mut out = at.strftime("%Y-%m-%d %H:%M").to_string();
+    if seconds {
+        out.push_str(&format!(":{:02}", at.second() + i8::from(leap)));
     }
+    out
 }
 
 /// 直前の操作の結果の文言（`?msg=` のコード → 固定文言）。未知のコードは表示しない。
@@ -149,7 +159,7 @@ pub fn theme() -> Option<&'static str> {
     super::locale::current_theme().map(super::locale::Theme::tag)
 }
 
-/// レールのテーマ切り替えボタン（値・名前・選択中か）。
+/// 下の帯のテーマ切り替えボタン（値・名前・選択中か）。
 pub fn theme_choices() -> Vec<Choice> {
     let current = theme().unwrap_or("auto");
     [
@@ -494,6 +504,8 @@ pub struct CursorRow {
 pub struct EventRow {
     pub at: String,
     pub phase: String,
+    /// 段階の表示名（知らない値は空）。
+    pub phase_label: String,
     pub error: String,
     pub warning: String,
 }
@@ -730,6 +742,18 @@ pub struct DoctorRow {
     /// 表示言語の状態の文言。
     pub status_label: String,
     pub detail: String,
+}
+
+impl DoctorRow {
+    /// 状態クラス。`status-ok` / `status-warn` / `status-fail` だけで、情報（中立）には付けない。
+    pub fn badge_class(&self) -> &'static str {
+        match self.status.as_str() {
+            "ok" => "status-ok",
+            "warn" => "status-warn",
+            "fail" => "status-fail",
+            _ => "",
+        }
+    }
 }
 
 #[derive(Template)]

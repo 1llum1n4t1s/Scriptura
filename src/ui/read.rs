@@ -42,8 +42,8 @@ pub fn unix_text(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
         return String::new();
     }
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    jiff::Timestamp::from_second(secs as i64)
+        .map(|t| t.to_string())
         .unwrap_or_default()
 }
 

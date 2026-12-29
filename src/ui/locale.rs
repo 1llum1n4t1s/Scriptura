@@ -153,14 +153,15 @@ pub async fn localize(State(state): State<AppState>, req: Request, next: Next) -
 /// （選択欄を描いた GET 画面のパスとクエリ）。安全なパスでなければ（別サイトや `//host` を含む）
 /// 概要へ戻す。
 pub async fn choose(State(state): State<AppState>, req: Request) -> Response {
-    choose_preference(&req, "language", cookie_name(state.port()), |tag| {
+    choose_preference(&state, &req, "language", cookie_name(state.port()), |tag| {
         Language::from_tag(tag).map(Language::tag)
     })
 }
 
 /// 明示選択の保存（言語・テーマ共通）。フォームの `key` が `auto` なら Cookie を消し、`parse` が受け付けた
-/// タグなら 1 年保存し、それ以外（未対応・欠落）は 400。保存後は安全な `back` へ 303 で戻す。
+/// タグなら 1 年保存し、それ以外（未対応・欠落）は 400 の案内画面。保存後は安全な `back` へ 303 で戻す。
 fn choose_preference(
+    state: &AppState,
     req: &Request,
     key: &str,
     name: String,
@@ -176,15 +177,23 @@ fn choose_preference(
         .and_then(safe_back)
         .unwrap_or("/")
         .to_string();
+    let refused = || {
+        super::handlers::error_page(
+            state,
+            StatusCode::BAD_REQUEST,
+            crate::t!("ui.error.preference_invalid"),
+            back.clone(),
+        )
+    };
     let cookie = match form.get(key) {
         Some("auto") => format!("{name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
         Some(tag) => match parse(tag) {
             Some(tag) => {
                 format!("{name}={tag}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict")
             }
-            None => return StatusCode::BAD_REQUEST.into_response(),
+            None => return refused(),
         },
-        None => return StatusCode::BAD_REQUEST.into_response(),
+        None => return refused(),
     };
     let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, back)]).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
@@ -251,7 +260,11 @@ pub fn theme_cookie_name(port: u16) -> String {
 /// `POST /theme`。テーマの明示選択を Cookie に保存して、元の画面へ戻す。`theme` は `light`・`dark`・
 /// `auto`（Cookie を消してブラウザーの設定へ戻す）。戻り先の扱いは `POST /language` と同じ。
 pub async fn choose_theme(State(state): State<AppState>, req: Request) -> Response {
-    choose_preference(&req, "theme", theme_cookie_name(state.port()), |tag| {
-        Theme::from_tag(tag).map(Theme::tag)
-    })
+    choose_preference(
+        &state,
+        &req,
+        "theme",
+        theme_cookie_name(state.port()),
+        |tag| Theme::from_tag(tag).map(Theme::tag),
+    )
 }

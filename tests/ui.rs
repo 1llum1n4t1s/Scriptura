@@ -457,13 +457,34 @@ async fn host_origin_cookie_and_one_time_key_are_enforced() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(fx.raw(req).await.status, StatusCode::UNAUTHORIZED);
-    // Cookie なしで開けるのは /auth と同梱の静的ファイル 2 つだけ。存在しない /assets/* は 401 で、
+    // Cookie なしで開けるのは /auth と同梱の静的ファイルだけ。存在しない /assets/* は 401 で、
     // 画面の枠（CSRF トークンを含む）を返さない。
     let r = fx.raw(get("/assets/nope")).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(!r.body.contains(&fx.csrf));
     assert!(!Regex::new("[0-9a-f]{64}").unwrap().is_match(&r.body));
-    assert_eq!(fx.raw(get("/assets/app.css")).await.status, StatusCode::OK);
+    let css = fx.raw(get("/assets/app.css")).await;
+    assert_eq!(css.status, StatusCode::OK);
+    assert_eq!(css.headers[header::CACHE_CONTROL], "no-store");
+    // フォントは版入りの URL で長期間キャッシュさせる。CSS と先読みの URL は配信するものと一致する。
+    let login = fx.raw(get("/")).await;
+    let home = fx.get("/").await;
+    for weight in ["regular", "semibold"] {
+        let url = format!("/assets/fonts/ibm-plex-sans-jp-3.0.0-{weight}.woff2");
+        let font = fx.raw(get(&url)).await;
+        assert_eq!(font.status, StatusCode::OK, "{url}");
+        assert_eq!(font.headers[header::CONTENT_TYPE], "font/woff2");
+        assert_eq!(
+            font.headers[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(font.body.starts_with("wOF2"), "{url}");
+        assert!(css.body.contains(&url), "{url}");
+        assert!(
+            login.body.contains(&url) && home.body.contains(&url),
+            "{url}"
+        );
+    }
     // 使い捨て鍵は一度だけ（Fx::new で使用済み）。違う鍵も 401。
     let r = fx.raw(get("/auth?key=0000")).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
@@ -1252,6 +1273,53 @@ async fn removed_registration_urls_are_stale_and_unknown_roots_are_404() {
     assert_eq!(fx.get("/repos/view").await.status, StatusCode::NOT_FOUND);
 }
 
+/// 失敗した段階は、画面が途中の状態を一度も取りに来なくても正しく出す。
+#[tokio::test]
+async fn a_failed_job_shows_the_stage_it_stopped_at_without_polling() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    unsafe { env::set_var("HOOK_STUB_EXIT", "1") };
+    let rev = fx.revision();
+    let confirm = fx
+        .post("/repos/run-now", &[("revision", &rev), ("root", &root)])
+        .await;
+    let started = fx
+        .post_exact("/repos/run-now", &hidden_fields(&confirm.body))
+        .await;
+    assert_eq!(started.status, StatusCode::SEE_OTHER, "{}", started.body);
+    // 保守の履歴ができ、実行中の記録が消えるまで、実行状況の画面は開かない。
+    let mut over = false;
+    for _ in 0..300 {
+        over = !scriptura::runlog::load(Some(&root), None, 1)
+            .rows
+            .is_empty()
+            && scriptura::activity::list().is_empty();
+        if over {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(over, "保守が終わらない");
+    let mut body = String::new();
+    for _ in 0..100 {
+        body = fx.get(&format!("{}/status", started.location())).await.body;
+        if body.contains(r#"data-running="false""#) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let states: Vec<&str> = body
+        .split(r#"<li class="job-step "#)
+        .skip(1)
+        .map(|step| step.split(['"', ' ']).next().unwrap())
+        .collect();
+    assert_eq!(
+        states,
+        ["done", "failed", "pending", "pending", "pending"],
+        "{body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_now_always_confirms_and_runs_as_a_background_job() {
     let fx = Fx::new().await;
@@ -1282,12 +1350,12 @@ async fn run_now_always_confirms_and_runs_as_a_background_job() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!body.contains("実行中です"), "{body}");
-    // 実行状況の画面は、レールの「保守履歴」を強調する（強調は 1 つだけ）。
+    // 実行状況の画面は、上の帯の「保守履歴」を強調する（強調は 1 つだけ）。
     assert!(
         body.contains(r#"href="/history" aria-current="page""#),
         "{body}"
     );
-    assert_rail(&job, &body, Some("/history"));
+    assert_nav(&job, &body, Some("/history"));
     // 実行状況は、全体の再読み込み（meta refresh）ではなく断片の差し替えで更新する。完了後は段階を描く。
     assert!(
         body.contains("data-job=") && !body.contains(r#"http-equiv="refresh""#),
@@ -2714,7 +2782,7 @@ async fn documents_tab_saves_default_targets_with_revision_check() {
     assert!(page.body.contains(r#"action="/settings/documents""#));
     assert!(!page.body.contains("既定で対象"));
     // 「すべての文書に共通の設定」は 1 つのフォーム・1 つの保存ボタン。並びは 対象文書 → 言語 → 共通指示 → 除外（上限の欄は無い）。
-    // 本文の中だけを見る（左レールの言語の選択欄 name="language" を数えない）。
+    // 本文の中だけを見る（下の帯の言語の選択欄 name="language" を数えない）。
     let main = page.body.find("<main").unwrap();
     let at = |needle: &str| {
         main + page.body[main..]
@@ -3347,7 +3415,7 @@ async fn display_language_follows_cookie_then_accept_language_then_english() {
 }
 
 // 画面のテーマ: 既定は自動（ブラウザーの設定）。POST /theme（CSRF 必須）で明示の選択を Cookie に保存し、
-// `<html data-theme>` で描く。切り替えはレールのボタン（現在の選択は aria-pressed）。
+// `<html data-theme>` で描く。切り替えは下の帯のボタン（現在の選択は aria-pressed）。
 #[tokio::test]
 async fn theme_follows_explicit_choice_cookie() {
     let fx = Fx::new().await;
@@ -3486,17 +3554,16 @@ async fn times_are_shown_in_local_time_without_fractions() {
     let tags = time_tags(&page.body);
     assert_eq!(tags.len(), 1, "{}", page.body);
     let (raw, shown) = &tags[0];
-    let local = chrono::DateTime::parse_from_rfc3339(raw)
-        .unwrap()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S")
+    let local = jiff::tz::TimeZone::system()
+        .to_datetime(raw.parse::<jiff::Timestamp>().unwrap())
+        .strftime("%Y-%m-%d %H:%M:%S")
         .to_string();
     assert_eq!(shown, &local);
     assert!(!page.body.contains(&format!(">{raw}<")));
 }
 
-/// 左レールの 9 項目（この順）。`/watch` の名前は「監視の範囲」。保守履歴の名前は、設定の変更履歴と紛れない。
-const RAIL: [(&str, &str); 9] = [
+/// 上の帯の 9 項目（この順）。`/watch` の名前は「監視の範囲」。保守履歴の名前は、設定の変更履歴と紛れない。
+const NAV: [(&str, &str); 9] = [
     ("/", "ホーム"),
     ("/repos", "リポジトリ"),
     ("/history", "保守履歴"),
@@ -3508,24 +3575,24 @@ const RAIL: [(&str, &str); 9] = [
     ("/settings/history", "設定の変更履歴"),
 ];
 
-/// レールの項目 `(href, 強調されているか)` を並び順のまま取り出す。
-fn rail_items(body: &str) -> Vec<(String, bool)> {
-    let start = body.find("<nav class=\"rail\"").expect("レールが無い");
-    let rail = &body[start..start + body[start..].find("</nav>").unwrap()];
-    Regex::new(r#"<li><a href="([^"]+)" aria-current="(page|false)">"#)
+/// 上の帯の項目 `(href, 強調されているか)` を並び順のまま取り出す。
+fn nav_items(body: &str) -> Vec<(String, bool)> {
+    let start = body.find("<nav class=\"main-nav\"").expect("上の帯が無い");
+    let nav = &body[start..start + body[start..].find("</nav>").unwrap()];
+    Regex::new(r#"<li><a href="([^"]+)" aria-current="(page|false)" title="[^"]+">"#)
         .unwrap()
-        .captures_iter(rail)
+        .captures_iter(nav)
         .map(|c| (c[1].to_string(), &c[2] == "page"))
         .collect()
 }
 
-/// レールが 9 項目をこの順に出し、強調が `current`（無ければ 0 件）だけであること。
-fn assert_rail(path: &str, body: &str, current: Option<&str>) {
-    let items = rail_items(body);
+/// 上の帯が 9 項目をこの順に出し、強調が `current`（無ければ 0 件）だけであること。
+fn assert_nav(path: &str, body: &str, current: Option<&str>) {
+    let items = nav_items(body);
     let hrefs: Vec<&str> = items.iter().map(|(h, _)| h.as_str()).collect();
-    let want: Vec<&str> = RAIL.iter().map(|(h, _)| *h).collect();
+    let want: Vec<&str> = NAV.iter().map(|(h, _)| *h).collect();
     assert_eq!(hrefs, want, "{path}");
-    // 強調はレールの中で 1 つだけ（文書のタブなど、本文の `aria-current` は数えない）。
+    // 強調は上の帯の中で 1 つだけ（文書のタブなど、本文の `aria-current` は数えない）。
     if current.is_none() {
         assert_eq!(body.matches("aria-current=\"page\"").count(), 0, "{path}");
     }
@@ -3538,34 +3605,48 @@ fn assert_rail(path: &str, body: &str, current: Option<&str>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn left_rail_lists_every_destination_and_marks_only_the_current_one() {
+async fn top_bar_lists_every_destination_and_marks_only_the_current_one() {
     let fx = Fx::new().await;
     let root = fx.enable(&fx.repo).await;
     let detail = view_path(&root);
     // 名前と並び（見る → 設定 → 点検）。
     let home = fx.get("/").await;
-    let nav = &home.body[home.body.find("<nav class=\"rail\"").unwrap()..];
+    let nav = &home.body[home.body.find("<nav class=\"main-nav\"").unwrap()..];
     let nav = &nav[..nav.find("</nav>").unwrap()];
     let mut last = 0;
-    for (href, name) in RAIL {
+    for (href, name) in NAV {
         let at = nav
             .find(&format!("<a href=\"{href}\" aria-current"))
             .unwrap_or_else(|| panic!("{href}: {nav}"));
         assert!(at >= last, "{href} の並び");
         last = at;
         assert!(
-            nav.contains(&format!("<span class=\"rail-name\">{name}</span>")),
+            nav[at..]
+                .split("</a>")
+                .next()
+                .unwrap()
+                .ends_with(&format!(">{name}")),
             "{name}"
         );
     }
-    for heading in ["見る", "設定", "点検"] {
+    // 区分の見出しは一覧の名前として結び付ける。
+    for (id, heading) in [
+        ("nav-view", "見る"),
+        ("nav-settings", "設定"),
+        ("nav-check", "点検"),
+    ] {
         assert!(
-            nav.contains(&format!("<p class=\"rail-heading\">{heading}</p>")),
+            nav.contains(&format!(
+                "<p class=\"nav-heading\" id=\"{id}\">{heading}</p>"
+            )),
+            "{heading}"
+        );
+        assert!(
+            nav.contains(&format!("<ul class=\"nav-list\" aria-labelledby=\"{id}\">")),
             "{heading}"
         );
     }
-    assert_eq!(nav.matches("class=\"rail-desc\"").count(), 9);
-    // レールは JS の対象（実行中の更新・View Transitions・更新の入口）にしない。
+    // 上の帯は JS の対象（実行中の更新・View Transitions・更新の入口）にしない。
     for js in ["data-activity", "data-vt", "id=\"updates\""] {
         assert!(!nav.contains(js), "{js}");
     }
@@ -3608,17 +3689,21 @@ async fn left_rail_lists_every_destination_and_marks_only_the_current_one() {
     ] {
         let r = fx.get(path).await;
         assert_eq!(r.status, StatusCode::OK, "{path}");
-        assert_rail(path, &r.body, Some(current));
-        // 言語の切り替えと、常駐でないときの「終了」はレールの最下部にあり、上部バー・サブナビ・旧フッターは無い。
-        let foot = &r.body[r.body.find("<footer class=\"rail-foot\"").expect(path)..];
+        assert_nav(path, &r.body, Some(current));
+        // 言語の切り替えと、常駐でないときの「終了」は本文の後ろの下の帯にあり、左の列・サブナビは無い。
+        let foot = &r.body[r.body.find("<footer class=\"app-foot\"").expect(path)..];
         let foot = &foot[..foot.find("</footer>").unwrap()];
         assert!(foot.contains("data-language-selector"), "{path}");
         assert!(foot.contains("action=\"/language\""), "{path}");
         assert!(foot.contains("action=\"/shutdown\""), "{path}");
         assert!(!foot.contains("data-autosubmit"), "{path}");
-        for gone in ["class=\"subnav\"", "class=\"topbar\"", "<header"] {
+        for gone in ["class=\"subnav\"", "class=\"rail"] {
             assert!(!r.body.contains(gone), "{path}: {gone}");
         }
+        // 読む順は 上の帯 → 本文 → 下の帯。
+        let at = |s: &str| r.body.find(s).unwrap_or_else(|| panic!("{path}: {s}"));
+        assert!(at("<header class=\"topbar\"") < at("<main"), "{path}");
+        assert!(at("</main>") < at("<footer class=\"app-foot\""), "{path}");
         // 言語の選択欄は 1 つだけ（`formsChanged()` が全フォームを見る）。
         assert_eq!(
             r.body.matches("data-language-selector").count(),
@@ -3629,7 +3714,7 @@ async fn left_rail_lists_every_destination_and_marks_only_the_current_one() {
     // 保守の実行の確認画面（POST の応答）と、エラー画面は、どの項目も強調しない。
     let r = fx.get("/nope").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    assert_rail("/nope", &r.body, None);
+    assert_nav("/nope", &r.body, None);
     // 親フォルダーを足すと範囲が広がるので確認画面になる。
     let folder = fx.base.parent().unwrap().to_string_lossy().into_owned();
     let rev = fx.revision();
@@ -3641,7 +3726,7 @@ async fn left_rail_lists_every_destination_and_marks_only_the_current_one() {
         .await;
     assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.body);
     assert!(confirm.body.contains("確認してください"));
-    assert_rail("confirm", &confirm.body, None);
+    assert_nav("confirm", &confirm.body, None);
 }
 
 /// 「監視の範囲」は 4 節（フォルダー・除外・ブランチ・Web サイト）で、リポジトリ画面には範囲のフォームが無い。
@@ -3968,22 +4053,22 @@ async fn home_next_actions_follow_the_state_and_link_to_the_fix() {
     assert!(n.contains(r#"<li><a href="/settings/documents">"#), "{n}");
 }
 
-/// ホームだけが実行中の部品を持ち、`/activity` の断片にレールは入らない。
+/// ホームだけが実行中の部品を持ち、`/activity` の断片に上の帯は入らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn home_keeps_the_activity_hooks_and_the_fragment_has_no_rail() {
+async fn home_keeps_the_activity_hooks_and_the_fragment_has_no_nav() {
     let fx = Fx::new().await;
     let home = fx.get("/").await.body;
     for hook in ["data-activity", "data-activity-body", "data-activity-runs"] {
         assert!(home.contains(hook), "{hook}");
     }
-    let rail = &home[home.find("<nav class=\"rail\"").unwrap()..];
-    let rail = &rail[..rail.find("</nav>").unwrap()];
-    assert!(!rail.contains("data-activity"), "{rail}");
+    let nav = &home[home.find("<nav class=\"main-nav\"").unwrap()..];
+    let nav = &nav[..nav.find("</nav>").unwrap()];
+    assert!(!nav.contains("data-activity"), "{nav}");
     for url in ["/activity", "/activity?runs=1"] {
         let r = fx.get(url).await;
         assert_eq!(r.status, StatusCode::OK, "{url}");
         for gone in [
-            "class=\"rail",
+            "class=\"topbar",
             "<nav",
             "<footer",
             "data-language-selector",
@@ -4662,9 +4747,17 @@ fn hold_install(outcome: &str, hold: &Path) {
     }
 }
 
+/// 差し替えの更新器が保持の入口に着いた印。固定の待ち時間ではなく、これで「進行中」を知る。
+fn reached(hold: &Path) -> PathBuf {
+    let mut name = hold.as_os_str().to_owned();
+    name.push(".reached");
+    PathBuf::from(name)
+}
+
 /// `path` ができる（または消える）まで待つ。
 async fn wait_for(path: &Path, exists: bool) {
-    for _ in 0..250 {
+    // 負荷が高いときでも誤って落ちないよう、30 秒まで待つ。
+    for _ in 0..1500 {
         if path.exists() == exists {
             return;
         }
@@ -4724,7 +4817,7 @@ async fn install_in_progress_blocks_run_now_even_after_applying() {
         fx.cookie.clone(),
         fx.csrf.clone(),
     ));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_for(&reached(&hold), true).await;
     // インストールの進行中。
     run_now_is_refused_while_installing(&fx, &root).await;
     // 適用に進んだ後も、再起動までは受け付けない。
@@ -4746,7 +4839,7 @@ async fn shutdown_is_requested_even_if_the_install_request_is_dropped_while_appl
         fx.cookie.clone(),
         fx.csrf.clone(),
     ));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_for(&reached(&hold), true).await;
     // 適用の依頼の最中に接続が切れる。
     request.abort();
     let _ = request.await;
@@ -4771,8 +4864,8 @@ async fn install_is_refused_while_a_job_is_running() {
         .post_exact("/repos/run-now", &hidden_fields(&first.body))
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // ジョブは転送の応答より前に登録されているので、待たずに送れる。
     let job = r.location();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, v) = install_json(&fx, "applying").await;
     assert_eq!(v["status"], "jobs", "{v}");
     // ジョブが終わるまで待つ（作業フォルダーの片付けと重ならないように）。
@@ -4824,7 +4917,7 @@ async fn the_handoff_is_written_just_before_applying_and_only_withdrawn_by_its_o
         let hold = fx.base.join(format!("hold-{outcome}"));
         hold_install(outcome, &hold);
         let task = send(&fx);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        wait_for(&reached(&hold), true).await;
         assert!(!handoff_file(&fx).exists(), "{outcome}: 書かれている");
         fs::write(&hold, "").unwrap();
         let v = task.await.unwrap();
@@ -5071,7 +5164,7 @@ async fn runs_page_lists_maintenance_runs_and_does_not_create_state() {
             .is_match(&r.body)
     );
     assert!(r.body.contains("https://***@example.com/x"));
-    // レールの「保守履歴」だけが強調され、設定のサブナビは出ない。
+    // 上の帯の「保守履歴」だけが強調され、設定のサブナビは出ない。
     assert!(r.body.contains("href=\"/history\" aria-current=\"page\""));
     assert_eq!(r.body.matches("aria-current=\"page\"").count(), 1);
     assert!(!r.body.contains("class=\"subnav\""));
@@ -5295,8 +5388,8 @@ async fn split_dir_field_is_saved_validated_and_hidden_for_changelog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_split_checkbox_saves_only_non_defaults_and_keeps_value_without_marker() {
     let fx = Fx::new().await;
-    const BOX_DESIGN: &str = r#"<input type="checkbox" name="k.design.allow_split" value="1""#;
-    const BOX_README: &str = r#"<input type="checkbox" name="k.readme.allow_split" value="1""#;
+    const BOX_DESIGN: &str = r#"<input type="checkbox" name="k.design.allow_split" value="1" aria-labelledby="kind_name_design kind-design-allow_split""#;
+    const BOX_README: &str = r#"<input type="checkbox" name="k.readme.allow_split" value="1" aria-labelledby="kind_name_readme kind-readme-allow_split""#;
     // 既定の表示: DESIGN はチェック済み、README は外れている。CHANGELOG には欄が無い。
     let table = fx.get(KINDS_TAB).await.body;
     let design = kind_row(&table, "design");
@@ -6047,6 +6140,10 @@ async fn doctor_orders_problems_first_and_localizes_status_words() {
         first("status-ok"),
     );
     assert!(fail < warn && warn < ok, "{fail} {warn} {ok}\n{b}");
+    // 枠付きのバッジは警告・失敗だけ。正常・情報は枠なしの文字。
+    assert!(!b.contains("badge status-ok"), "{b}");
+    assert!(!b.contains("status-info"), "{b}");
+    assert!(b.contains(r#"<span class="state-quiet status-ok">"#), "{b}");
     assert!(
         b.contains(r#"<details class="fold" id="doctor-passed""#),
         "{b}"
@@ -6061,11 +6158,11 @@ fn stylesheet_keeps_layout_rules() {
         "form.stack.kinds-form { max-width: none; }",
         "details.panel > summary:focus-visible",
         ".overview-grid",
-        ".shell { display: grid; grid-template-columns: 264px",
-        ".rail {",
-        ".rail-group",
-        ".rail-list",
-        ".rail-foot",
+        ".topbar {",
+        ".main-nav {",
+        ".nav-group",
+        ".nav-list",
+        ".app-foot",
         ".page-lead",
         ".next-list",
         "@media (max-width: 640px)",
@@ -6081,8 +6178,8 @@ fn stylesheet_keeps_layout_rules() {
         ".badge.warning",
         ".notice.warning",
         ".notice.job-",
-        // 上部バー・設定のサブナビはレールに置き換えた。
-        ".topbar",
+        // 左の列（上の帯）・設定のサブナビは上の帯に置き換えた。
+        ".rail",
         ".subnav",
     ] {
         assert!(!css.contains(old), "{old}");
@@ -6199,7 +6296,11 @@ async fn activity_fragment_lists_the_waiting_queue_read_only_and_escaped() {
     scriptura::queue::enqueue(&db, &repo, &repo, &repo, 0.0, None).unwrap();
     scriptura::queue::begin_attempt(&db, &repo);
     scriptura::queue::begin_attempt(&db, &repo);
-    scriptura::queue::note(&db, &repo, "<i>lock</i> & 'busy'");
+    scriptura::queue::note(
+        &db,
+        &repo,
+        "<i>lock</i> & 'busy' https://u:SENTINELQUEUE@example.com/a",
+    );
     for path in ["/activity", "/"] {
         let r = fx.get(path).await;
         assert!(r.body.contains("待機中"), "{}", r.body);
@@ -6213,6 +6314,7 @@ async fn activity_fragment_lists_the_waiting_queue_read_only_and_escaped() {
             r.body
         );
         assert!(!r.body.contains("<i>lock"), "{}", r.body);
+        assert!(!r.body.contains("SENTINELQUEUE"), "{}", r.body);
         assert!(r.body.contains("lock"), "{}", r.body);
         assert!(
             r.body.contains("&lt;i&gt;lock") || r.body.contains("&#60;i&#62;lock"),
@@ -6729,6 +6831,227 @@ async fn script_recovers_after_unauthorized_and_detects_restarts_by_instance_id(
         assert!(js.contains(needle), "{needle}");
     }
     assert!(!js.contains("stopped = true"));
+    // すべての fetch は期限を持つ（応答が返らないと画面が止まったままになる）。
+    let calls: Vec<&str> = js.split("await fetch(").skip(1).collect();
+    assert_eq!(calls.len(), js.matches("fetch(").count());
+    for call in calls {
+        let call = &call[..call.find(");").unwrap()];
+        assert!(call.contains("signal: AbortSignal.timeout("), "{call}");
+    }
+    // 期限切れは「サーバーが落ちた」とは扱わない（遅い旧サーバーを再起動済みと誤認しないため）。
+    assert!(js.contains(r#"error.name !== "TimeoutError""#), "{js}");
     let page = fx.get("/").await;
     assert!(page.body.contains("data-reload=\""), "{}", page.body);
+}
+
+/// 種類の上限まで書いた表は保存できる。本文の上限（4 MiB）を超える送信は 413。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_at_the_kind_limits_is_saved_and_oversized_bodies_are_rejected() {
+    let fx = Fx::new().await;
+    let mut c = Config::initial();
+    for i in 0..20 {
+        c.kinds.insert(
+            format!("extra-{i}"),
+            config::KindSettings {
+                guidance: Some("あ".repeat(1000)),
+                instructions: Some("い".repeat(2000)),
+                required_headings: (0..20)
+                    .map(|j| format!("## {}{j:02}", "う".repeat(190)))
+                    .collect(),
+                paths: vec![format!("docs/EXTRA{i}.md")],
+                ..Default::default()
+            },
+        );
+    }
+    config::save_to(&fx.store.config_file, &c).unwrap();
+    let page = fx.get(KINDS_TAB).await;
+    let mut pairs = form_pairs(&page.body, KINDS_ACTION);
+    set_pair(&mut pairs, "k.extra-0.instructions", "短くした");
+    let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        fx.config().kinds["extra-0"].instructions.as_deref(),
+        Some("短くした")
+    );
+    set_pair(&mut pairs, "padding", &"a".repeat(4 * 1024 * 1024));
+    let r = fx.post_exact(KINDS_ACTION, &pairs).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// 手で入力した不正な URL・表示の選択の値にも、辞書の文言の画面で答える。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_urls_and_preferences_are_answered_with_dictionary_pages() {
+    let fx = Fx::new().await;
+    for path in ["/jobs/abc", "/jobs/abc/status"] {
+        let r = fx.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(r.body.contains("ページが見つかりません。"), "{}", r.body);
+    }
+    for path in [
+        "/?msg=a&msg=b",
+        "/repos?msg=a&msg=b",
+        "/settings/documents?tab=a&tab=b",
+        "/history?repo=a&repo=b",
+        "/activity?runs=1&runs=1",
+    ] {
+        let r = fx.get(path).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
+        assert!(
+            r.body.contains("URL の指定が正しくありません。"),
+            "{}",
+            r.body
+        );
+    }
+    // ログイン前の /auth は、CSRF を含まない素の画面で答える。
+    let r = fx.raw(get("/auth?key=a&key=b")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.body.contains("URL の指定が正しくありません。"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains(&fx.csrf), "{}", r.body);
+    for (path, name) in [("/language", "language"), ("/theme", "theme")] {
+        let r = fx.post(path, &[(name, "xx")]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(
+            r.body
+                .contains("指定された表示言語またはテーマは使えません。"),
+            "{}",
+            r.body
+        );
+    }
+}
+
+/// 文字数・バイト数の目安は、欄の id で結び付ける（1 画面に同じ名前の欄が複数あっても取り違えない）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_limits_have_counters_bound_by_id() {
+    let fx = Fx::new().await;
+    config::save_to(&fx.store.config_file, &kind_rows_full_config()).unwrap();
+    let common = fx.get("/settings/documents").await.body;
+    let kinds = fx.get(KINDS_TAB).await.body;
+    for (body, id) in [
+        (&common, "common-instructions"),
+        (&kinds, "k-architecture-guidance"),
+        (&kinds, "k-architecture-instructions"),
+        (&kinds, "k-agents-instructions"),
+        (&kinds, "template_architecture"),
+    ] {
+        let separator = if id.starts_with("template_") {
+            '_'
+        } else {
+            '-'
+        };
+        let count = format!("{id}{separator}count");
+        assert!(body.contains(&format!(r#" id="{id}""#)), "{id}\n{body}");
+        assert!(
+            body.contains(&format!(r#"aria-describedby="{count}""#)),
+            "{id}\n{body}"
+        );
+        // 1 文字ごとの読み上げを鳴らさない（欄の説明としてだけ読む）。
+        assert!(
+            body.contains(&format!(
+                r#"<span class="counter" id="{count}" data-for="{id}" aria-hidden="true">"#
+            )),
+            "{id}\n{body}"
+        );
+    }
+    let js = fx.get("/assets/app.js").await.body;
+    assert!(js.contains("getElementById(counter.dataset.for)"), "{js}");
+}
+
+/// 種類の表の欄は、種類名と欄名の両方を名前に持つ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_table_fields_are_named_by_kind_and_column() {
+    let fx = Fx::new().await;
+    let body = fx.get(KINDS_TAB).await.body;
+    let ids: Vec<&str> = body
+        .split(" id=\"")
+        .skip(1)
+        .map(|s| &s[..s.find('"').unwrap()])
+        .collect();
+    let labelled = Regex::new(r#"<(?:input|select)[^>]*name="(k\.([a-z]+)\.(max_chars|max_bytes|timing_when|allow_split|split_hint_percent))"[^>]*>"#)
+        .unwrap();
+    let by = Regex::new(r#"aria-labelledby="([^"]+)""#).unwrap();
+    let mut seen = 0;
+    for c in labelled.captures_iter(&body) {
+        let refs = by.captures(&c[0]).unwrap_or_else(|| panic!("{}", &c[0]));
+        let refs: Vec<&str> = refs[1].split(' ').collect();
+        assert_eq!(refs.len(), 2, "{}", &c[0]);
+        assert_eq!(refs[0], format!("kind_name_{}", &c[2]), "{}", &c[0]);
+        for id in refs {
+            assert_eq!(ids.iter().filter(|x| **x == id).count(), 1, "{id}");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 10, "{seen}");
+}
+
+/// 内部情報の公開の段階は辞書の文言にし、生の値も添える。知らない値は生の値のまま出す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publication_phases_are_translated_with_the_raw_value_kept() {
+    let fx = Fx::new().await;
+    let root = fx.enable(&fx.repo).await;
+    let (publication, _) = scriptura::maintenance::publication_paths(Path::new(&root));
+    fs::create_dir_all(publication.parent().unwrap()).unwrap();
+    fs::write(
+        &publication,
+        serde_json::json!({
+            "phase": "push_pending",
+            "history": [{"phase": "from_the_future", "at": 1.0}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let body = fx.get(&view_path(&root)).await.body;
+    assert!(
+        body.contains("<strong>push 待ち</strong> <code>push_pending</code>"),
+        "{body}"
+    );
+    assert!(body.contains("<code>from_the_future</code>"), "{body}");
+}
+
+/// フォルダーの入力例は OS の書式にする。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_path_examples_follow_the_os() {
+    let fx = Fx::new().await;
+    let body = fx.get("/watch").await.body;
+    let base = if cfg!(windows) {
+        r"D:\Dev"
+    } else if cfg!(target_os = "macos") {
+        "/Users/you/Dev"
+    } else {
+        "/home/you/Dev"
+    };
+    assert!(body.contains(&format!(r#"placeholder="{base}""#)), "{body}");
+    assert_eq!(body.matches(&format!(r#"placeholder="{base}"#)).count(), 3);
+}
+
+/// 種類の id から作る要素の id は、紛らわしい id の種類が並んでも重ならない（id は `_` を使えないので区切りにする）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinds_tab_element_ids_stay_unique_for_confusable_kind_ids() {
+    let fx = Fx::new().await;
+    let mut c = Config::initial();
+    for id in ["foo", "foo-count", "title-foo", "name-foo", "col-timing"] {
+        c.kinds.insert(
+            id.into(),
+            config::KindSettings {
+                guidance: Some("x".into()),
+                paths: vec![format!("docs/{id}.md")],
+                template: Some(format!("templates/{id}.md")),
+                ..Default::default()
+            },
+        );
+    }
+    config::save_to(&fx.store.config_file, &c).unwrap();
+    let body = fx.get(KINDS_TAB).await.body;
+    assert!(body.contains(r#"form="kind-template_title-foo""#), "{body}");
+    let mut seen = std::collections::BTreeSet::new();
+    let repeated: Vec<&str> = body
+        .split(" id=\"")
+        .skip(1)
+        .map(|s| &s[..s.find('"').unwrap()])
+        .filter(|id| !seen.insert(*id))
+        .collect();
+    assert!(repeated.is_empty(), "{repeated:?}");
 }

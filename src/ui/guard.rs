@@ -4,7 +4,7 @@
 // 1. Host は `127.0.0.1:<port>` か `localhost:<port>` だけ（DNS rebinding 対策）→ 違えば 403。
 // 2. Origin があれば同一オリジンだけ → 違えば 403。POST は「同一オリジンの Origin」か
 //    `Sec-Fetch-Site: same-origin` のどちらかを必須にする（Skilvella より厳しく）→ 無ければ 403。
-// 3. `/auth` と `/assets/*` 以外はセッション Cookie が必須 → 無い・違えば 401。ログインを保存する常駐では、
+// 3. `/auth` と同梱の静的ファイル（完全一致の一覧）以外はセッション Cookie が必須 → 無い・違えば 401。ログインを保存する常駐では、
 //    Cookie（`scriptura_resident_<port>`）の SHA-256 を保存した一覧と定数時間で照合し、認証済みの GET（`/activity` を除く）の
 //    応答へ同じトークンの Set-Cookie を付け直す（期限の延長。ほかの Set-Cookie は潰さない）。
 // 4. POST は本文を上限つきで読み、`csrf` を定数時間比較 → 違えば 403。解析済みのフォームを
@@ -22,7 +22,6 @@ use axum::{
 
 use super::{AppState, sessions, views};
 
-/// セッション Cookie の名前。
 /// セッション Cookie 名の接頭辞。Cookie はポートで分けられないため、名前にポートを含めて、同じ 127.0.0.1 の
 /// 別の起動（別ポート）の Cookie と上書きし合わないようにする（上書きされるとログインが切れる）。
 pub const SESSION_COOKIE: &str = "scriptura_session";
@@ -31,8 +30,10 @@ pub const SESSION_COOKIE: &str = "scriptura_session";
 pub fn session_cookie_name(port: u16) -> String {
     format!("{SESSION_COOKIE}_{port}")
 }
-/// POST 本文の上限（テンプレート 16 KiB を URL エンコードしても十分収まる大きさ）。
-pub const BODY_LIMIT: usize = 512 * 1024;
+/// POST 本文の上限。最大は文書の種類の表で、全欄を毎回送る（カスタム 20 件が guidance・instructions・必須見出しを
+/// 上限まで使うと、日本語は URL エンコードで約 1.3 MB）。件数の上限が無い欄（パスの一覧）の分も見込む。
+/// 本文は Cookie の検査の後でだけ読む。
+pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 /// OS の乱数で 256 ビットのトークン（16 進 64 桁）を作る。乱数が取れないときは起動を続けない
 /// （推測できる鍵で画面を開かない）。
@@ -164,13 +165,18 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
             );
         }
     }
-    // 3. セッション Cookie（`/auth` と同梱の静的ファイル 3 つだけ免除。完全一致で判定する）。
+    // 3. セッション Cookie（`/auth` と同梱の静的ファイルだけ免除。完全一致で判定する）。
     //    前方一致にすると、存在しない `/assets/x` が 404 画面（CSRF トークンを含む枠）を
     //    Cookie なしで返してしまうため。
     let path = req.uri().path().to_string();
     let public = matches!(
         path.as_str(),
-        "/auth" | "/assets/app.css" | "/assets/app.js" | "/assets/icon.png"
+        "/auth"
+            | "/assets/app.css"
+            | "/assets/app.js"
+            | "/assets/icon.png"
+            | "/assets/fonts/ibm-plex-sans-jp-3.0.0-regular.woff2"
+            | "/assets/fonts/ibm-plex-sans-jp-3.0.0-semibold.woff2"
     );
     // 認証済みの要求のログイン（常駐で保存が有効なら、提示されたトークンと、そこから導いた CSRF トークン）。
     let mut login = None;
@@ -315,7 +321,10 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // 既定は保存させない。自分で指定した応答（版入りの URL のフォントだけ）はその値を残す。
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -333,14 +342,5 @@ mod tests {
         assert!(same(&a, &a.clone()));
         assert!(!same(&a, &b));
         assert!(!same(&a, &a[..63]));
-    }
-
-    #[test]
-    fn form_keeps_repeated_values() {
-        let f =
-            FormData::parse(b"documents=AGENTS.md&documents=README.md&csrf=x&confirm=y&a=%3Cb%3E");
-        assert_eq!(f.all("documents"), vec!["AGENTS.md", "README.md"]);
-        assert_eq!(f.get("a"), Some("<b>"));
-        assert_eq!(f.carried().len(), 3);
     }
 }

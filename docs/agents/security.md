@@ -1,6 +1,7 @@
 # セキュリティ（秘密値と管理画面の保護）
 
 - CLI の出力（JSON・人が読む形式・doctor）に秘密値を入れない。パス・設定の要約・件数・定型の語だけにする。例外は `docs show` が返す利用者設定 `guidance` / `instructions` の本文。
+- POST 本文の上限は 4 MiB（`guard::BODY_LIMIT`。文書の種類の表は全欄を毎回送るため）。超えたら 413。本文は Cookie の検査の後でだけ読む。
 - `claude auth status` は `maintenance::scrub_host_env` をかけ、終了コードと `authMethod` だけを見る。
 - 管理画面は `127.0.0.1` だけに bind する。保護（Host → Origin / `Sec-Fetch-Site` → セッション Cookie → CSRF）は `guard` の 1 か所に集める。使い捨て鍵は一度だけ有効。セッション Cookie 名はポートを含める（`session_cookie_name`）。
 - 常駐で「更新をインストール」が適用に進むときだけ、取得・検証の後、適用を依頼する直前に 64 桁の乱数の引き継ぎ鍵を発行し、JSON 応答（`handoff_key`）にだけ載せる。状態フォルダーの `ui-handoff.json` には鍵の SHA-256・ポート・発行と失効の時刻（10 分）だけを、依頼の前に書く。適用に進まない・JSON でない送信・書けないときは鍵もファイルも残さない。二重インストールは busy で断り、撤回は自分が発行した鍵の分だけ。新しい常駐は起動時に読んで必ず削除し（不正・期限切れ・ポート違い・発行が未来でも）、有効なときだけ `AppState` の引き継ぎ枠（`auth_key` とは別。トレイの鍵と互いに無効化しない）にハッシュを持つ。`/auth` は定数時間で照合して一度だけ受け付け、不一致では何も消費せず、移動先は許可リストの `updated`（`/settings/app#updates`）。Cookie なしで通る経路は `/auth` のまま増やさない。

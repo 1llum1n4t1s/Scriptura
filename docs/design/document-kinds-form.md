@@ -6,6 +6,11 @@
 - 表の欄: `max_chars`・`max_bytes`・`timing_when`（旧 `when`）・`allow_split`・`split_hint_percent`（旧 `split_hint`）。CHANGELOG の表の欄はタイミングだけ。
 - 詳細設定の欄: `guidance`・`paths`（カスタム種類だけ）、`instructions`、`required_headings`、`language`、`create_if_missing`、`template_file`、`split_dir`（CHANGELOG 以外）、`timing_min_interval`、`timing_paths`。CHANGELOG だけ `cl_format`・`cl_release_tag`・`cl_on_release`・`cl_backfill`・`cl_backfill_max_releases`・`cl_backfill_max_commits`・`cl_skip_sites`（`skip_sites`。キー無し＝ON。OFF から ON は二段階確認）。詳細設定には、実際に効く値（読み取り専用）、テンプレートの中身の編集（`POST /templates/save`）、カスタム種類の削除（`POST /settings/documents/{id}/delete`）も置く。テンプレート保存と削除は別の form（`form=` 属性）で、表の未保存の変更は送らない。
 
+## 目安と名前
+
+- guidance・instructions・テンプレートの欄の文字数・バイト数の目安は、欄の `id` と `.counter[data-for]` で結び付ける（テンプレートの欄は別のフォームに属し、同じ `name` が行ごとにある）。目安は欄の説明（`aria-describedby`）として読み、1 文字ごとの通知はしない。検査はサーバーが行う。種類の id から作る要素の id は、種類の id に使えない `_` で区切る（`template_<id>`・`kind_name_<id>` など。`foo` と `foo-count` のような id でも重ならない）。
+- 表の上限・タイミング・分割の欄は、`aria-labelledby` で種類名と欄名を結ぶ。
+
 ## 追加行
 
 - `max_chars` の初期値は 3000。カスタム種類が 20 件（`kinds::MAX_CUSTOM_KINDS`）なら行を出さない。検査は旧追加画面と同じで、不正なら 400 で何も保存しない。

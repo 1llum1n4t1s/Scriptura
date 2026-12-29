@@ -1,4 +1,8 @@
-/* Scriptura 管理画面。「漆と金粉」: 黒漆（ダーク）と和紙・墨（ライト）の面（左レールも同じ）に、金粉の細線が「現在地」と「実行中」だけを示す。外部 CDN・フォントは使わない。 */
+/* Scriptura 管理画面。「漆と金粉」: 黒漆（ダーク）と和紙・墨（ライト）の面（上の帯も同じ）に、金粉の細線が「現在地」と「実行中」だけを示す。外部 CDN は使わず、フォントも同梱する。 */
+@font-face { font-family: "IBM Plex Sans JP"; font-style: normal; font-weight: 400; font-display: swap; src: url("/assets/fonts/ibm-plex-sans-jp-3.0.0-regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Sans JP"; font-style: normal; font-weight: 600; font-display: swap; src: url("/assets/fonts/ibm-plex-sans-jp-3.0.0-semibold.woff2") format("woff2"); }
+/* 等幅の中の和文だけに使う（英数字は等幅のまま残す）。 */
+@font-face { font-family: "Scriptura Mono JP"; font-style: normal; font-weight: 400; font-display: swap; src: url("/assets/fonts/ibm-plex-sans-jp-3.0.0-regular.woff2") format("woff2"); unicode-range: U+3000-30FF, U+31F0-31FF, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF; }
 :root {
   color-scheme: light;
   --bg: #f3efe6;
@@ -13,12 +17,12 @@
   --on-accent: #faf5ea;
   --soft: #ece4d3;
   --gold: #9a7638;
-  --rail-bg: #e8e0cf;
-  --rail-ink: #1d1916;
-  --rail-muted: #5f564b;
-  --rail-line: #d2c7b2;
-  --rail-hover: #1d19160d;
-  --rail-current: #9a763814;
+  --bar-bg: #e8e0cf;
+  --bar-ink: #1d1916;
+  --bar-muted: #5f564b;
+  --bar-line: #d2c7b2;
+  --bar-hover: #1d19160d;
+  --bar-current: #9a763814;
   --danger: #a63a2c;
   --danger-bg: #f6e4de;
   --warning: #7d5410;
@@ -36,15 +40,15 @@
   --radius-feature: 2px;
   --radius-round: 50%;
   --shadow-low: none;
-  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
-  --font-display: "Yu Mincho", "YuMincho", "Hiragino Mincho ProN", "Noto Serif JP", "Noto Serif CJK JP", serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, "Scriptura Mono JP", monospace;
+  --font-sans: "IBM Plex Sans JP", "Yu Gothic UI", "Hiragino Sans", system-ui, -apple-system, "Segoe UI", Meiryo, sans-serif;
   --ease-out: cubic-bezier(.16, 1, .3, 1);
   --pulse: 1.6s ease-in-out infinite;
   --text-caption: 12px;
   --text-small: 12px;
   --text-label: 13px;
   --text-lead: 18px;
-  font-family: "Yu Gothic UI", "Hiragino Sans", system-ui, -apple-system, "Segoe UI", Meiryo, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
   background: var(--bg);
@@ -65,12 +69,12 @@
   --on-accent: #15110e;
   --soft: #2a2119;
   --gold: #b8935a;
-  --rail-bg: #100d0b;
-  --rail-ink: #efe6d3;
-  --rail-muted: #a89b84;
-  --rail-line: #35291f;
-  --rail-hover: #ffffff0d;
-  --rail-current: #b8935a14;
+  --bar-bg: #100d0b;
+  --bar-ink: #efe6d3;
+  --bar-muted: #a89b84;
+  --bar-line: #35291f;
+  --bar-hover: #ffffff0d;
+  --bar-current: #b8935a14;
   --danger: #e08a78;
   --danger-bg: #2a1613;
   --warning: #e0b46a;
@@ -96,12 +100,12 @@
     --on-accent: #15110e;
     --soft: #2a2119;
     --gold: #b8935a;
-    --rail-bg: #100d0b;
-    --rail-ink: #efe6d3;
-    --rail-muted: #a89b84;
-    --rail-line: #35291f;
-    --rail-hover: #ffffff0d;
-    --rail-current: #b8935a14;
+    --bar-bg: #100d0b;
+    --bar-ink: #efe6d3;
+    --bar-muted: #a89b84;
+    --bar-line: #35291f;
+    --bar-hover: #ffffff0d;
+    --bar-current: #b8935a14;
     --danger: #e08a78;
     --danger-bg: #2a1613;
     --warning: #e0b46a;
@@ -142,58 +146,55 @@ label { display: flex; flex-direction: column; gap: 8px; font-weight: 600; font-
 label.checkbox { flex-direction: row; align-items: center; gap: 8px; font-weight: 500; }
 input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible,
 details.panel > summary:focus-visible, details.fold > summary:focus-visible, .run-details > summary:focus-visible, .kind-details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-/* 骨格: 左に全行き先を常時出すレール（264px）と本文。狭い幅（640px 以下）ではレールが上部の横スクロールになる。 */
-.shell { display: grid; grid-template-columns: 264px minmax(0, 1fr); align-items: start; min-height: 100vh; }
-/* 左の列（行き先の nav と表示設定の footer）。狭い幅では列を解いて、footer を本文の後ろへ回す。 */
-.rail-col {
-  position: sticky; top: 0; align-self: start; height: 100vh; height: 100dvh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 20px; padding: 16px 12px;
-  background: var(--rail-bg); color: var(--rail-ink); border-right: 1px solid var(--rail-line);
-}
-.rail { display: flex; flex-direction: column; gap: 20px; }
-.rail-group { display: flex; flex-direction: column; gap: 4px; }
-.rail-heading { margin: 0; padding: 0 12px; color: var(--rail-muted); letter-spacing: .08em; font-size: var(--text-caption); font-weight: 600; line-height: 1.8; }
-.rail-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.rail-list a { position: relative; display: flex; flex-direction: column; gap: 1px; padding: 8px 12px 8px 16px; color: var(--rail-ink); text-decoration: none; }
-.rail-name { font-size: var(--text-label); font-weight: 600; line-height: 1.5; }
-.rail-desc { color: var(--rail-muted); font-size: var(--text-caption); line-height: 1.5; }
-.rail-list a:hover { background: var(--rail-hover); color: var(--rail-ink); }
-.rail-list a[aria-current="page"] { background: var(--rail-current); color: var(--rail-ink); }
-/* 金粉: 現在地の左端に 1px の金線と疎な金の粒。金はここと実行中のパネルだけに使う。 */
-.rail-list a[aria-current="page"]::before {
-  content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px;
-  background: linear-gradient(var(--gold), var(--gold)) 0 0 / 1px 100% no-repeat,
-    radial-gradient(circle, var(--gold) 0 .6px, transparent 1px) 2px 3px / 3px 7px;
-}
-/* 黒漆の上では墨色の輪が見えないので、レールの中のフォーカスは --rail-ink の輪にする（select は :focus でも出る）。 */
-.rail-list a:focus-visible, .rail-foot :focus-visible, .rail-foot select:focus { outline-color: var(--rail-ink); }
-.rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 0; border-top: 1px solid var(--rail-line); color: var(--rail-muted); font-size: var(--text-caption); }
-.rail-foot form.language { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
-.rail-foot form.language select { font-size: var(--text-small); padding: 4px 8px; background: var(--rail-bg); color: var(--rail-ink); border-color: var(--rail-line); }
-.rail-foot form.language label { color: var(--rail-muted); font-weight: 500; }
-.rail-foot button { background: transparent; color: var(--rail-ink); border-color: var(--rail-line); }
-.rail-foot button:hover { background: var(--rail-hover); color: var(--rail-ink); border-color: var(--rail-muted); }
-.rail-note { line-height: 1.6; }
-.rail-foot form.theme { display: flex; flex-direction: column; gap: 8px; }
-.theme-label { font-weight: 500; }
-.theme-switch { display: grid; grid-template-columns: repeat(3, 1fr); }
-.theme-switch button { min-width: 0; padding: 4px 8px; }
+/* 骨格: 上の帯（ブランドと全行き先）、本文、下の帯（表示設定・終了・注意）の縦積み。左右の端は 3 つともそろえる。 */
+.shell { --gutter: max(24px, calc((100% - 1240px) / 2 + 24px)); display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+/* 1 行に入らない言語・幅では、行き先がブランドの下の段へ回り、グループごとに折り返す。 */
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 32px; padding: 10px var(--gutter); background: var(--bar-bg); color: var(--bar-ink); border-bottom: 1px solid var(--bar-line); }
+.main-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
+.nav-group { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.nav-heading { flex: none; margin: 0; color: var(--bar-muted); font-size: var(--text-caption); line-height: 34px; }
+.nav-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.nav-list a { display: flex; align-items: center; min-height: 34px; padding: 4px 9px; border: 1px solid var(--bar-line); border-radius: var(--radius-control); color: var(--bar-ink); font-size: var(--text-label); font-weight: 600; line-height: 1.5; text-decoration: none; white-space: nowrap; }
+.nav-list a:hover { background: var(--bar-hover); border-color: var(--bar-muted); color: var(--bar-ink); }
+/* 金: 現在地の細い枠。金はここと実行中のパネルだけに使う。 */
+.nav-list a[aria-current="page"] { background: var(--bar-current); border-color: var(--gold); }
+/* 帯の面の上では --bar-ink の輪にする（select は :focus でも出る）。 */
+.topbar a:focus-visible, .app-foot :focus-visible, .app-foot select:focus { outline-color: var(--bar-ink); }
+.app-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 12px var(--gutter); background: var(--bar-bg); color: var(--bar-muted); border-top: 1px solid var(--bar-line); font-size: var(--text-caption); }
+.app-foot form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
+.app-foot form.language label { flex-flow: row wrap; align-items: center; min-width: 0; color: var(--bar-muted); font-size: inherit; font-weight: 400; white-space: nowrap; }
+.app-foot form.language select { width: auto; max-width: 100%; min-height: 32px; padding: 4px 8px; background: var(--bar-bg); color: var(--bar-ink); border-color: var(--bar-line); font-size: var(--text-small); }
+.app-foot button { background: transparent; color: var(--bar-ink); border-color: var(--bar-line); }
+.app-foot button:hover { background: var(--bar-hover); color: var(--bar-ink); border-color: var(--bar-muted); }
+.foot-note { flex: 1 1 240px; line-height: 1.6; text-align: right; }
+.theme-switch { display: grid; grid-template-columns: repeat(3, auto); }
+.theme-switch button { min-width: 0; }
 .theme-switch button + button { margin-left: -1px; }
-.rail-foot .theme-switch button[aria-pressed="true"] { background: var(--rail-ink); color: var(--rail-bg); border-color: var(--rail-ink); position: relative; z-index: 1; }
+.app-foot .theme-switch button[aria-pressed="true"] { background: var(--bar-ink); color: var(--bar-bg); border-color: var(--bar-ink); position: relative; z-index: 1; }
+/* スクロールしても行き先を出したままにする（アンカーの移動先は帯の高さだけ下げる）。名前の長い言語では帯が最大 190px ほどになるので、
+   縦に余裕のある画面だけにする。名前の短い言語では帯が 1〜2 段に収まるので、低い画面でも固定する。 */
+@media (min-width: 1100px) and (min-height: 900px) {
+  html { scroll-padding-top: 208px; }
+  .topbar { position: sticky; top: 0; z-index: 20; }
+}
+@media (min-width: 1100px) and (min-height: 600px) {
+  html:is(:lang(ja), :lang(zh), :lang(ko)) { scroll-padding-top: 124px; }
+  html:is(:lang(ja), :lang(zh), :lang(ko)) .topbar { position: sticky; top: 0; z-index: 20; }
+}
 .page-lead { margin: -12px 0 24px; max-width: 70ch; color: var(--muted); line-height: 1.8; }
 .next-list { margin: 0 0 12px; padding-left: 24px; line-height: 2; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 4px 12px 12px; border-bottom: 1px solid var(--rail-line); font: 500 22px/1.2 var(--font-display); letter-spacing: .04em; color: var(--rail-ink); text-decoration: none; }
-.brand:hover { color: var(--rail-ink); }
-.brand img { width: 28px; height: 28px; flex: none; }
-.brand span { display: block; font-weight: 500; font-size: var(--text-caption); line-height: 1.5; letter-spacing: .08em; color: var(--rail-muted); }
+.brand { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; gap: 0 10px; flex: none; font: 600 20px/1.2 var(--font-sans); letter-spacing: .04em; color: var(--bar-ink); text-decoration: none; }
+.brand:hover { color: var(--bar-ink); }
+.brand img { width: 28px; height: 28px; grid-row: 1 / span 2; }
+.brand span { grid-column: 2; font-weight: 500; font-size: var(--text-caption); line-height: 1.5; letter-spacing: .08em; color: var(--bar-muted); }
 .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
 .tabs a { flex: 0 1 auto; min-width: 0; padding: 8px 16px; font-size: var(--text-label); font-weight: 600; line-height: 1.5; text-decoration: none; color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--paper); overflow-wrap: anywhere; }
 .tabs a:hover { background: var(--soft); border-color: var(--accent); color: var(--accent-strong); }
 .tabs a[aria-current="page"] { background: var(--soft); border-color: var(--muted); color: var(--ink); }
 form.inline { margin: 0; }
-main { width: 100%; max-width: 1240px; margin: 0 auto; padding: 32px 24px 64px; min-height: 100vh; min-width: 0; }
+main { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 32px 24px 64px; min-width: 0; }
 h1, h2, h3 { font-weight: 600; }
-h1, h2 { font-family: var(--font-display); font-weight: 500; letter-spacing: .02em; font-feature-settings: "palt"; }
+h1, h2 { letter-spacing: .02em; font-feature-settings: "palt"; }
 h1 { font-size: 30px; line-height: 1.4; margin: 0; }
 h2 { font-size: var(--text-lead); margin: 0 0 16px; }
 p { line-height: 1.8; }
@@ -252,7 +253,7 @@ tr:last-child td { border-bottom: 0; }
 .badge.badge-text { white-space: normal; overflow-wrap: anywhere; min-width: 14em; line-height: 1.6; }
 .error-text { color: var(--danger); overflow-wrap: anywhere; }
 .path { font-size: var(--text-caption); color: var(--muted); }
-.back { display: inline-block; font-size: var(--text-small); text-decoration: none; margin-bottom: 16px; }
+.back { font-size: var(--text-small); text-decoration: none; margin-bottom: 16px; }
 pre.diff { margin: 0; padding: 16px; background: var(--input); border: 1px solid var(--line); border-radius: var(--radius-field); overflow-x: auto; font-size: var(--text-small); line-height: 1.6; white-space: pre; }
 pre.diff span { display: block; min-height: 1.6em; }
 pre.diff .add { background: var(--add-bg); }
@@ -263,33 +264,26 @@ pre.diff .del { background: var(--del-bg); }
 .error-page { max-width: 760px; margin: 40px auto; }
 .error-page h1 { margin-bottom: 16px; }
 .bare-page { padding: 0 24px; }
-.bare-brand { display: flex; align-items: center; gap: 10px; margin: 0 0 32px; font: 500 22px/1.2 var(--font-display); letter-spacing: .04em; }
+.bare-brand { display: flex; align-items: center; gap: 10px; margin: 0 0 32px; font: 600 22px/1.2 var(--font-sans); letter-spacing: .04em; }
 .skip { position: fixed; left: 12px; top: -80px; z-index: 30; background: var(--paper); padding: 8px; }
 .skip:focus { top: 12px; }
 @media (max-width: 640px) {
-  /* 狭い幅: 行き先だけを本文の上に折り返して出し（現在地が隠れないように）、表示設定・終了・注意は本文の後ろへ回す。 */
-  .shell { display: flex; flex-direction: column; }
-  .rail-col { display: contents; }
-  .rail { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 12px; background: var(--rail-bg); color: var(--rail-ink); border-bottom: 1px solid var(--rail-line); }
-  .rail > * { flex: none; }
-  .brand { flex-basis: 100%; }
-  .rail-list { flex-wrap: wrap; }
-  .rail-group { flex-direction: row; align-items: center; gap: 8px; }
-  .rail-list { flex-direction: row; gap: 4px; }
-  .rail-list a { white-space: nowrap; padding: 8px; border-left: 0; border-bottom: 2px solid transparent; }
-  .rail-list a[aria-current="page"] { border-bottom-color: var(--gold); }
-  .rail-list a[aria-current="page"]::before { display: none; }
-  .rail-desc { display: none; }
-  .rail-heading { padding: 0; }
-  .rail-foot { order: 2; margin-top: 0; padding: 16px; background: var(--rail-bg); border-top: 1px solid var(--rail-line); }
+  /* 狭い幅: 帯の余白を詰め、グループ名を行き先の左にそろえる。下の帯は縦に積む。 */
+  .shell { --gutter: 16px; }
+  .main-nav { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; width: 100%; }
+  .nav-group { display: contents; }
+  .nav-heading { line-height: 44px; }
+  .nav-list a, main button, main .button { white-space: normal; }
+  .app-foot { flex-direction: column; align-items: flex-start; }
+  .foot-note { flex: none; text-align: left; }
   /* 押しやすさ: 指で押す要素は 44px 以上。 */
-  button, .button, .small, .rail-list a, select { min-height: 44px; }
+  button, .button, .small, .nav-list a, .app-foot form.language select, select { min-height: 44px; }
   .page-lead { margin-top: -8px; }
-  main { min-height: 0; padding: 20px 16px 40px; }
+  main { padding: 20px 16px 40px; }
   .grid { grid-template-columns: minmax(0, 1fr); }
   .facts { grid-template-columns: minmax(0, 1fr); }
 }
-/* 折りたたみのパネル（リポジトリの登録・自動登録）。見出しをそのまま開閉の取っ手にする。 */
+/* 折りたたみのパネル（内部情報・診断の正常な項目など）。見出しをそのまま開閉の取っ手にする。 */
 details.panel > summary { cursor: pointer; }
 details.panel > summary h2 { display: inline; margin: 0; }
 details.panel[open] > summary { margin-bottom: 16px; }
@@ -311,7 +305,7 @@ form.stack.kinds-form { max-width: none; }
 .panel, .heading > *, .overview-grid > * { min-width: 0; }
 .heading { flex-wrap: wrap; }
 .heading .actions { margin-top: 0; }
-h3 { font-family: var(--font-display); font-size: 16px; font-weight: 600; letter-spacing: .02em; font-feature-settings: "palt"; margin: 20px 0 8px; }
+h3 { font-size: 16px; font-weight: 600; letter-spacing: .02em; font-feature-settings: "palt"; margin: 20px 0 8px; }
 .nowrap { white-space: nowrap; }
 td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 .stack.tight { gap: 8px; }
@@ -354,7 +348,7 @@ td a, td .path, .repo-list .path { overflow-wrap: anywhere; }
 .runs-table td { overflow-wrap: anywhere; }
 .runs-table td .badge { max-width: 100%; white-space: normal; }
 /* 概要の「実行中」パネル: 表ではなくカードと折り返す行で並べ、狭い画面でも横にあふれさせない。 */
-.activity-panel h3 { margin: 12px 0 8px; font-family: inherit; font-size: var(--text-label); color: var(--muted); }
+.activity-panel h3 { margin: 12px 0 8px; font-size: var(--text-label); color: var(--muted); }
 .activity-panel h2 + [data-activity-body] > h3:first-child { margin-top: 0; }
 /* 実行中がある間は概要の主役: 上辺の金粉と大きい見出しで示す（影は使わない。待機・プロセスは静かなまま）。 */
 .activity-panel:has([data-activity-body]:not([data-count="0"])) {

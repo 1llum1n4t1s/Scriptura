@@ -17,7 +17,7 @@ use std::{
 use askama::Template;
 use axum::{
     Extension,
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
@@ -26,6 +26,7 @@ use serde::Deserialize;
 use super::{
     AppState,
     confirm::{self, dangers},
+    extract::{Path, Query},
     guard::{self, FormData},
     models, read,
     views::{self, *},
@@ -152,7 +153,7 @@ fn html<T: Template>(page: T) -> Response {
     }
 }
 
-fn error_page(
+pub(super) fn error_page(
     state: &AppState,
     status: StatusCode,
     message: impl Into<String>,
@@ -403,7 +404,7 @@ async fn apply_change<P, E>(
     exec: E,
 ) -> Response
 where
-    P: FnOnce(&mut Config) -> Result<(), String>,
+    P: FnOnce(&mut Config) -> Result<(), String> + Send + 'static,
     E: FnOnce(&AppState, &Revision) -> Result<String, UpdateError> + Send + 'static,
 {
     let Some(expected) = form.get("revision").and_then(Revision::parse) else {
@@ -414,43 +415,28 @@ where
             back,
         );
     };
-    let snap = config::read_at(&state.store.config_file);
-    if snap.revision != expected {
-        return update_error(
-            state,
-            UpdateError::Conflict {
-                expected,
-                actual: snap.revision,
-            },
-            back,
-        );
-    }
-    let before = match snap.loaded {
-        Loaded::Ok(c) => c,
-        Loaded::Missing => Config::initial(),
-        Loaded::Invalid(reason) => {
-            return update_error(
+    // 設定の読み取りと、変更の当て込み（フォルダーの存在確認などを含む）は、切断中のネットワークパスで
+    // 止まりうるので、tokio のワーカーから外す。
+    let seen = expected.clone();
+    let checked =
+        match off_thread(state, back, move |s| check_change(&s.store, seen, preview)).await {
+            Ok(checked) => checked,
+            Err(response) => return *response,
+        };
+    let mut list = extra_dangers;
+    match checked {
+        Ok(found) => list.extend(found),
+        Err(Refused::Update(e)) => return update_error(state, *e, back),
+        // 検証の文言は設定の値（remote の生値など）を含みうるので伏せてから出す。
+        Err(Refused::Invalid(message)) => {
+            return error_page(
                 state,
-                UpdateError::Broken {
-                    path: state.store.config_file.clone(),
-                    reason,
-                },
+                StatusCode::BAD_REQUEST,
+                views::redact(&message),
                 back,
             );
         }
-    };
-    let mut after = before.clone();
-    if let Err(message) = preview(&mut after).and_then(|_| after.validate()) {
-        // 検証の文言は設定の値（remote の生値など）を含みうるので伏せてから出す。
-        return error_page(
-            state,
-            StatusCode::BAD_REQUEST,
-            views::redact(&message),
-            back,
-        );
     }
-    let mut list = extra_dangers;
-    list.extend(dangers(&before, &after));
     if let Some(response) = gate(state, action, form, &list, back) {
         return response;
     }
@@ -460,6 +446,42 @@ where
         Ok(Err(e)) => update_error(state, e, back),
         Err(_) => internal(state, back),
     }
+}
+
+/// 保存の前の確認で断る理由。
+enum Refused {
+    Update(Box<UpdateError>),
+    Invalid(String),
+}
+
+/// 版の照合 → 変更を当てて検証 → 危険な変更の一覧（保存はしない）。
+fn check_change(
+    store: &Store,
+    expected: Revision,
+    preview: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<Vec<String>, Refused> {
+    let snap = config::read_at(&store.config_file);
+    if snap.revision != expected {
+        return Err(Refused::Update(Box::new(UpdateError::Conflict {
+            expected,
+            actual: snap.revision,
+        })));
+    }
+    let before = match snap.loaded {
+        Loaded::Ok(c) => c,
+        Loaded::Missing => Config::initial(),
+        Loaded::Invalid(reason) => {
+            return Err(Refused::Update(Box::new(UpdateError::Broken {
+                path: store.config_file.clone(),
+                reason,
+            })));
+        }
+    };
+    let mut after = before.clone();
+    preview(&mut after)
+        .and_then(|_| after.validate())
+        .map_err(Refused::Invalid)?;
+    Ok(dangers(&before, &after))
 }
 
 /// 二段階確認。危険な変更が無ければ None（そのまま実行）。有効な nonce 付きなら None。
@@ -548,8 +570,17 @@ pub async fn auth(
             .into_response();
     }
     state.touch();
+    // 常駐のログインは保存ファイルへ書くので、tokio のワーカーから外す。
+    let s = state.clone();
+    let Ok(issued) = blocking(move || s.login_cookie(&headers)).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            views::bare_page(crate::t!("ui.title.error"), crate::t!("ui.error.internal")),
+        )
+            .into_response();
+    };
     let mut response = Redirect::to(auth_destination(q.next.as_deref())).into_response();
-    if let Ok(cookie) = HeaderValue::from_str(&state.login_cookie(&headers)) {
+    if let Ok(cookie) = HeaderValue::from_str(&issued) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
@@ -569,6 +600,31 @@ pub async fn asset_js() -> Response {
         include_str!("../../assets/ui/app.js"),
     )
         .into_response()
+}
+
+/// 画面のフォント（IBM Plex Sans JP。実行ファイルへ埋め込み）。URL に版が入っていて中身が変わらないので、
+/// 移動のたびに読み直さないよう長期間キャッシュさせる。
+fn asset_font(bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+pub async fn asset_font_regular() -> Response {
+    asset_font(include_bytes!(
+        "../../assets/ui/fonts/IBMPlexSansJP-Regular.woff2"
+    ))
+}
+
+pub async fn asset_font_semibold() -> Response {
+    asset_font(include_bytes!(
+        "../../assets/ui/fonts/IBMPlexSansJP-SemiBold.woff2"
+    ))
 }
 
 /// ファビコンとヘッダーのアイコン（実行ファイルへ埋め込み。CDN は使わない）。
@@ -786,7 +842,11 @@ fn activity_view(config: &Config) -> ActivityView {
                 (Some(p), Some(s)) if crate::activity::is_running(p, s)
             ),
             attempts: e.attempts,
-            last_message: e.last_message.clone().filter(|m| !m.is_empty()),
+            last_message: e
+                .last_message
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .map(views::redact),
         })
         .collect();
     ActivityView {
@@ -1008,6 +1068,10 @@ fn run_panel_install(
     let before = || hooks.iter().for_each(|h| (h.before)());
     let hold = || {
         if let Some(path) = std::env::var_os("SCRIPTURA_TEST_PANEL_INSTALL_HOLD") {
+            // 入口に着いた印（テストが固定の待ち時間なしで「進行中」を知るため）。
+            let mut reached = path.clone();
+            reached.push(".reached");
+            let _ = std::fs::write(reached, "");
             let until = Instant::now() + Duration::from_secs(10);
             while !FsPath::new(&path).exists() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
@@ -1540,6 +1604,7 @@ pub async fn repo_detail(State(state): State<AppState>, Query(q): Query<ViewQuer
             .collect();
         let event =
             |phase: String, at: String, error: Option<String>, warning: Option<String>| EventRow {
+                phase_label: publication_phase_label(&phase),
                 at,
                 phase,
                 error: error.map(|e| views::redact(&e)).unwrap_or_default(),
@@ -1652,7 +1717,8 @@ pub struct Job {
     started_at: u64,
     /// 完了（UNIX 秒）。完了後の所要時間の固定に使う。
     finished_at: Option<u64>,
-    /// 画面の更新で最後に見えた段階（`JOB_STEPS` の添字）。失敗した段階の表示に使う。
+    /// 実行中は画面の更新で最後に見えた段階、完了後は保守が終わったときの段階（`JOB_STEPS` の添字）。
+    /// 失敗した段階の表示に使う。
     reached: Option<usize>,
     /// 完了した保守の記録の結果（`runlog` の outcome）。記録が無ければ None。
     /// commit・push に届いたかは `committed` のときだけ数える。
@@ -1662,6 +1728,23 @@ pub struct Job {
 
 /// 実行状況の段階（`activity` の段階 id のうち、追い修正は worker にまとめる）。
 const JOB_STEPS: [&str; 5] = ["preparing", "worker", "checking", "committing", "pushing"];
+
+/// 公開の進行（publication）の段階の表示名。知らない値は空（画面は生の値だけを出す）。
+fn publication_phase_label(phase: &str) -> String {
+    match phase {
+        "worker_pending" => crate::t!("ui.repo.phase_name.worker_pending"),
+        "worker_running" => crate::t!("ui.repo.phase_name.worker_running"),
+        "ready" => crate::t!("ui.repo.phase_name.ready"),
+        "worker_failed" => crate::t!("ui.repo.phase_name.worker_failed"),
+        "interrupted_recovered" => crate::t!("ui.repo.phase_name.interrupted_recovered"),
+        "committing" => crate::t!("ui.repo.phase_name.committing"),
+        "staged" => crate::t!("ui.repo.phase_name.staged"),
+        "push_pending" => crate::t!("ui.repo.phase_name.push_pending"),
+        "complete" => crate::t!("ui.repo.phase_name.complete"),
+        _ => "",
+    }
+    .into()
+}
 
 fn job_step_index(phase: &str) -> Option<usize> {
     match phase {
@@ -1863,6 +1946,38 @@ fn run_now_result(result: Result<RunNow, String>) -> JobResult {
     }
 }
 
+/// ジョブの完了を必ず書く。保守が panic して巻き戻るときも、失敗として終わらせる（実行中のままだと、
+/// 同じリポジトリの再実行・更新のインストール・無操作の終了がプロセスの終了まで止まる）。
+struct JobFinisher<'a> {
+    jobs: &'a Mutex<Jobs>,
+    id: u64,
+    /// 保守の記録の結果と、画面に出す結果。None のまま手放すと失敗にする。
+    done: Option<(Option<String>, JobResult)>,
+}
+
+impl Drop for JobFinisher<'_> {
+    fn drop(&mut self) {
+        let (outcome, result) = self.done.take().unwrap_or_else(|| {
+            (
+                None,
+                JobResult {
+                    ok: false,
+                    message: crate::t!("ui.error.internal").into(),
+                },
+            )
+        });
+        // 画面の更新は途中の段階を見落とすので、終わったときの段階は保守の記録から取る。
+        let last = crate::activity::take_last_phase().and_then(|phase| job_step_index(&phase));
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(job) = jobs.list.get_mut(&self.id) {
+            job.reached = last.or(job.reached);
+            job.finished_at = Some(crate::timing::now_secs() as u64);
+            job.outcome = outcome;
+            job.result = Some(result);
+        }
+    }
+}
+
 /// run-now を始める。文書を実際に commit・push するので、常に二段階確認を挟む。
 pub async fn repo_run_now(
     State(state): State<AppState>,
@@ -1916,8 +2031,7 @@ pub async fn repo_run_now(
                     Job {
                         root: root.clone(),
                         back: job_back,
-                        started: chrono::Utc::now()
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        started: read::unix_text(jiff::Timestamp::now().as_second() as f64),
                         started_at,
                         finished_at: None,
                         reached: None,
@@ -1934,6 +2048,13 @@ pub async fn repo_run_now(
             let language = crate::locale::current();
             tokio::runtime::Handle::current().spawn_blocking(move || {
                 crate::locale::scoped(language, || {
+                    // 同じスレッドで前に終わった保守の段階を持ち越さない。
+                    let _ = crate::activity::take_last_phase();
+                    let mut finisher = JobFinisher {
+                        jobs: &worker.jobs,
+                        id,
+                        done: None,
+                    };
                     let result = ops::run_now_for(&worker.store, FsPath::new(&root), None);
                     let done = run_now_result(result);
                     // この実行の記録（開始以降に終わった run_now のもの）だけを結果として使う。
@@ -1944,12 +2065,7 @@ pub async fn repo_run_now(
                         .next()
                         .filter(|r| r.run.origin == "run_now" && r.run.finished_at >= started)
                         .map(|r| r.run.outcome);
-                    let mut jobs = worker.jobs.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(job) = jobs.list.get_mut(&id) {
-                        job.finished_at = Some(crate::timing::now_secs() as u64);
-                        job.outcome = outcome;
-                        job.result = Some(done);
-                    }
+                    finisher.done = Some((outcome, done));
                 })
             });
             Ok(format!("/jobs/{id}"))
@@ -2136,7 +2252,7 @@ pub async fn documents(State(state): State<AppState>, Query(q): Query<DocumentsQ
     .await
 }
 
-/// 「すべての文書に共通の設定」（`[defaults]`）の値。自動登録など、ほかの設定は含まない。
+/// 「すべての文書に共通の設定」（`[defaults]`）の値。ほかの設定は含まない。
 #[derive(Clone)]
 struct DocumentDefaults {
     documents: Vec<Document>,
@@ -2145,7 +2261,7 @@ struct DocumentDefaults {
     exclude: Vec<String>,
 }
 
-/// `[defaults]` の項目だけを書き換える（自動登録・種類・登録には触れない）。
+/// `[defaults]` の項目だけを書き換える（監視の範囲・種類には触れない）。
 fn apply_document_defaults(c: &mut Config, v: DocumentDefaults) -> Result<(), String> {
     c.defaults.documents = v.documents;
     c.defaults.language = v.language;
@@ -2185,7 +2301,7 @@ pub async fn documents_save(
         &form,
         back,
         Vec::new(),
-        |c| apply_document_defaults(c, preview),
+        move |c| apply_document_defaults(c, preview),
         move |s, rev| {
             let done = ops::edit(&s.store, Some(rev), |c| apply_document_defaults(c, values))?;
             Ok(format!(
@@ -3059,7 +3175,7 @@ pub async fn kinds_save(
     .await
 }
 
-/// カスタム種類の削除（対象に挙げている登録があれば検証で拒否される）。
+/// カスタム種類の削除（削除後の設定が検証を通らなければ断る）。
 /// 種類の表の詳細設定の中のボタンから、表とは別のフォームで送る（表の未保存の変更は送らない）。
 pub async fn kind_delete(
     State(state): State<AppState>,
@@ -3082,7 +3198,7 @@ pub async fn kind_delete(
         &form,
         back,
         Vec::new(),
-        |c| {
+        move |c| {
             c.kinds
                 .remove(&pid)
                 .map(|_| ())
@@ -3810,5 +3926,42 @@ mod job_step_tests {
             states(true, false, false, Some(1)),
             ["done", "current", "pending", "pending", "pending"]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 保守が panic しても、ジョブは失敗として終わり、実行中の数に残らない。
+    #[test]
+    fn a_panicking_job_is_finished_as_failed() {
+        let jobs = Mutex::new(Jobs::default());
+        jobs.lock().unwrap().list.insert(
+            1,
+            Job {
+                root: "repo".into(),
+                back: "/".into(),
+                started: String::new(),
+                started_at: 0,
+                finished_at: None,
+                reached: None,
+                outcome: None,
+                result: None,
+            },
+        );
+        let unwound = std::panic::catch_unwind(|| {
+            let _finisher = JobFinisher {
+                jobs: &jobs,
+                id: 1,
+                done: None,
+            };
+            panic!("保守の途中の失敗");
+        });
+        assert!(unwound.is_err());
+        let jobs = jobs.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(jobs.running(), 0);
+        assert!(jobs.list[&1].finished_at.is_some());
+        assert!(!jobs.list[&1].result.as_ref().unwrap().ok);
     }
 }

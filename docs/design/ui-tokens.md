@@ -1,6 +1,6 @@
 # 管理画面の token と部品の使い分け
 
-`assets/ui/app.css`・`templates/ui/` の共通部分です。値を直書きせず、ここの token と部品を使います。世界観は「漆と金粉」（ダークは黒漆、ライトは和紙と墨）。色は `:root` の色変数だけを使い、ダークの値は `:root[data-theme="dark"]` と `prefers-color-scheme: dark`（`data-theme="light"` 以外）の 2 か所に同じ値で書きます。金（`--gold`）はレールの現在地と実行中のパネル・点だけで、選択・フォーカス・ボタンには使いません。影・光彩も使いません。見出しは `--font-display`（明朝）、本文は和文サンセリフ。レールと表の作りは [components-and-responsibilities.md](components-and-responsibilities.md)。
+`assets/ui/app.css`・`templates/ui/` の共通部分です。値を直書きせず、ここの token と部品を使います。世界観は「漆と金粉」（ダークは黒漆、ライトは和紙と墨）。色は `:root` の色変数だけを使い、ダークの値は `:root[data-theme="dark"]` と `prefers-color-scheme: dark`（`data-theme="light"` 以外）の 2 か所に同じ値で書きます。金（`--gold`）は上の帯の現在地と実行中のパネル・点だけで、選択・フォーカス・ボタンには使いません。影・光彩も使いません。書体は見出し・本文とも `--font-sans`（同梱の IBM Plex Sans JP。太さは 400 と 600 の 2 つだけで、500 は 400、700 は 600 で表示される）。帯と表の作りは [components-and-responsibilities.md](components-and-responsibilities.md)。
 
 ## token（`:root`）
 
@@ -9,7 +9,8 @@
 | `--radius-chip` / `-field` / `-control` / `-panel` / `-feature`（すべて 2px） | 印 / 入力欄・器 / 押せるもの / 面 / ダイアログ・実行中のパネル |
 | `--radius-round` (50%) | 点・丸い印 |
 | `--shadow-low`（なし） | 面の浮き。区切りは罫線だけ |
-| `--font-mono` | コード・パス・数値の等幅（ほかの指定を書かない） |
+| `--font-sans` | 見出し・本文・部品のすべて（IBM Plex Sans JP。無い文字は OS の書体で補う） |
+| `--font-mono` | コード・パス・数値の等幅（ほかの指定を書かない。中の和文は IBM Plex Sans JP） |
 | `--ease-out` / `--pulse` | 遷移・完了の減速 / 実行中の点滅 |
 | `--text-caption` / `-small` (12px)・`-label` (13px)・`-lead` (18px) | 補足 / 小さな値 / ナビ・ラベル / 山場の文字 |
 

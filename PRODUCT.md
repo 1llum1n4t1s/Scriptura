@@ -20,7 +20,7 @@ web
 
 ## Operating Context
 
-- ローカルで起動する管理画面（Rust・askama テンプレート・単一の `assets/ui/app.css` と `app.js`）。外部 CDN・外部フォントは使わない。
+- ローカルで起動する管理画面（Rust・askama テンプレート・単一の `assets/ui/app.css` と `app.js`）。外部 CDN は使わず、フォントも同梱する。
 - OS の配色設定に追従するライト・ダーク両対応。
 - 9 言語の辞書（`src/locales/*.json`）。文言の長さは言語で大きく変わる。
 - 画面: 概要 `/`、リポジトリ `/repos`、保守履歴 `/history`、設定（文書・保守の実行・アプリ・設定の変更履歴）、診断 `/doctor`。表・フォーム・折りたたみ・状態バッジ・確認ダイアログ・実行中パネルがある。
@@ -30,7 +30,7 @@ web
 
 - HTML のクラス名・構造・文言は `tests/ui.rs` が検査しているため、見た目の変更は主に `assets/ui/app.css` で行い、テンプレートの変更は最小限にする。
 - 色・フォント・角丸などの token は `docs/design/ui-tokens.md` が使い分けを定めている。見た目を替えるときは同文書も更新する。
-- フォントは OS のシステムフォントのみ。
+- フォントは同梱の IBM Plex Sans JP（`assets/ui/fonts/`。ユーザー指定）。等幅だけは OS の書体を使う。
 
 ## Brand Commitments
 

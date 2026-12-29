@@ -7,7 +7,7 @@
 <section class="panel">
   <div class="table-wrap"><table class="cards">
     <thead><tr><th>{{ crate::locale::tr("ui.doctor.result") }}</th><th>{{ crate::locale::tr("ui.doctor.item") }}</th><th>{{ crate::locale::tr("ui.doctor.detail") }}</th></tr></thead>
-    <tbody>{% for i in problems %}<tr><td class="cell-outcome"><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for i in problems %}<tr><td class="cell-outcome">{% let badge_class = i.badge_class() %}{% let badge_label = &i.status_label %}{% include "ui/status_badge.html" %}</td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
 </section>
 {% endif %}
@@ -16,7 +16,7 @@
   <summary>{{ crate::locale::tr1("ui.doctor.passed", "count", passed.len()) }}</summary>
   <div class="table-wrap"><table class="cards">
     <thead><tr><th>{{ crate::locale::tr("ui.doctor.result") }}</th><th>{{ crate::locale::tr("ui.doctor.item") }}</th><th>{{ crate::locale::tr("ui.doctor.detail") }}</th></tr></thead>
-    <tbody>{% for i in passed %}<tr><td class="cell-outcome"><span class="badge status-{{ i.status }}">{{ i.status_label }}</span></td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for i in passed %}<tr><td class="cell-outcome">{% let badge_class = i.badge_class() %}{% let badge_label = &i.status_label %}{% include "ui/status_badge.html" %}</td><td data-label="{{ crate::locale::tr("ui.doctor.item") }}"><code>{{ i.id }}</code></td><td data-label="{{ crate::locale::tr("ui.doctor.detail") }}">{{ i.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
 </details>
 {% endif %}
