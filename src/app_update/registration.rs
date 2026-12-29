@@ -148,13 +148,10 @@ pub fn plan(
     }
     let updated = state.version.as_deref() != Some(version);
     let claude = match state.claude.as_deref() {
-        // プラグインが有効なのに Scriptura の hook が残っている: 外す（`register_for_setup` が行う）。
         _ if plugin_enabled && hook_present => ClaudeAction::Register,
         Some(REGISTERED) if updated => ClaudeAction::Refresh,
         Some(REGISTERED) => ClaudeAction::Keep,
-        // プラグインがまだ有効なら、毎回 settings.json を読むだけで何もしない。
         Some(PLUGIN) if plugin_enabled => ClaudeAction::Keep,
-        // プラグインが無効になった・前回失敗した・未処理: 登録する。
         _ => ClaudeAction::Register,
     };
     let logon = updated || !state.logon;
@@ -172,7 +169,6 @@ pub fn plan(
 /// `state_dir` と `settings` は呼び出し元が決める（本番は paths::state_dir と connect::settings_path）。
 pub fn ensure(state_dir: &Path, settings: &Path, context: &SetupContext, label: &str) {
     let executable = context.executable.to_string_lossy().into_owned();
-    // settings.json を 1 回読んで、プラグインの有効と Scriptura の hook の有無を得る（読めなければどちらも false）。
     let scan = || connect::read_settings_scan(settings, Some(&context.executable));
     let decide = |state: &State| {
         let scan = scan();
@@ -187,11 +183,9 @@ pub fn ensure(state_dir: &Path, settings: &Path, context: &SetupContext, label: 
     if decide(&load(state_dir)).is_none() {
         return;
     }
-    // 他のプロセスが登録中なら任せる（二重に settings.json を書かない）。
     let Some(_lock) = try_lock_named(state_dir, LOCK_FILE) else {
         return;
     };
-    // ロックを取る間に他のプロセスが終えていることがある。読み直して決め直す。
     let previous = load(state_dir);
     let Some(plan) = decide(&previous) else {
         return;
@@ -227,7 +221,6 @@ pub fn ensure(state_dir: &Path, settings: &Path, context: &SetupContext, label: 
         match outcome {
             SetupRegistration::Registered { .. } => state.claude = Some(REGISTERED.into()),
             SetupRegistration::Plugin { .. } => state.claude = Some(PLUGIN.into()),
-            // 更新後の確認で自分の hook が無かった（利用者が外した）: 状態はそのまま（戻さない）。
             SetupRegistration::Absent => {}
             SetupRegistration::Failed(_) => state.claude = Some(FAILED.into()),
         }
@@ -273,7 +266,6 @@ mod tests {
 
     #[test]
     fn nothing_happens_when_everything_is_current() {
-        // 利用者が `connect --remove` で外した後でも、パスと版が同じなら戻さない。
         assert_eq!(plan(&registered(), "/A.app/x", "1.0.0", false, false), None);
         assert_eq!(plan(&registered(), "/A.app/x", "1.0.0", true, false), None);
     }
@@ -296,9 +288,7 @@ mod tests {
             claude: Some(PLUGIN.into()),
             ..registered()
         };
-        // プラグインが有効なままなら何もしない。
         assert_eq!(plan(&plugin, "/A.app/x", "1.0.0", true, false), None);
-        // 無効になったら登録する。
         assert_eq!(
             plan(&plugin, "/A.app/x", "1.0.0", false, false)
                 .unwrap()
@@ -315,7 +305,6 @@ mod tests {
                 .claude,
             ClaudeAction::Register
         );
-        // ログオン時の適用が別の導入のもので登録できていなければ、毎回やり直す。
         let foreign = State {
             logon: false,
             ..registered()
@@ -332,7 +321,6 @@ mod tests {
 
     #[test]
     fn an_enabled_plugin_with_leftover_scriptura_hooks_is_always_cleaned_up() {
-        // 登録済み・パスも版も同じでも、後からプラグインが有効になって hook が残っていれば外す。
         assert_eq!(
             plan(&registered(), "/A.app/x", "1.0.0", true, true),
             Some(Plan {
@@ -341,14 +329,12 @@ mod tests {
                 claude: ClaudeAction::Register
             })
         );
-        // 更新の後（`Refresh` になる場面）も同じ。
         assert_eq!(
             plan(&registered(), "/A.app/x", "1.0.1", true, true)
                 .unwrap()
                 .claude,
             ClaudeAction::Register
         );
-        // 以前の版が `plugin` を記録したまま旧単独導入の hook が残っている場合も外す。
         let plugin = State {
             claude: Some(PLUGIN.into()),
             ..registered()
@@ -359,9 +345,7 @@ mod tests {
                 .claude,
             ClaudeAction::Register
         );
-        // プラグインが無効なら hook が残っていても何もしない（利用者の登録を触らない）。
         assert_eq!(plan(&registered(), "/A.app/x", "1.0.0", false, true), None);
-        // 外し終えて hook が無ければ、プラグイン有効のままでも何もしない。
         assert_eq!(plan(&plugin, "/A.app/x", "1.0.0", true, false), None);
     }
 
@@ -376,14 +360,12 @@ mod tests {
         };
         save(&dir, &state).unwrap();
         assert_eq!(load(&dir), state);
-        // 旧版が書いた `legacyHook` が残っていても読める（未知のフィールドは無視する）。
         fs::write(
             dir.join(STATE_FILE),
             br#"{"claude":"plugin","legacyHook":true}"#,
         )
         .unwrap();
         assert_eq!(load(&dir).claude.as_deref(), Some(PLUGIN));
-        // 未知の語は未処理として扱う（やり直す側へ倒す）。
         fs::write(dir.join(STATE_FILE), br#"{"claude":"weird"}"#).unwrap();
         assert_eq!(load(&dir).claude, None);
         fs::write(dir.join(STATE_FILE), b"{ broken").unwrap();

@@ -1,19 +1,3 @@
-// 利用者設定（config.toml）の正本。
-//
-// 設計上の最重要点:
-// - 設定は「利用者側の場所」（paths::config_file が返す、利用者のホーム配下または
-//   SCRIPTURA_CONFIG が指す 1 ファイル）だけから読む。
-// - リポジトリ内のファイル（.scriptura.toml や AGENTS.md 内の記述など）からの有効化は
-//   一切読まない。他人のリポジトリを clone しただけで、そのリポジトリ自身が
-//   「自動で push / 文書更新してよい」と宣言できてしまうと、機密流出や意図しない
-//   push の経路になるため。有効化の権限は常に利用者本人の設定にだけ置く。
-// - 安全側への倒し方: 壊れている・未知キー・新しい schema・範囲外の値のどれでも
-//   「何もしない」に倒す。読み込みは panic せず `Loaded` で Missing / Invalid / Ok を区別する。
-// - 対象は `[watch]`（監視するフォルダー・除外・対象ブランチ）で指定する。リポジトリ別の登録は持たない。
-// - 旧形式（schema 1〜3）は読み込み時に schema 4 へ変換する。リポジトリの登録・自動登録の方針は
-//   引き継がず（`watch.folders` は空）、defaults・kinds・worker など登録と無関係な部分は保つ。
-// - 判定（`resolve`）は I/O を持たない純粋関数。ブランチと、正規化（canonicalize）済みの
-//   `watch` は呼び出し側が用意して渡す（`Config::with_canonical_watch`）。
 use std::{
     collections::BTreeMap,
     fs,
@@ -50,8 +34,6 @@ pub const DEFAULT_SENSITIVE_PATTERNS: &[&str] = &[
     "id_rsa*",
     "id_ed25519*",
     "**/secrets/**",
-    // 実機検証で、Read(./**) だけだと .git/config を読めると分かったため追加。
-    // remote の URL にトークンが埋め込まれている場合に漏れるのを防ぐ。
     ".git/config",
 ];
 
@@ -142,7 +124,6 @@ impl TryFrom<String> for Document {
     type Error = String;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        // 設定ファイルでは組み込みの文書名と id だけを読む（大文字小文字も厳密）。
         match text.as_str() {
             "AGENTS.md" | "agents" => Ok(Document::Agents),
             "DESIGN.md" | "design" => Ok(Document::Design),
@@ -357,8 +338,6 @@ pub struct Worker {
 impl Default for Worker {
     fn default() -> Self {
         Self {
-            // 保守は小さな修正が中心でバックグラウンド実行のため、
-            // 精度と使用量の釣り合いから Sonnet の medium を既定にする。
             model: "claude-sonnet-5-6".into(),
             effort: "medium".into(),
             timeout_secs: 1200,
@@ -570,7 +549,6 @@ impl Config {
                 field = "watch.branches"
             ));
         }
-        // 対象に挙げたカスタム種類は `[kinds.<id>]` の定義が必須（定義が無いと何を書く文書か不明）。
         for doc in &self.defaults.documents {
             if let Document::Custom(id) = doc
                 && !self.kinds.contains_key(id)
@@ -644,9 +622,6 @@ pub(crate) fn check_globs(field: &str, globs: &[String]) -> Result<(), String> {
         if g.trim().is_empty() {
             return Err(crate::t!("config.glob_empty", field = field));
         }
-        // exclude は Claude Code の許可規則 `Read(<pattern>)` / `Edit(<pattern>)` へそのまま埋め込まれる。
-        // `)` は規則を途中で閉じ、空白・制御文字は規則の区切り（`--disallowedTools` の空白区切りや
-        // 改行）を壊すため、規則の意味を変えられるパターンは設定の時点で拒否する。
         if g.chars()
             .any(|c| c == ')' || c.is_whitespace() || c.is_control())
         {
@@ -658,8 +633,6 @@ pub(crate) fn check_globs(field: &str, globs: &[String]) -> Result<(), String> {
 
 /// 読み込み結果。Invalid は「壊れている」ことを呼び出し側が表示できるよう理由を持つ。
 /// どちらの異常系も呼び出し側は off として扱うこと。
-// `Ok(Config)` を `Box` にすると、全呼び出し元（管理画面・テストを含む）のパターンが変わる。値は読み込みの
-// たびに 1 つ作って短時間だけ持つので、サイズ差は許す。
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
@@ -699,7 +672,6 @@ pub fn parse_with_notice(text: &str) -> (Loaded, Option<LegacyNotice>) {
         Ok(t) => t,
         Err(e) => return invalid(crate::t!("config.toml_invalid", error = e)),
     };
-    // 新しい版は未知キーを含むはずなので、厳密な型検証より先に schema だけ見て分かりやすく断る。
     let from_schema = match table.get("schema") {
         None => MIN_SCHEMA,
         Some(toml::Value::Integer(n))
@@ -736,7 +708,6 @@ pub fn parse_with_notice(text: &str) -> (Loaded, Option<LegacyNotice>) {
 /// - schema 1・2 の `[consent]` と `mode` も取り除く。
 /// - defaults・worker・kinds など登録と無関係な部分は保つ。
 fn migrate_legacy(table: &mut toml::Table, from_schema: u32) -> Result<LegacyNotice, String> {
-    // 旧形式（schema 1・2）の同意と mode は、登録とともに捨てる（schema 3 以降では未知のキーとして拒否する）。
     if from_schema < 3 {
         table.remove("consent");
         if let Some(toml::Value::Table(defaults)) = table.get_mut("defaults") {
@@ -794,7 +765,6 @@ pub fn save_to(path: &Path, config: &Config) -> io::Result<()> {
 /// 求めるため）。読み直すと、ロックを取らない書き手（旧利用者の自動移行）と競ったときに
 /// 「自分が書いた内容」と違う版を返しうる。
 fn write_config(path: &Path, config: &Config) -> io::Result<Vec<u8>> {
-    // schema は常に現行の版で書く（メモリ上の値には依存しない）。
     let mut config = config.clone();
     config.schema = CURRENT_SCHEMA;
     config
@@ -802,14 +772,48 @@ fn write_config(path: &Path, config: &Config) -> io::Result<Vec<u8>> {
         .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     let text = toml::to_string_pretty(&config)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    write_atomic(path, text.as_bytes())?;
+    write_atomic(&link_target(path)?, text.as_bytes())?;
     Ok(text.into_bytes())
+}
+
+/// 保存先の実体。`path` がリンクならリンク先（リンクを通常のファイルに置き換えない）。解決できないリンクはエラー。
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 既存の通常ファイルの権限（unix の下位 9 ビット）。利用者が絞った権限を保存で緩めないために引き継ぐ。
+fn existing_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// 同じフォルダーの一時ファイルへ書いて rename する。設定本体と変更履歴の退避の両方で使う。
 /// 失敗時は一時ファイルだけを片付け、既存のファイルには触れない。
 /// 親フォルダーが空・ファイル名が無いパスは拒否する（呼び出し元はいずれも「フォルダー.join(固定名)」）。
+/// 既存のファイルを置き換えるときは、unix ではその権限を保つ。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with_mode(path, bytes, existing_mode(path))
+}
+
+/// `write_atomic` の本体。`mode` があれば、書く間は本人だけが読める一時ファイルにして、rename の前にその権限にする。
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -826,44 +830,30 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             )
         })?
         .to_string_lossy();
-    // 同一フォルダーに置くことで rename が同一ボリューム内のアトミック操作になる。
     let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)
     })();
     if written.is_err() {
-        // 一時ファイルだけを片付ける（既存の設定ファイルには触れない）。
         let _ = fs::remove_file(&tmp);
     }
     written
 }
-
-// ---------------------------------------------------------------------------
-// 設定の版・楽観的排他つきの更新・変更履歴（CLI・管理画面・自動移行で共通の書き込み経路）
-//
-// 設計:
-// ① 状態フォルダーの `config-lock.sqlite3` で `BEGIN IMMEDIATE`（書き手同士の排他）
-// ② ロック内でファイルを読み直し、期待する版（Revision）と照合（画面は必須、CLI は省略可）
-// ③ 変更を適用して `validate`
-// ④ 直前の版を `<状態フォルダー>/config-history/<UTC 時刻>-<版の先頭 12 桁>.toml` へ退避（50 件保持）
-// ⑤ `save_to` と同じアトミック書き込みで保存
-//
-// 注意点:
-// - 変更履歴は設定フォルダーではなく状態フォルダーに置く（設定フォルダーには config.toml だけを残す契約）。
-// - 壊れた設定（Invalid）は、版が一致していても書き換えない（AGENTS.md の契約）。
-// - 変更が無ければ（保存内容が同じなら）退避も保存もしない。pause の繰り返しなどで履歴を増やさない。
-// - 退避するのはディスク上の生のバイト列そのもの（再シリアライズしない）。復元は「履歴を読む→検証→
-//   update（期待する版=現在の版）」で行うので、復元前の内容も履歴に残る。
-// - `save_to` は従来どおりロックを取らない（`update_in` の中から呼ぶため。ロックを取ると
-//   別接続の BEGIN IMMEDIATE で自分自身を待ってしまう）。
-// ---------------------------------------------------------------------------
 
 /// 変更履歴の保持件数。これを超えた古い退避は、命名規則に合うものだけを古い順に消す。
 pub const HISTORY_LIMIT: usize = 50;
@@ -1015,8 +1005,6 @@ pub fn read_at(path: &Path) -> Snapshot {
                 legacy,
             }
         }
-        // 読めないファイルは版を求められない。ファイルが在ることは確かなので missing とは区別し、
-        // 空のバイト列の版を返す（どの期待値とも照合が合わず、書き込みは Broken で止まる）。
         Err(reason) => Snapshot {
             revision: Revision::of(Some(&[])),
             loaded: Loaded::Invalid(reason),
@@ -1055,8 +1043,6 @@ impl std::fmt::Display for UpdateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpdateError::Conflict { .. } => f.write_str(crate::t!("config.conflict")),
-            // TOML パーサーの説明には設定ファイルの該当行の抜粋が続くため、先頭行だけを使い、
-            // 設定ファイルの内容を出力へ写さない（`first_line`）。
             UpdateError::Broken { path, reason } => write!(
                 f,
                 "{}",
@@ -1137,7 +1123,6 @@ pub fn update_in<T>(
         path: store.config_file.clone(),
         reason,
     };
-    // ② ロック内で読み直す。版と内容は同じバイト列から求める。
     let bytes = read_raw(&store.config_file).map_err(broken)?;
     let previous = Revision::of(bytes.as_deref());
     if let Some(expected) = expected
@@ -1154,14 +1139,11 @@ pub fn update_in<T>(
         Loaded::Missing => (Config::initial(), false),
         Loaded::Invalid(reason) => return Err(broken(reason)),
     };
-    // ③ 変更と検証。
     let mut config = original.clone();
     let value = f(&mut config, existed).map_err(UpdateError::Rejected)?;
-    // 廃止した全体の上限は、どの保存でも消す（使わない値を設定ファイルに残さない）。
     config.defaults.max_chars = None;
     config.defaults.max_bytes = None;
     config.validate().map_err(UpdateError::Invalid)?;
-    // 旧形式のファイルは、内容が同じでも必ず schema 4 で保存し直す（変換結果を確定させる）。
     if existed && legacy.is_none() && config == original {
         drop(lock);
         return Ok(Updated {
@@ -1175,7 +1157,6 @@ pub fn update_in<T>(
             legacy: None,
         });
     }
-    // ④ 直前の版の退避。退避に失敗したら保存しない（復元できない変更を作らない）。
     let backup = match &bytes {
         Some(b) => Some(
             backup_history(store, &previous, b)
@@ -1183,11 +1164,9 @@ pub fn update_in<T>(
         ),
         None => None,
     };
-    // ⑤ アトミック保存。
     let written = write_config(&store.config_file, &config)
         .map_err(|e| UpdateError::Io(crate::t!("config.save_failed", error = e)))?;
     drop(lock);
-    // 保存した内容の schema は現行の版なので、返す設定も合わせる。
     config.schema = CURRENT_SCHEMA;
     Ok(Updated {
         value,
@@ -1267,7 +1246,6 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<(jiff::Timestamp, bool)> {
         ],
         0,
     )?;
-    // 先頭 19 バイトの区切りと数字を確かめたので、ここは文字の境界。
     let mut rest = &raw[19..];
     if let Some(fraction) = rest.strip_prefix('.') {
         rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -1354,7 +1332,6 @@ fn parse_history_id(id: &str) -> Option<(&str, &str)> {
     }
     let (time, rest) = stem.split_at(HISTORY_TIME_LEN);
     let rev = rest.strip_prefix('-')?;
-    // 書式の固定位置（T・.・Z）以外が数字だけであることは `history_civil` が確かめる。
     let tb = time.as_bytes();
     if tb[8] != b'T' || tb[15] != b'.' || tb[22] != b'Z' {
         return None;
@@ -1391,11 +1368,9 @@ fn backup_history(store: &Store, revision: &Revision, bytes: &[u8]) -> io::Resul
     let dir = store.history_dir();
     fs::create_dir_all(&dir)?;
     let existing = history_names(&dir)?;
-    // 名前順＝時系列を保つため、時計が戻った・同じマイクロ秒に重なった場合は最後の退避の直後の時刻にする。
     let mut at = history_time(jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()));
     if let Some((last, _)) = existing.last().and_then(|n| parse_history_id(n))
         && at.as_str() <= last
-        // 年 9999 の末尾より後は表せないので、そのときは現在時刻のまま退避する（上書きしない）。
         && let Some(next) = next_history_time(last)
     {
         at = next;
@@ -1403,13 +1378,14 @@ fn backup_history(store: &Store, revision: &Revision, bytes: &[u8]) -> io::Resul
     let id = format!("{}-{}.toml", at, revision.short());
     debug_assert!(is_history_id(&id), "{id}");
     let path = dir.join(&id);
-    write_atomic(&path, bytes)?;
-    // 刈り込みは命名規則に合うファイルだけ（利用者が置いた別のファイルには触れない）。
+    let mode = link_target(&store.config_file)
+        .ok()
+        .and_then(|config| existing_mode(&config));
+    write_atomic_with_mode(&path, bytes, mode)?;
     let mut names = existing;
     names.push(id);
     if names.len() > HISTORY_LIMIT {
         for old in &names[..names.len() - HISTORY_LIMIT] {
-            // 消せなくても退避と保存は成功しているので、次回の刈り込みに任せる。
             let _ = fs::remove_file(dir.join(old));
         }
     }
@@ -1479,15 +1455,12 @@ pub fn normalize_remote(raw: &str) -> Option<String> {
         }
         (url.host_str()?.to_string(), url.path().to_string())
     } else if !s.contains(':') {
-        // 正規化済みの `host/owner/repo` 形式（設定ファイルの remote 記述）。
-        // ホスト名らしさ（ドットを含む）を要求し、`relative/path` のようなローカルパスを弾く。
         let (host, path) = s.split_once('/')?;
         if !host.contains('.') {
             return None;
         }
         (host.to_string(), path.to_string())
     } else {
-        // scp 形式。`C:\repo` のようなローカルパス（ドライブ文字）は remote ではない。
         let (left, path) = s.split_once(':')?;
         if left.is_empty() || left.contains('/') || left.contains('\\') {
             return None;
@@ -1511,13 +1484,6 @@ pub fn normalize_remote(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("{host}/{path}"))
-}
-
-/// 正規化済み remote（host/owner/repo）から `host/owner` を取り出す。
-pub fn owner_of(normalized_remote: &str) -> Option<String> {
-    let mut seg = normalized_remote.split('/');
-    let (host, owner) = (seg.next()?, seg.next()?);
-    (!host.is_empty() && !owner.is_empty()).then(|| format!("{host}/{owner}"))
 }
 
 /// root の比較用正規化。Windows は大文字小文字とスラッシュ差・`\\?\` 接頭辞を吸収し、
@@ -1641,11 +1607,24 @@ mod atomic_write_tests {
     #[test]
     fn failed_rename_leaves_no_temporary_file_and_keeps_the_target() {
         let dir = scratch();
-        // 対象がディレクトリなので rename は失敗する。
         let target = dir.join("target");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("keep.txt"), b"original").unwrap();
         assert!(write_atomic(&target, b"new").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let narrow = dir.join("narrow");
+            fs::write(&narrow, b"old").unwrap();
+            fs::set_permissions(&narrow, fs::Permissions::from_mode(0o600)).unwrap();
+            write_atomic(&narrow, b"new").unwrap();
+            assert_eq!(
+                fs::metadata(&narrow).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "an existing file keeps its permissions"
+            );
+            fs::remove_file(&narrow).unwrap();
+        }
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"original");
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()

@@ -1,18 +1,3 @@
-// 利用者の操作（監視範囲の編集・設定の編集・履歴の復元・run-now・文書の閲覧）の本体。
-//
-// CLI（src/cli.rs）と管理画面（src/ui/）が同じ処理を通るよう、cli.rs から取り出した。
-// cli.rs は引数の解析と出力（JSON・人が読む形式）だけを持つ薄い層、画面はフォームの解析と表示だけを持つ。
-//
-// 設計上の要点:
-// - 設定の書き込みはすべて `config::update_in`（設定ロック・版の照合・変更履歴・アトミック保存）を通す。
-//   CLI は期待する版を省略（None）し、画面は表示時の版を必ず渡す。
-// - 拒否される経路（絶対パスでない・存在しないフォルダー・壊れた設定）は、設定ロックを取る前に返す。
-//   拒否しただけで状態フォルダーにロックや履歴を作らないため。ロック内でも同じ判定をやり直す
-//   （ロック前の確認と保存の間に他で変更されうるため）。
-// - `update_in` に渡す変更関数は純粋・短時間にする（Git・poll ロックを使わない）。監視の範囲が広がる操作
-//   （フォルダーの追加・除外の解除・ブランチの追加）は、保存の前に poll ロックの下で
-//   `maintenance::record_watch_expanded` を呼ぶ。ロックの順序は常に「poll → 設定」の一方向になり、
-//   設定ロックを持ったまま poll ロックを待つことはない。範囲が狭まる操作は記録しない。
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -24,10 +9,6 @@ use crate::{
 };
 
 type OpResult<T> = Result<T, UpdateError>;
-
-// ---------------------------------------------------------------------------
-// 共通の補助
-// ---------------------------------------------------------------------------
 
 fn windows() -> bool {
     cfg!(windows)
@@ -58,10 +39,6 @@ fn peek(store: &Store, expected: Option<&Revision>) -> OpResult<Option<Config>> 
         }),
     }
 }
-
-// ---------------------------------------------------------------------------
-// 監視の範囲（[watch]）の編集
-// ---------------------------------------------------------------------------
 
 /// 監視の範囲の編集の結果。
 #[derive(Clone, Debug, PartialEq)]
@@ -262,14 +239,13 @@ pub fn excluded_by_parent(watch: &Watch, root: &str) -> Option<String> {
 /// `pause` の対（リポジトリのルートの除外を外す）。`root` 自身の除外項目を外した後も、親フォルダーの除外の
 /// 配下に残るときは、外しても対象外のままなので、その親の除外のパスを示して断る（設定は書かない）。
 pub fn resume(store: &Store, root: &str, expected: Option<&Revision>) -> OpResult<WatchChanged> {
-    if let Some(config) = peek(store, expected)? {
-        // 自身の項目を外した後の範囲で、親の除外が残るかを見る（自身と親の両方で除外されている場合を含む）。
-        if let Some(parent) = excluded_by_parent(&config.watch, root) {
-            return Err(UpdateError::Rejected(crate::t!(
-                "ops.resume_parent_excluded",
-                path = parent
-            )));
-        }
+    if let Some(config) = peek(store, expected)?
+        && let Some(parent) = excluded_by_parent(&config.watch, root)
+    {
+        return Err(UpdateError::Rejected(crate::t!(
+            "ops.resume_parent_excluded",
+            path = parent
+        )));
     }
     set_excluded(store, root, false, expected)
 }
@@ -291,10 +267,6 @@ pub fn set_branches(
         Ok(())
     })
 }
-
-// ---------------------------------------------------------------------------
-// Web サイトの指定（`[kinds.changelog.changelog] sites`）
-// ---------------------------------------------------------------------------
 
 /// 指定・解除の結果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,7 +344,6 @@ pub fn set_site(
     expected: Option<&Revision>,
 ) -> OpResult<SiteChanged> {
     let stored = site_path(path, site).map_err(UpdateError::Rejected)?;
-    // 事前確認（ロックなし）。
     let current = peek(store, expected)?;
     let before = current.clone().unwrap_or_default();
     let mut trial = before.clone();
@@ -394,10 +365,6 @@ pub fn set_site(
         revision: updated.revision,
     })
 }
-
-// ---------------------------------------------------------------------------
-// 汎用の編集（worker 設定・種類の設定・defaults など。管理画面が使う）
-// ---------------------------------------------------------------------------
 
 /// 設定を任意に変更する。`f` は純粋・短時間にすること（設定ロックを持ったまま呼ぶ）。
 /// 壊れた設定は書き換えない（`Broken`）。変更後に検証が通らなければ何も書かない（`Invalid`）。
@@ -448,10 +415,6 @@ pub fn set_worker(
     })
 }
 
-// ---------------------------------------------------------------------------
-// 変更履歴
-// ---------------------------------------------------------------------------
-
 /// 変更履歴の一覧（新しい順）。
 pub fn history(store: &Store) -> OpResult<Vec<HistoryEntry>> {
     config::history_in(store)
@@ -490,7 +453,6 @@ pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult
             )));
         }
     };
-    // 事前確認（ロックなし）: 範囲が広がるなら記録する。
     let current = peek(store, expected)?.unwrap_or_default();
     let expands = watch_expands(&current.watch, &restored.watch);
     let _poll = if expands {
@@ -499,7 +461,6 @@ pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult
         None
     };
     edit(store, expected, |c| {
-        // ロック内で同じ判定をやり直す（事前確認と保存の間に設定が変わりうるため）。
         if !expands && watch_expands(&c.watch, &restored.watch) {
             return Err(crate::t!("ops.watch_changed").to_string());
         }
@@ -507,10 +468,6 @@ pub fn restore(store: &Store, id: &str, expected: Option<&Revision>) -> OpResult
         Ok(())
     })
 }
-
-// ---------------------------------------------------------------------------
-// run-now
-// ---------------------------------------------------------------------------
 
 /// 判定で見送ったときの利用者向けの説明。
 pub fn skip_message(reason: SkipReason) -> &'static str {
@@ -615,7 +572,6 @@ pub fn run_now_reported(
             ));
         }
     };
-    // サブモジュールは hook と同じ判定で断る（監視の対象外）。
     if maintenance::is_submodule(root) {
         return Err(crate::t!("ops.skip_submodule").into());
     }
@@ -630,15 +586,10 @@ pub fn run_now_reported(
     }
     let report = maintenance::run_now_reported(root, options)?;
     match report.message {
-        // Some は失敗や実行中の通知（成功時は None）。
         Some(message) => Err(message),
         None => Ok((RunNow::Completed, report.notes)),
     }
 }
-
-// ---------------------------------------------------------------------------
-// 文書の種類の閲覧（docs list / docs show。管理画面も同じ構造を使う）
-// ---------------------------------------------------------------------------
 
 /// 対象ファイル 1 件の現状。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -737,7 +688,6 @@ fn template_view(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            // 保守の実行時と同じ検査（16 KiB・リンク・templates 外・リポジトリ内・`<<<` など）を通す。
             let state = match kinds::load_templates(std::slice::from_ref(kind), &dir, root) {
                 Ok(loaded) => TemplateState::Ok {
                     bytes: loaded.first().map_or(0, |t| t.body.len() as u64),
@@ -764,7 +714,6 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
             ));
         }
     };
-    // ブランチは問わない（フォルダーの配下かどうかだけを見るので、実効ブランチの先頭を渡す）。
     let branch = config
         .watch
         .effective_branches()
@@ -782,7 +731,6 @@ pub fn docs_overview(store: &Store, root: &Path) -> Result<DocsOverview, String>
         &[]
     };
     let mut runs = timing::read_kind_runs(root);
-    // 表示順: 組み込み 4 種、続いて定義済みのカスタム（id 順）。
     let mut documents: Vec<Document> = Document::BUILTIN.to_vec();
     documents.extend(
         config

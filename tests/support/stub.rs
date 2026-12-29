@@ -13,13 +13,10 @@ fn main() {
         .to_string_lossy()
         .to_lowercase();
     let args: Vec<String> = env::args().skip(1).collect();
-    // 保守 worker（Claude Code CLI）のスタブ。
     if role == "claude" {
-        // `claude auth status`（doctor の認証確認）。worker 用の記録・書込みはせず、応答だけ返す。
         if args.first().map(String::as_str) == Some("auth")
             && args.get(1).map(String::as_str) == Some("status")
         {
-            // worker と同じ環境変数除去がかかっているかをテストで確認するため、漏れた変数名だけ記録する。
             if let Some(log) = env::var_os("HOOK_STUB_AUTH_LOG") {
                 let inherited: Vec<&str> =
                     ["CLAUDECODE", "CLAUDE_CODE_SIMPLE", "ANTHROPIC_BASE_URL"]
@@ -28,7 +25,6 @@ fn main() {
                         .collect();
                 fs::write(log, json!({"inherited_host_env": inherited}).to_string()).unwrap();
             }
-            // 秘密風の文字列を含む応答でも doctor が出力へ写さないことを確かめる（既定は未設定）。
             println!(
                 "{}",
                 env::var("HOOK_STUB_AUTH_JSON").unwrap_or_else(|_| {
@@ -47,18 +43,15 @@ fn main() {
         }
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
-        // デスクトップセッション由来の環境変数が worker へ漏れていないかをテストで確認するために記録する。
         let inherited: Vec<&str> = ["CLAUDECODE", "CLAUDE_CODE_SIMPLE", "ANTHROPIC_BASE_URL"]
             .into_iter()
             .filter(|k| env::var_os(k).is_some())
             .collect();
         let oauth_token_kept = env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some();
         fs::write(env::var_os("HOOK_STUB_PROMPT").unwrap(),json!({"args":args,"prompt":input,"worker_env":env::var("SCRIPTURA_WORKER").ok(),"inherited_host_env":inherited,"oauth_token_kept":oauth_token_kept}).to_string()).unwrap();
-        // timeout の順守を確かめるため、指定秒数だけ居座る（親が期限で強制終了する想定）。
         if let Ok(seconds) = env::var("HOOK_STUB_SLEEP") {
             std::thread::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(0)));
         }
-        // テストが指定のファイルを作るまで待つ（実行中の割り込みを、固定の時間に頼らず順序づける）。
         if let Some(path) = env::var_os("HOOK_STUB_WAIT_FOR") {
             let path = PathBuf::from(path);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -71,7 +64,6 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        // 起動回数を数え、各回のプロンプトを `<HOOK_STUB_PROMPT>.<n>` に残す（再実行のテスト用）。
         let prompt_path = PathBuf::from(env::var_os("HOOK_STUB_PROMPT").unwrap());
         let count_path = prompt_path.with_extension("runs");
         let run_number = fs::read_to_string(&count_path)
@@ -85,14 +77,12 @@ fn main() {
         fs::copy(&prompt_path, PathBuf::from(numbered)).unwrap();
         if let Ok(p) = env::var("HOOK_STUB_WRITES") {
             let parsed: Value = serde_json::from_str(&p).unwrap();
-            // 配列なら n 回目の起動で n 番目（足りなければ最後）を書く。オブジェクトなら毎回同じ。
             let writes: Value = match parsed.as_array() {
                 Some(list) => list[(run_number - 1).min(list.len() - 1)].clone(),
                 None => parsed,
             };
             for (path, value) in writes.as_object().unwrap() {
                 let target = PathBuf::from(path);
-                // null は、そのファイルを worker が消した動作（空の親フォルダーは残す）。
                 if value.is_null() {
                     let _ = fs::remove_file(target);
                     continue;
@@ -103,12 +93,10 @@ fn main() {
                 fs::write(target, value.as_str().unwrap()).unwrap();
             }
         }
-        // `<n>:<秒>` なら、n 回目の起動だけ、書いた後で指定秒数居座る（書きかけのまま期限切れにする）。
         if let Ok(spec) = env::var("HOOK_STUB_SLEEP_AFTER_WRITE")
             && let Some((run, seconds)) = spec.split_once(':')
             && run.parse::<usize>().ok() == Some(run_number)
         {
-            // 書き込みが済んだ印（期限より前に書けたことを、テストが確かめられるようにする）。
             fs::write(
                 prompt_path.with_extension("written"),
                 run_number.to_string(),
@@ -142,7 +130,6 @@ fn main() {
             );
         }
         if env::var("HOOK_STUB_REMOTE_ADVANCE").is_ok() {
-            // 別のセッションの push を模す。ローカルの HEAD は動かさず、リモートだけを 1 commit 進める。
             let git = env::var_os("HOOK_REAL_GIT").unwrap();
             let run = |args: &[&str], index: Option<&PathBuf>| {
                 let mut command = Command::new(&git);
@@ -154,7 +141,6 @@ fn main() {
                 assert!(out.status.success(), "{args:?}");
                 String::from_utf8(out.stdout).unwrap().trim().to_owned()
             };
-            // `HOOK_STUB_REMOTE_ADVANCE_FILE` があれば、そのファイルを書き換えた木にする。
             let tree = match env::var("HOOK_STUB_REMOTE_ADVANCE_FILE") {
                 Ok(file) => {
                     let scratch =
@@ -179,7 +165,6 @@ fn main() {
                 }
                 Err(_) => run(&["rev-parse", "HEAD^{tree}"], None),
             };
-            // `HOOK_STUB_REMOTE_ADVANCE_DIVERGE` なら、開始時の HEAD の子孫にならない commit にする。
             let diverge = env::var("HOOK_STUB_REMOTE_ADVANCE_DIVERGE").is_ok();
             let parent = if diverge { "HEAD~1" } else { "HEAD" };
             let commit = run(
@@ -187,7 +172,6 @@ fn main() {
                 None,
             );
             let target = format!("{commit}:refs/heads/main");
-            // 別のクローンからの push と同じく、追跡ブランチ（origin/main）は進めない（push のあとで元に戻す）。
             let tracking = run(&["rev-parse", "refs/remotes/origin/main"], None);
             let mut push = vec!["push", "origin", target.as_str()];
             if diverge {
@@ -224,7 +208,7 @@ fn main() {
                 .unwrap();
             writeln!(file, "{input}").unwrap();
         }
-        let default=json!({"data":{"repository":{"ref":{"associatedPullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}).to_string();
+        let default=json!({"data":{"repository":{"nameWithOwner":"owner/repo","ref":{"associatedPullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}).to_string();
         let mut response = env::var("HOOK_STUB_GH_JSON_FILE")
             .ok()
             .map(|p| fs::read_to_string(p).unwrap())
@@ -240,7 +224,7 @@ fn main() {
                 + 1;
             fs::write(counter, n.to_string()).unwrap();
             if n > threshold.parse::<usize>().unwrap() {
-                response=json!({"data":{"repository":{"ref":{"associatedPullRequests":{"nodes":[{"isCrossRepository":true,"headRefName":"main","headRepository":{"nameWithOwner":"owner/repo"},"baseRepository":{"nameWithOwner":"other/repo"}}],"pageInfo":{"hasNextPage":false}}}}}}).to_string();
+                response=json!({"data":{"repository":{"nameWithOwner":"owner/repo","ref":{"associatedPullRequests":{"nodes":[{"isCrossRepository":true,"headRefName":"main","headRepository":{"nameWithOwner":"owner/repo"},"baseRepository":{"nameWithOwner":"other/repo"}}],"pageInfo":{"hasNextPage":false}}}}}}).to_string();
             }
         }
         println!("{response}");
@@ -274,7 +258,6 @@ fn main() {
         let exe = env::current_exe()
             .unwrap()
             .with_file_name(format!("pipe-grandchild{}", env::consts::EXE_SUFFIX));
-        // 親が孫を待たずに終わる状況そのものが試験の対象なので、wait しない。
         #[allow(clippy::zombie_processes)]
         let child = Command::new(exe)
             .stdin(if role != "pipe-parent" {
@@ -321,7 +304,6 @@ fn main() {
         let c = scriptura::process::command(exe.to_str().unwrap());
         let _ = scriptura::process::capture(c, None, std::time::Duration::from_secs(60), true);
     } else if role == "gpg" {
-        // `gpg.program` の代役。署名（`-bsau`）は固定の署名を返し、検証は固定文だけを出して成功する。
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
         if args.iter().any(|a| a == "-bsau") {
@@ -336,8 +318,6 @@ fn main() {
         {
             std::process::exit(1)
         }
-        // `HOOK_GIT_WRITE_ON_LS_REMOTE`（JSON の {パス: 内容}）: ls-remote のたびにそのファイルを書く
-        // （worker の終了後、公開の確認の前に利用者が文書を編集した状況を作る）。
         if args.iter().any(|a| a == "ls-remote")
             && let Ok(spec) = env::var("HOOK_GIT_WRITE_ON_LS_REMOTE")
         {
@@ -357,7 +337,6 @@ fn main() {
             && env::var("HOOK_GIT_UNCERTAIN_OPERATION")
                 .is_ok_and(|operation| args.iter().any(|arg| arg == &operation))
         {
-            // git が終わったあとも孫が残る状況そのものが試験の対象なので、wait しない。
             #[allow(clippy::zombie_processes)]
             let child = Command::new(
                 env::current_exe()

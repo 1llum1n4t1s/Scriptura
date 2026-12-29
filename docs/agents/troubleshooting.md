@@ -1,6 +1,6 @@
 # 中断・期限切れからの復旧
 
-- **worker の期限切れ**: `process::capture` の `ErrorKind::TimedOut` は、終了・回収・pipe の読み切り・job の空きをすべて確認できたときだけで、これを確認できたタイムアウト（`WorkerFailure.confirmed`）とする（非 Windows の managed 実行は確認できたと扱わない）。
+- **worker の期限切れ**: `process::capture` の `ErrorKind::TimedOut` は、終了・回収・pipe の読み切り・job の空きをすべて確認できたときだけで、これを確認できたタイムアウト（`WorkerFailure.confirmed`）とする（非 Windows の managed 実行は確認できたと扱わない）。子が期限内に終わった後の job の空き待ちと pipe の読み切りは、期限が先に来ても終了から 15 秒は待ち、済めば成功として扱う。
   - 最初の起動: 範囲外検査と `after` の記録のあと、変更前の生バイト列を `restore_checkpoint` で戻す（持てなければ `discard_outputs`）。戻せたパスだけ `after` を `before` に揃え、戻せなかったパスは `maint.timeout_restored_kept` に挙げる（利用者の変更として扱い、編集されていれば run-now は `changed_after_record` で止まる）。`worker_failed`（`worker_timed_out`）にする。
   - 確認できないタイムアウト: 何も戻さず `maint.timeout_stopped`。phase は `worker_running` のまま `worker_timed_out` だけ保存し、次は `worker_quiescence_error` を通ってから中断復旧する。
   - 同じ HEAD では hook は再起動せず、新しい push か run-now（force）で再試行する。
@@ -11,4 +11,6 @@
 - **HEAD 変更を先に見る**: worker の実行中に HEAD かブランチが動いていたら、ハード違反でも出力を破棄せず `maint.head_changed_uncommitted` で止める。次の保守は条件を満たせば出力を引き継ぎ（`carry_plan`）、満たさなければ記録だけを捨てる。条件と戻し方は [head-change-carry-over.md](../design/head-change-carry-over.md)。
 - **リモートが先に進んだとき**: 公開の確認（commit 前）で `ls-remote` の先頭が開始時の HEAD と違えば、追いつくか stash に退避するかのどちらかで必ず終わらせる（出力を作業ツリーに残さない）。退避したら `maint.remote_advanced_stashed` が stash とパスを知らせ、戻すときは `git stash pop`。出力が記録（`after`）と一致するときは stash せず変更前へ戻して捨て、`maint.remote_advanced_discarded` で知らせる（同時編集の疑い・引き継ぎのある回・HEAD が変更前と違う場合は常に stash）。git が期限切れなら `maint.git_stuck`（`.git/index.lock` の有無つき）で止まる。条件と手順は [remote-catch-up.md](../design/remote-catch-up.md)。commit 済みで push が拒否されたときの載せ直し（`maint.remote_rebased` / `maint.upstream_differs`）は [own-commit-rebase.md](../design/own-commit-rebase.md)。
 - **許可文書以外の同時変更（bypass）**: worker の前後で許可文書以外が変わったら、利用者の同時作業としてそのファイルに触れず `maint.concurrent_change_left` で知らせ、文書の出力だけを `git commit --only` で公開する。公開前に文書が記録と違えば出力を stash へ退避する（`maint.concurrent_edit_stashed`）。詳細は [concurrent-bypass-changes.md](../design/concurrent-bypass-changes.md)。
+- **worker を起動していない記録**（`worker_pending`）: worker は起動前に `worker_running` を保存するので未実行。引き継ぎが無ければ作業ツリーに触れず記録だけを作り直し、引き継ぎがあって HEAD が進んだら引き継ぎの条件を判定し直す。
+- **記録の remote・commit が変わった**: 完了した記録の送信後に remote の名前や追跡 ref が変わったら、ブランチ違いと同じく新しい保守にする。記録の commit か head のオブジェクトが無ければ、送信後の照合を飛ばす。
 - 自動で抜けられない記録は、利用者が確かめて `scriptura recover` で消す（[manual-recovery.md](manual-recovery.md)）。

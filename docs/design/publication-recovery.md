@@ -7,3 +7,4 @@
 - `staged` のまま HEAD が進んだら記録を破棄（`maint.stale_staged_left`。index・作業ツリー・ref に触れない）。HEAD が同じで unstage 済みなら `ready` から続け、stage が変わっていれば `maint.index_changed`。
 - commit 直後は `unverified_commit` を保存し、親・対象パス・内容の検査を通るまで `commit` を設定せず push しない（破棄時は `maint.stale_unverified_commit`）。
 - `push_pending` で commit を履歴で確かめられなければ `maint.sent_unprovable` で止める。HEAD が remote の先端と同じで commit を含まないと確かめられたときだけ諦め（`superseded`、`maint.pending_commit_superseded`）、処理済み位置を進めず新しい保守へ進む。
+- 改行の変換（autocrlf など）で git の差分に出ない追跡文書は commit の対象から外し、残りが無ければ commit せずに完了する。差分を取得できなければ外さない。

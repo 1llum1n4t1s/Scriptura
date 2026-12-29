@@ -17,3 +17,5 @@
 - 引き継いだ回は、`before` を前の記録の値、`after` を今のハッシュにし、publication 記録に `carried`（パスの配列）を足して `maint.head_changed_carried` で知らせる。2 回分の push の範囲と出力を 1 つの commit にまとめ、実行中の利用者の未コミットの編集も入る（本人の承認済み）。
 - 引き継いだパスは HEAD の内容へ戻さない。ハード違反と最初の起動の期限切れは、全パスを戻すか何も戻さないか（`restore_all_or_none`。一部だけ戻すと節を移した本文を失うため）。`discard_outputs` は `carried` のある記録では何も戻さず変わったパスを返し、`discard_interrupted_outputs` も何もしない。
 - また HEAD が動けば同じ条件で再び引き継ぐ。追い修正の前にも HEAD を確かめ、動いていれば止まる。実行中に worker を強制終了はしない。
+
+引き継ぎのある `worker_pending` の後で HEAD が進んだ回も、同じ条件で判定する。引き継ぎの無い記録を捨てる回（`staged`・`ready`・`worker_failed`・`worker_pending`）は、記録の種類と期限が来た種類の和で新しい保守を作る。

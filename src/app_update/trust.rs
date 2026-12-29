@@ -83,9 +83,6 @@ fn unsigned_allowed_for_test() -> bool {
 
 /// nupkg の中の主実行ファイルを検証する。通れば Ok、満たさなければ理由つきの Err。`app_id` は導入済みの packId。
 pub fn verify_package(package: &Path, app_id: &str) -> Result<()> {
-    // テスト用に省けるのは「署名」の検証だけ。Linux には署名が無く、検証は置き場の所有者・権限と
-    // パッケージの形（モジュールの説明の信頼モデル）なので、テスト用の環境変数でも省かない。
-    // 省くと、他人が書ける置き場を拒否する検査が隔離 E2E（ALLOW_UNSIGNED=1）で一度も働かない。
     #[cfg(not(target_os = "linux"))]
     if unsigned_allowed_for_test() {
         return Ok(());
@@ -101,7 +98,6 @@ pub fn verify_package(package: &Path, app_id: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let _ = app_id;
-        // 署名は検証しない（モジュールの説明の信頼モデル）。置き場の健全性と中身の形だけを確かめる。
         linux::verify_package(package)
     }
 }
@@ -198,7 +194,6 @@ fn check_mac_links(links: &[(String, String)]) -> Result<()> {
             match part {
                 "" | "." => {}
                 ".." => {
-                    // 途中のどこかがリンクなら、`..` はリンク先から戻るので見かけより外へ出られる。
                     if (1..=resolved.len()).any(|end| is_link(&resolved[..end]))
                         || resolved.pop().is_none()
                     {
@@ -280,8 +275,6 @@ fn extract_entry(
     if declared == 0 || declared > limit {
         bail!("A file in the update package is empty or too large.");
     }
-    // velopack の展開は進み具合を通知するだけで打ち切れないので、宣言を超えた時点で巻き戻す
-    // （`resume_unwind` は panic のメッセージを出さない）。
     let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bundle.extract_zip_idx_to_path_with_progress(index, to, |percent| {
             if percent > 100 {
@@ -321,8 +314,6 @@ fn check_manifests(
                 .is_some_and(|path| caseless::default_caseless_match_str(&path, "sq.version"))
     });
     for index in std::iter::once(nuspec).chain(installed.map(|(index, _)| index)) {
-        // 項目ごとに別の名前にする。消せなくても（他のソフトが開いている間など）次の項目に影響せず、
-        // 作業フォルダーごと最後に消える。
         let file = work.join(format!("{index}.manifest"));
         extract_entry(bundle, index, entries[index].1, MAX_MANIFEST, &file)?;
         let text = std::fs::read_to_string(&file);
@@ -334,8 +325,6 @@ fn check_manifests(
         } else {
             "scriptura"
         };
-        // Windows の `Update.exe` は mainExe を起動・登録し、runtimeDependencies を導入し、title と authors を
-        // ショートカットのパスに、shortcutLocations と shortcutAumid をその作成に使う（`title` は省くと id）。
         let allowed = manifest.id == app_id
             && manifest.main_exe == main_exe
             && (!windows
@@ -447,8 +436,6 @@ mod linux {
             bail!("The pending update package is not a regular file.");
         }
         let mut checked = vec![(package.to_path_buf(), file)];
-        // packages フォルダーと、その親（`<packId>` フォルダー）。`/var/tmp/velopack` 自体は最初に使った
-        // 利用者のものなので確かめない（`<packId>` を差し替えられても、ここで所有者の違いとして気づく）。
         for directory in package.ancestors().skip(1).take(2) {
             checked.push((
                 directory.to_path_buf(),
@@ -478,7 +465,6 @@ mod linux {
 fn mac_package_names(entries: &[(String, u64)]) -> Result<u64> {
     let (mut main, mut updater, mut total) = (0, 0, 0u64);
     for (name, size) in entries {
-        // ASCII 以外は、macOS の大小同一視と正規化で別の項目に重なり得る（正規品はすべて ASCII）。
         if ambiguous(name) || !name.is_ascii() || misplaced(name) {
             bail!("The update package has an entry name that is not allowed.");
         }
@@ -519,7 +505,6 @@ mod macos {
 
     pub fn verify_package(package: &Path, app_id: &str, team_id: &str) -> Result<()> {
         in_private_folder(|work| {
-            // 名前とサイズを先に確かめる（展開前に、曖昧な名前と巨大な展開を拒否する）。
             let (bundle, entries) = open_package(package)?;
             if mac_package_names(&entries)? > MAX_EXTRACTED {
                 bail!("The update package is too large.");
@@ -536,7 +521,6 @@ mod macos {
         work: &Path,
         team_id: &str,
     ) -> Result<()> {
-        // リンクは codesign より前に復元されるので、展開の前に行き先を確かめる。
         let mut links = Vec::new();
         for (index, (name, size)) in entries.iter().enumerate() {
             let Some(link) = mac_link_path(name) else {
@@ -548,8 +532,6 @@ mod macos {
             let _ = std::fs::remove_file(&file);
         }
         check_mac_links(&links)?;
-        // .app としての名前で展開する（codesign はバンドルとして扱う）。展開は UpdateMac と同じ関数で行い、
-        // 実際に導入先へ入れ替わる中身（.__symlink の復元や実行権限の付与を含む）を検証する。
         let app: PathBuf = work.join("Scriptura.app");
         bundle
             .extract_lib_contents_to_path(&app, |_| {})
@@ -641,7 +623,6 @@ mod macos {
                 .output()
                 .unwrap();
             assert!(signed.status.success());
-            // ad-hoc 署名は署名としては有効だが、Developer ID の要件を満たさない。
             assert!(
                 Command::new("/usr/bin/codesign")
                     .args(["--verify", "--deep", "--strict"])
@@ -656,6 +637,7 @@ mod macos {
         /// 署名・公証済みの .app がある環境でだけ、要件の照合を確かめる。
         /// `SCRIPTURA_TEST_SIGNED_APP` を指定したときだけ走る（期待のチーム ID で通り、別の ID で拒否される）。
         #[test]
+        #[ignore = "needs a signed and notarized .app in SCRIPTURA_TEST_SIGNED_APP"]
         fn signed_app_probe() {
             let Some(app) = std::env::var_os("SCRIPTURA_TEST_SIGNED_APP") else {
                 return;
@@ -663,7 +645,6 @@ mod macos {
             let app = PathBuf::from(app);
             verify_app(&app, EXPECTED_TEAM_ID).unwrap();
             assert!(verify_app(&app, "AAAAAAAAAA").is_err());
-            // 署名は正しいが公証されていない .app（`SCRIPTURA_TEST_UNNOTARIZED_APP`）は拒否される。
             if let Some(unnotarized) = std::env::var_os("SCRIPTURA_TEST_UNNOTARIZED_APP") {
                 assert!(verify_app(&PathBuf::from(unnotarized), EXPECTED_TEAM_ID).is_err());
             }
@@ -686,12 +667,10 @@ fn package_unextracted_entries(names: &[String]) -> Result<Vec<usize>> {
         {
             bail!("The update package has an entry name that is not allowed.");
         }
-        // Velopack は名前が `Squirrel.exe` で終わる最初の項目を Update.exe にする。
         squirrels += usize::from(name.to_ascii_lowercase().ends_with("squirrel.exe"));
         main += usize::from(name.eq_ignore_ascii_case(MAIN_EXE_ENTRY));
         let is_updater = name.eq_ignore_ascii_case(UPDATER_ENTRY);
         updater += usize::from(is_updater);
-        // スタブは `lib/` の外にあっても、名前の末尾が一致すれば導入先へ書かれる。
         if is_updater || name.ends_with("_ExecutionStub.exe") {
             entries.push(index);
         }
@@ -750,9 +729,7 @@ mod windows {
             let (names, sizes): (Vec<String>, Vec<u64>) = listing.iter().cloned().unzip();
             let unextracted = package_unextracted_entries(&names)?;
             check_manifests(&bundle, &listing, app_id, true, work)?;
-            // 適用する Update.exe は全項目を展開するので、署名の無い項目も宣言どおりの大きさか確かめる。
             check_extraction(&bundle, package, &listing, 1024 * 1024 * 1024, work)?;
-            // Update.exe の適用と同じ関数で展開し、項目名からの推測ではなく書き出された結果を調べる。
             let app = work.join("app");
             bundle
                 .extract_lib_contents_to_path(&app, |_| {})
@@ -887,7 +864,6 @@ mod windows {
                 {
                     return None;
                 }
-                // CERT_INFO を指すポインタを含むため、8 バイト境界の領域に取る。
                 let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
                 if CryptMsgGetParam(
                     message,
@@ -946,7 +922,6 @@ mod windows {
 
         #[test]
         fn unsigned_executable_is_rejected() {
-            // このテスト実行ファイル自身は未署名。
             let me = std::env::current_exe().unwrap();
             assert!(verify_file(&me, EXPECTED_SIGNER_COMMON_NAME).is_err());
         }
@@ -954,6 +929,7 @@ mod windows {
         /// 署名済みファイルがある環境でだけ、署名者の CN の取得と照合を確かめる。
         /// `SCRIPTURA_TEST_SIGNED_FILE` と `SCRIPTURA_TEST_SIGNED_CN` を両方指定したときだけ走る。
         #[test]
+        #[ignore = "needs a signed file in SCRIPTURA_TEST_SIGNED_FILE and its CN in SCRIPTURA_TEST_SIGNED_CN"]
         fn signed_file_probe() {
             let (Some(file), Some(cn)) = (
                 std::env::var_os("SCRIPTURA_TEST_SIGNED_FILE"),
@@ -1013,7 +989,6 @@ pub(super) mod test_zip {
                 extra.extend(unicode.as_bytes());
                 previous = unicode;
             }
-            // version needed, flags, method, time, date, crc, 圧縮後, 展開後, 名前長, 拡張長
             let mut common = Vec::new();
             for value in [20u16, 0, 0, 0, 0x21] {
                 common.extend(value.to_le_bytes());
@@ -1100,7 +1075,6 @@ mod tests {
         for (declared, limit) in [(0, 100), (10, 9), (9, 100)] {
             assert!(extract_entry(&bundle, 0, declared, limit, &out).is_err());
         }
-        // 中央ディレクトリの展開後サイズ（項目の先頭から 24 バイト目）を小さく偽る。
         let mut bytes = test_zip::build(&[("a", "0123456789", &[])]);
         let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
@@ -1166,7 +1140,6 @@ mod tests {
             ])
         };
         check(build()).unwrap();
-        // 2 つ目の項目の宣言サイズを 1 と 0 に偽る。
         for declared in [1u32, 0] {
             let mut bytes = build();
             let central = bytes
@@ -1189,7 +1162,6 @@ mod tests {
         let base = TempDir::new("trust-scan");
         let package = base.0.join("p.nupkg");
         let nuspec = "<package><metadata><id>ScripturaApp</id><version>1.0.1</version><mainExe>scriptura.exe</mainExe></metadata></package>";
-        // 署名の確認の代わりに、中身が `unsigned` で終わるファイルを未署名とみなす。
         let check = |extra: &[(&str, &str)]| {
             let mut items: Vec<(&str, &str, &[&str])> = vec![
                 ("ScripturaApp.nuspec", nuspec, &[]),
@@ -1217,7 +1189,6 @@ mod tests {
             ("lib/app/x_ExecutionStub.exe", "unsigned"),
             ("x/y_ExecutionStub.exe", "unsigned"),
             ("lib/net45/readme.txt", "text"),
-            // velopack の展開が panic する名前（予約デバイス名）も、拒否として返る。
             ("lib/app/NUL", "text"),
         ] {
             assert!(check(&[bad]).is_err(), "{bad:?}");
@@ -1237,7 +1208,6 @@ mod tests {
             "lib/app/x.dll",
             "lib/app/README.md",
         ];
-        // 全体の展開で書き出されないもの（Update.exe にする項目とスタブ）の位置。
         assert_eq!(package_unextracted_entries(&names(&base)).unwrap(), vec![2]);
         let mut stubbed = base.to_vec();
         stubbed.push("lib/app/Scriptura_ExecutionStub.exe");
@@ -1248,9 +1218,6 @@ mod tests {
         let rejected = |items: &[&str]| package_unextracted_entries(&names(items)).is_err();
         assert!(rejected(&["lib/app/x.dll", "lib/app/Squirrel.exe"]));
         assert!(rejected(&["lib/app/scriptura.exe"]));
-        // 大小違いの重複、`Squirrel.exe` で終わる別の名前（Velopack は最初の項目を Update.exe にする）、
-        // Unicode の大小同一視（`ſ` と `s`）で同じ名前、8.3 の別名になり得る `~` を含む名前、
-        // `lib/app/` 以外へ展開する名前と、途中の `lib/<任意>/` が除かれる名前。
         for bad in [
             &["LIB/APP/scriptura.exe"][..],
             &["lib/app/x/MySquirrel.exe"],
@@ -1285,14 +1252,12 @@ mod tests {
         let mut duplicated = base.to_vec();
         duplicated.push("LIB/APP/Contents/MacOS/Scriptura");
         assert!(mac_package_names(&entries(&duplicated)).is_err());
-        // 除いた後の書き出し先の重複（大小違い・リンクと実体）と、ASCII 以外の名前。
         for bad in [
             "lib/b/Contents/MacOS/Scriptura",
             "lib/b/contents/info.plist",
             "lib/app/Contents/Info.plist.__symlink",
             "lib/app/Contents/ſ",
             "lib/app/CONTENTS/info.plist",
-            // `lib/app/` 以外へ展開する名前と、途中の `lib/<任意>/` が除かれる名前。
             "lib/net45/x",
             "evil.dlib/x/ll",
             "lib/app/Contents/lib/x/y",
@@ -1313,7 +1278,6 @@ mod tests {
 
     #[test]
     fn mac_links_must_stay_inside_the_bundle() {
-        // 展開と同じ判定。`__symlink` の直前の 1 文字は何でもよい。
         for (name, link) in [
             ("lib/app/Contents/a.__symlink", Some("Contents/a")),
             ("lib/app/Contents/a_-__symlink", Some("Contents/a_")),
@@ -1340,19 +1304,15 @@ mod tests {
             .is_ok()
         );
         assert!(check(&[("Contents/a", "../b")]).is_ok());
-        // 公開中の macOS 版にある唯一のリンク。
         assert!(check(&[("Contents/MacOS/sq.version", "../Resources/sq.version")]).is_ok());
         for bad in [
             &[("Contents/a", "/tmp")][..],
             &[("Contents/a", "")],
             &[("Contents/a", "../../x")],
             &[("a", "..")],
-            // 別のリンクを親にする。
             &[("Contents/a", "b"), ("CONTENTS/A/c", "x")],
-            // 別のリンクから `..` で戻ると、実際には見かけより上へ出る。
             &[("Contents/a", ".."), ("Contents/b", "a/..")],
             &[("Contents/é", "x")],
-            // リンクを通り抜けた先から `..` で戻る（直前の要素がリンクでなくても、途中がリンク）。
             &[
                 ("Contents/a", "D"),
                 ("Contents/D/c", "../.."),
@@ -1374,7 +1334,6 @@ mod tests {
         assert!(linux_package_names(&with(&["lib/app/ScripturaApp.AppImage"])).is_ok());
         assert!(linux_package_names(&with(&[])).is_err());
         assert!(linux_package_names(&with(&["lib/app/A.AppImage", "lib/app/B.appimage"])).is_err());
-        // 入れ子の AppImage は数えない。
         assert!(linux_package_names(&with(&["lib/app/x/A.AppImage"])).is_err());
         for bad in ["lib/app/../x", "/abs", "lib\\app\\x", "C:/x"] {
             assert!(
@@ -1382,10 +1341,7 @@ mod tests {
                 "{bad}"
             );
         }
-        // UpdateNix は場所を問わず最初の `.AppImage` を取り出すので、他の場所にもあれば拒否する。
         assert!(linux_package_names(&with(&["x/B.AppImage", "lib/app/A.AppImage"])).is_err());
-        // 所有者・権限: 自分の所有で 0755/0644 は可。other が書ける・他人の所有は不可。
-        // グループが書ける場合は、そのグループが自分の主グループのときだけ可（umask 002 の利用者別グループ）。
         assert!(owned_and_private(1000, 1000, 0o40755, 1000, 1000));
         assert!(owned_and_private(1000, 1000, 0o100664, 1000, 1000));
         assert!(!owned_and_private(1000, 50, 0o40775, 1000, 1000));
@@ -1405,10 +1361,8 @@ mod tests {
             "lib//x",
             "lib/app/./x",
             "lib/x/.",
-            // Windows は末尾の `.` と空白を落として書くので、検査の拡張子と書き出し先が食い違う。
             "lib/app/evil.dll.",
             "lib/app/evil.dll ",
-            // 展開はリンクとして復元する（Windows の正規のパッケージには無い）。
             "lib/app/x.dll.__symlink",
         ] {
             assert!(

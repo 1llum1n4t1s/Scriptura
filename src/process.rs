@@ -13,7 +13,6 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 pub fn command(program: &str) -> Command {
-    // `mut` は Windows の `creation_flags` 呼び出しにだけ必要。
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -45,12 +44,24 @@ fn read_tail(pipe: Option<impl Read>, limit: Option<usize>) -> io::Result<Vec<u8
         }
     }
 }
-// stdin/stdout/stderr と直接子の終了へ同じ期限を適用する。
+/// 直接の子が終わった後の片付け（子孫の終了と pipe の読み切り）と、失敗後の後始末を待つ猶予。
+const GRACE: Duration = Duration::from_secs(15);
+
 pub fn capture(
+    cmd: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    managed: bool,
+) -> io::Result<Output> {
+    capture_with_grace(cmd, input, timeout, managed, GRACE)
+}
+
+fn capture_with_grace(
     mut cmd: Command,
     input: Option<Vec<u8>>,
     timeout: Duration,
     managed: bool,
+    grace: Duration,
 ) -> io::Result<Output> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -73,7 +84,6 @@ pub fn capture(
     let deadline = Instant::now() + timeout;
     let mut child = cmd.spawn()?;
     if managed {
-        // 保守の記録へ worker の PID を残す（best-effort。記録を持たないスレッドでは何もしない）。
         crate::activity::worker_spawned(child.id());
     }
     #[cfg(windows)]
@@ -88,7 +98,6 @@ pub fn capture(
     let diagnostic = child.stderr.take();
     let (tx, rx) = mpsc::channel();
     let out_tx = tx.clone();
-    // worker（managed）の出力は失敗の分類にだけ使うので、末尾だけを持つ。
     let limit = managed.then_some(8192);
     let reader = thread::spawn(move || {
         let _ = out_tx.send((0, read_tail(out, limit)));
@@ -120,20 +129,22 @@ pub fn capture(
         let status = child
             .wait_timeout(deadline.saturating_duration_since(Instant::now()))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "process timeout"))?;
+        let settle = deadline.max(Instant::now() + grace);
         #[cfg(windows)]
         if managed {
             if let Some(job) = &job {
                 job.terminate();
-                if !job.wait_empty(deadline) {
-                    return Err(io::Error::other("process termination unconfirmed"));
+                if !job.wait_empty(settle) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "process termination timeout",
+                    ));
                 }
             }
             drop(job.take());
         }
         while completed < count {
-            let mut wait = deadline.saturating_duration_since(Instant::now());
-            // worker の stdout は失敗の分類にだけ使う。worker の終了後も子孫が stdout を握っていたら
-            // （job の無い非 Windows）、期限まで待たずに分類をあきらめる。
+            let mut wait = settle.saturating_duration_since(Instant::now());
             let only_stdout = managed && !out_done && completed + 1 == count;
             if only_stdout {
                 wait = wait.min(Duration::from_secs(2));
@@ -163,10 +174,6 @@ pub fn capture(
         Ok(status) => status,
         Err(error) => {
             if !managed {
-                // 正常な Git/SSH helper を終了させず、結果不明として呼出元へ戻す。
-                // helper が pipe を握っている間は読み取り thread が残る（helper が終わると解放される。
-                // 常駐の `ui --tray` の run-now では、その間 thread がプロセス内に残り得る）。
-                // kill した子は zombie を残さないよう短い期限つきで回収し、結果は捨てる。
                 if child.try_wait().ok().flatten().is_none() {
                     let _ = child.kill();
                     let _ = child.wait_timeout(Duration::from_secs(1));
@@ -178,12 +185,8 @@ pub fn capture(
                 job.terminate();
             }
             let _ = child.kill();
-            let teardown = Instant::now() + Duration::from_secs(15);
-            let reaped = child
-                .wait_timeout(Duration::from_secs(15))
-                .ok()
-                .flatten()
-                .is_some();
+            let teardown = Instant::now() + grace;
+            let reaped = child.wait_timeout(grace).ok().flatten().is_some();
             while completed < count {
                 match rx.recv_timeout(teardown.saturating_duration_since(Instant::now())) {
                     Ok(_) => completed += 1,
@@ -301,10 +304,103 @@ impl Drop for Job {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `seconds` 秒ほど pipe を握る子孫を残して、すぐ正常終了する子。
+    fn leaving_a_descendant(seconds: u32) -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = command("cmd");
+            cmd.args(["/c", "start", "/b", "ping", "-n"])
+                .arg((seconds + 1).to_string())
+                .arg("127.0.0.1");
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = command("sh");
+            cmd.arg("-c").arg(format!("sleep {seconds} & exit 0"));
+            cmd
+        }
+    }
+
+    #[test]
+    fn a_child_that_finished_in_time_gets_a_grace_for_its_pipes() {
+        let output = capture_with_grace(
+            leaving_a_descendant(5),
+            None,
+            Duration::from_secs(3),
+            false,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0));
+    }
+
+    #[test]
+    fn a_descendant_outliving_the_grace_leaves_the_result_unconfirmed() {
+        let started = Instant::now();
+        let error = capture_with_grace(
+            leaving_a_descendant(8),
+            None,
+            Duration::from_secs(3),
+            false,
+            Duration::from_secs(1),
+        )
+        .err()
+        .expect("timeout expected");
+        assert_eq!(error.to_string(), "process result unconfirmed");
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    /// managed の worker が残した子孫は、期限や猶予を待たずに job ごと止める。
+    #[cfg(windows)]
+    #[test]
+    fn a_managed_worker_does_not_wait_for_what_it_left_behind() {
+        let started = Instant::now();
+        let output = capture(
+            leaving_a_descendant(30),
+            None,
+            Duration::from_secs(20),
+            true,
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_worker_finished_in_time_gets_the_same_grace() {
+        let output = capture_with_grace(
+            leaving_a_descendant(5),
+            None,
+            Duration::from_secs(3),
+            true,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_descendant_outliving_the_grace_is_unconfirmed() {
+        let error = capture_with_grace(
+            leaving_a_descendant(8),
+            None,
+            Duration::from_secs(3),
+            true,
+            Duration::from_secs(1),
+        )
+        .err()
+        .expect("timeout expected");
+        assert_eq!(error.to_string(), "process termination unconfirmed");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_descendant_holding_only_stdout_does_not_fail_a_finished_worker() {
         let mut cmd = command("sh");
@@ -315,6 +411,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(6));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unmanaged_timeout_reaps_the_killed_child() {
         let dir = std::env::temp_dir().join(format!("scriptura-process-{}", uuid::Uuid::new_v4()));
@@ -331,7 +428,6 @@ mod tests {
             .unwrap()
             .trim()
             .to_owned();
-        // 回収済みなら `ps` に行が無い（未回収の zombie なら状態が Z で残る）。
         let ps = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid])
             .output()

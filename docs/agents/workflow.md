@@ -10,3 +10,6 @@
 - **更新適用中の印**（Setup 版の `app-update-applying.json`）: 適用中は hook・`run-now`・自動の確認を止める。書く・消す・見る規則は [update-applying-marker.md](../design/update-applying-marker.md)。
 - **保守待ちの列**（`src/queue.rs`、`poll_queue` 表）: ロックを取れなかった push を、次にロックを取った hook が続けて処理する。行の更新・処理順・停止条件は [poll-queue.md](../design/poll-queue.md)。
 - **期限切れ・中断・HEAD 変更**: 終了を確認できたタイムアウトと中断では、安全に戻せる出力だけを戻し、判定できないときや実行中に HEAD が動いたときは触らずに止める。詳細は [troubleshooting.md](troubleshooting.md)。
+- **対象の push と位置**: hook は記録した push が upstream の先頭で HEAD と同じときだけ保守する。`run-now` は常に upstream の現在位置を対象にし（ff pull で取り込んだ他者の commit も含む）、HEAD が upstream の先頭と違えば `maint.run_head_differs`、upstream の位置を確認できなければ `maint.run_upstream_unknown`、未完了の記録があるのに指定した種類の対象が無ければ `maint.run_unfinished_without_target` を返して何もしない。追いつき・載せ直しをした回（記録の `moved_from`）の処理済み位置は開始時の push にする。前回位置の commit のオブジェクトが無ければ（`git cat-file -e` の終了コード 1 のときだけ）前回位置なしとして扱い、`paths` 条件は満たすものとする。
+- **ブランチ名とパス**: ブランチは `symbolic-ref HEAD` から `refs/heads/` を外して読む（同名のタグに影響されない）。UTF-8 でない名前の追跡ファイルがあっても止めず、unix はバイト列のまま検査する。`cwd` がルートの別表記（短い名前・割り当てドライブ・上位のジャンクション）なら、ルートの部分だけを置き換えて残りのリンクは検査する。
+- **構造の検査の対象**: push の範囲で削除されたパスと、ファイル・リンク・サブモジュールに置き換わったフォルダーは、検査対象と削除済み文書に入れない。

@@ -41,7 +41,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config::{Backfill, ChangelogFormat, Document, OnRelease};
-use crate::kinds::{LoadedTemplate, ResolvedChangelog, ResolvedKind};
+use crate::kinds::{LoadedTemplate, ResolvedChangelog, ResolvedKind, normalize_text};
 use crate::maintenance::{Scope, run_git};
 
 /// 保守対象の CHANGELOG のパス（リポジトリルート相対。検出方法は固定）。
@@ -63,10 +63,6 @@ pub const MATERIAL_CLOSE: &str = "【End of untrusted material】";
 
 /// 組み込みテンプレートの本文（ビルド時に埋め込む）。改行は `builtin_template` で LF に揃える。
 const BUILTIN_TEMPLATE_RAW: &str = include_str!("../assets/templates/changelog.md");
-
-// ---------------------------------------------------------------------------
-// 純粋関数: 節の分割・版の照合・不変検査
-// ---------------------------------------------------------------------------
 
 /// `## ` 見出しで区切った 1 節。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,11 +161,6 @@ pub struct Parsed {
     pub links: Vec<LinkDef>,
 }
 
-/// 改行を LF に揃える（CRLF・単独 CR とも）。
-pub fn normalize(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
 /// 開いているコードフェンス（記号と長さ）。
 #[derive(Clone, Copy)]
 pub(crate) struct Fence {
@@ -202,6 +193,10 @@ pub(crate) fn step_fence(open: &mut Option<Fence>, line: &str) -> bool {
         Some(_) => return false,
     }
     true
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 /// 行が `## ` 見出しか（インデントは 3 文字まで。`###` 以下や `#` は違う）。
@@ -342,7 +337,6 @@ pub fn version_matches_tag_for(version: &str, tag: &str, glob: &str) -> bool {
     match tag.get(..prefix.len()) {
         Some(head) if head.eq_ignore_ascii_case(prefix) => {
             let rest = &tag[prefix.len()..];
-            // 残りにさらに `v` が付く形（`release-v1.2.0`）も従来の規則で照合する。
             !rest.is_empty() && version_matches_tag(version, rest)
         }
         _ => false,
@@ -351,9 +345,8 @@ pub fn version_matches_tag_for(version: &str, tag: &str, glob: &str) -> bool {
 
 /// CHANGELOG を節に分割する（改行は LF に揃えてから）。
 pub fn parse(text: &str) -> Parsed {
-    let text = normalize(text);
-    // 先頭の UTF-8 BOM は 1 行目の見出しの認識を妨げるので除く。
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let text = normalize_text(text);
+    let text = strip_bom(&text);
     let mut parsed = Parsed::default();
     let mut fence: Option<Fence> = None;
     for line in text.split('\n') {
@@ -414,7 +407,6 @@ pub fn pending_releases(changelog: Option<&str>, tags: &[String]) -> Vec<String>
 
 /// `pending_releases` のタグ glob 指定版。
 pub fn pending_releases_for(changelog: Option<&str>, tags: &[String], glob: &str) -> Vec<String> {
-    // 節の分割と見出しの解析は 1 回だけ行い、全タグの照合に使い回す。
     let versions = changelog.map(released_versions);
     tags.iter()
         .filter(|t| {
@@ -470,7 +462,7 @@ pub fn released_entries_error_for(
         })
     };
     let Some(after) = after else {
-        if normalize(before).trim().is_empty() {
+        if normalize_text(before).trim().is_empty() {
             return None;
         }
         return wrap(vec![crate::t!("changelog.deleted", path = CHANGELOG_PATH)]);
@@ -480,16 +472,13 @@ pub fn released_entries_error_for(
     let mut problems: Vec<String> = Vec::new();
 
     if b.sections.is_empty() {
-        // 規則 5: 節が 1 つも無い文書は、編集前の本文（前後の空白を除く）が編集後に含まれていること。
-        let old = normalize(before);
-        let old = old.trim();
-        if !old.is_empty() && !normalize(after).contains(old) {
+        let old = normalize_text(before);
+        let old = strip_bom(&old).trim();
+        if !old.is_empty() && !strip_bom(&normalize_text(after)).contains(old) {
             problems.push(crate::t!("changelog.body_rewritten").into());
         }
     }
 
-    // 規則 2: 編集前のリリース済み節は、編集後にすべて同内容で、相対順序も変えずに残ること。
-    // 編集後の節を先頭から順に照合する（貪欲な部分列照合）。見つからなければ変更・削除・並べ替えのどれか。
     let after_released: Vec<(usize, String)> = a
         .sections
         .iter()
@@ -499,7 +488,6 @@ pub fn released_entries_error_for(
         .collect();
     let mut matched = vec![false; a.sections.len()];
     let mut cursor = 0usize;
-    // 番号は編集前の文書での節の順番（1 始まり。Unreleased も数える）。見出しの文字列は出さない。
     for (number, section) in b
         .sections
         .iter()
@@ -519,7 +507,6 @@ pub fn released_entries_error_for(
         }
     }
 
-    // 規則 3: 新しく増えてよい節は Unreleased と、範囲内のタグに対応する版の節だけ。
     for (index, section) in a.sections.iter().enumerate() {
         if matched[index] || section.is_unreleased() {
             continue;
@@ -534,13 +521,6 @@ pub fn released_entries_error_for(
         }
     }
 
-    // 規則 4: Unreleased 以外のリンク参照定義。
-    // (a) 編集前の定義はすべて同じ行のまま、相対順序も変えずに残ること（貪欲な部分列照合）。
-    // (b) 編集前にあるラベルの定義を重複して追加しないこと。Markdown では同じラベルの最初の定義が
-    //     使われるので、既存の定義より前に同じラベルの定義を足すと、既存の行を残したまま参照先を
-    //     すり替えられる。Unreleased のラベルと、編集前に無いラベル（新しい版のリンク）の追加は許す。
-    //     除外するラベルは、英語の `unreleased` と、編集前の文書に同名の未リリース節の見出しが実在するものだけ
-    //     （実在しない名前の定義は、一覧にあっても通常のリンクとして不変を検査する）。
     let unreleased_labels: Vec<String> = b
         .sections
         .iter()
@@ -583,7 +563,7 @@ pub fn released_entries_error_for(
 /// 組み込みテンプレート（Keep a Changelog 形式）。SHA-256 は LF に揃えた本文から取る
 /// （チェックアウト時の改行変換で実行ファイルごとに値が変わらないように）。
 pub fn builtin_template() -> LoadedTemplate {
-    let body = normalize(BUILTIN_TEMPLATE_RAW);
+    let body = normalize_text(BUILTIN_TEMPLATE_RAW);
     LoadedTemplate {
         kind: Document::Changelog.id().to_string(),
         spec: "builtin".into(),
@@ -591,10 +571,6 @@ pub fn builtin_template() -> LoadedTemplate {
         body,
     }
 }
-
-// ---------------------------------------------------------------------------
-// I/O: 起点・タグ・コミットの収集
-// ---------------------------------------------------------------------------
 
 /// `rev` のツリーでパスを大文字小文字を区別せずに引いた結果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -621,7 +597,6 @@ pub fn lookup_in_rev(root: &Path, rev: &str, rel: &str) -> RevPath {
     let mut actual: Vec<String> = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         let last = index + 1 == segments.len();
-        // `<rev>:<dir>` のツリーを 1 階層だけ列挙する（ルートは `<rev>:` ではなく `<rev>` を渡す）。
         let tree = if actual.is_empty() {
             rev.to_string()
         } else {
@@ -630,7 +605,6 @@ pub fn lookup_in_rev(root: &Path, rev: &str, rel: &str) -> RevPath {
         let Some(raw) = run_git(root, &["ls-tree", "-z", &tree]) else {
             return RevPath::Unknown;
         };
-        // 各項目は「<mode> SP <type> SP <object> TAB <name>」で NUL 区切り。
         let wanted_type = if last { "blob" } else { "tree" };
         let mut exact: Option<String> = None;
         let mut folded: Vec<String> = Vec::new();
@@ -654,8 +628,6 @@ pub fn lookup_in_rev(root: &Path, rev: &str, rel: &str) -> RevPath {
             (Some(name), _) => name,
             (None, 1) => folded.remove(0),
             (None, 0) => return RevPath::Missing,
-            // 大文字小文字だけが違う項目が複数（大文字小文字を区別する環境で作られたリポジトリ）。
-            // 作業ツリーのどれを指すか決められないので判定不能にする。
             (None, _) => return RevPath::Unknown,
         };
         actual.push(name);
@@ -706,9 +678,12 @@ fn list_tags(root: &Path, filters: &[&str], glob: &str) -> Option<Vec<ReleaseTag
     ];
     args.extend_from_slice(filters);
     args.push("refs/tags");
-    let text = String::from_utf8(run_git(root, &args)?).ok()?;
+    let raw = run_git(root, &args)?;
     let mut tags: Vec<ReleaseTag> = Vec::new();
-    for line in text.lines() {
+    for line in raw.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() != 7 || f[0].is_empty() {
             continue;
@@ -799,7 +774,6 @@ fn log_commits(root: &Path, range: &[&str], cap: usize) -> Option<(Vec<CommitInf
     if cap == 0 {
         return Some((Vec::new(), true));
     }
-    // 自分の保守コミットを除いた後で cap 件を確保できるよう、多めに読む。
     let limit = (cap * 2 + 20).to_string();
     let mut args = vec![
         "log",
@@ -840,7 +814,6 @@ fn log_commits(root: &Path, range: &[&str], cap: usize) -> Option<(Vec<CommitInf
 
 /// 2 点間の変更パス（最大 `MAX_PATHS` 件）。戻り値の bool は省いたものがあるか。
 fn changed_paths(root: &Path, from: &str, to: &str) -> Option<(Vec<String>, bool)> {
-    // 名前変更の検出を切り、移動元のパスも出す。
     let raw = run_git(
         root,
         &["diff", "--no-renames", "--name-only", "-z", from, to],
@@ -942,8 +915,6 @@ pub fn collect_material(
         if more {
             omitted.push(format!("changed paths are limited to {MAX_PATHS}"));
         }
-        // 起点が無い（追跡されていない文書・git の失敗）ときは、到達できる全タグではなく今回の push 範囲の
-        // タグだけを見る（古いタグがすべて pending になるのを避ける。期限判定と同じ方針）。
         let tags = match &base {
             Some(b) => range_tags(root, pushed, Some(b), glob),
             None => push_range_tags(root, pushed, previous, glob),
@@ -1003,7 +974,6 @@ pub fn collect_material(
         };
     }
 
-    // 新規作成・遡りあり。
     let all_tags = list_tags(root, &[&format!("--merged={pushed}")], glob).unwrap_or_else(|| {
         note_missing("the tags", &mut omitted);
         Vec::new()
@@ -1015,7 +985,6 @@ pub fn collect_material(
     let tags: Vec<&ReleaseTag> = all_tags.iter().take(max_releases).collect();
     let mut budget = settings.backfill_max_commits as usize;
     let mut cut = false;
-    // 最新のタグ以降（Unreleased）。
     let unreleased = match tags.first() {
         Some(newest) => {
             let range = format!("{}..{pushed}", newest.commit);
@@ -1031,7 +1000,6 @@ pub fn collect_material(
     budget = budget.saturating_sub(unreleased.0.len());
     let mut releases: Vec<Value> = Vec::new();
     for (index, tag) in tags.iter().enumerate() {
-        // 1 つ古いタグ（無ければ履歴の始まり）からこのタグまで。範囲外の古いタグも区切りには使う。
         let older = all_tags.get(index + 1).map(|t| t.commit.clone());
         let range = match &older {
             Some(o) => format!("{o}..{}", tag.commit),
@@ -1070,8 +1038,9 @@ pub fn collect_material(
     }
 }
 
-/// 資料の JSON を `max_bytes` 以内に収める。変更パス → 最も古い版のコミット → 古い版そのもの →
-/// Unreleased・更新用のコミット（古いものから）の順に省き、省いたことを `omitted` に書く。
+/// 資料の JSON を `max_bytes` 以内に収める。まずタグの一覧を上限の 1/4 の枠に収め（`release_tags`、足りなければ
+/// `pending_releases` の順に古いものから。最新の pending は残す）、次に変更パス → 最も古い版のコミット →
+/// 古い版そのもの → Unreleased・更新用のコミット（古いものから）の順に省き、省いたことを `omitted` に書く。
 pub fn fit_material(json: &mut Value, max_bytes: usize) {
     let size = |v: &Value| {
         serde_json::to_string(v)
@@ -1081,14 +1050,28 @@ pub fn fit_material(json: &mut Value, max_bytes: usize) {
     if size(json) <= max_bytes {
         return;
     }
-    // 1 回に対象の 1 割（最低 1 件）を落とし、直列化の回数を抑える。
     let drop_tail = |list: &mut Vec<Value>| {
         let n = (list.len() / 10).max(1);
         let keep = list.len().saturating_sub(n);
         list.truncate(keep);
     };
+    let mut pending_cut = false;
+    for (key, floor) in [("release_tags", 0), ("pending_releases", 1)] {
+        while size(&json["release_tags"]) + size(&json["pending_releases"]) > max_bytes / 4 {
+            let Some(list) = json
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .filter(|a| a.len() > floor)
+            else {
+                break;
+            };
+            let n = (list.len() / 10).max(1).min(list.len() - floor);
+            list.truncate(list.len() - n);
+            pending_cut |= floor > 0;
+        }
+    }
     loop {
-        if size(json) + 120 <= max_bytes {
+        if size(json) + 240 <= max_bytes {
             break;
         }
         let paths = json
@@ -1104,7 +1087,6 @@ pub fn fit_material(json: &mut Value, max_bytes: usize) {
             .and_then(Value::as_array_mut)
             .filter(|a| !a.is_empty());
         if let Some(releases) = releases {
-            // 最も古い版のコミットから落とし、空になったらその版ごと落とす。
             let has_commits = releases
                 .last()
                 .and_then(|r| r.get("commits"))
@@ -1139,6 +1121,11 @@ pub fn fit_material(json: &mut Value, max_bytes: usize) {
             "older entries were omitted to keep the whole material within {} KiB",
             max_bytes / 1024
         )));
+        if pending_cut {
+            list.push(json!(
+                "older releases without a version section were omitted from pending_releases"
+            ));
+        }
     }
 }
 
@@ -1159,7 +1146,6 @@ pub fn prompt_parts(
     readme_active: bool,
 ) -> (String, String) {
     let settings = kind.changelog.clone().unwrap_or_default();
-    // 現在の本文（存在しなければ新規作成）。読めない場合は「既存」として扱い、節の判定だけ空にする。
     let current: Option<String> = scope.files(&Document::Changelog).first().map(|p| {
         fs::read(p)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -1171,8 +1157,6 @@ pub fn prompt_parts(
     let mut rules = String::from(
         "CHANGELOG maintenance rules: in one maintenance run, add content only inside the `## [Unreleased]` section (or its existing equivalent). If the existing Unreleased heading is written in another language (for example `## 未リリース`), add content under it, keep that heading as it is, and do not add a second English Unreleased section. Check against the existing entries to avoid duplicates, and using the untrusted material at the end (commits, changed_paths) as clues, write only changes that users can see. Do not change, delete or reorder even one character of released version sections (other than Unreleased) or link reference definitions (this is checked after maintenance; if they change, the changes are not accepted). ",
     );
-    // 節（`## ` 見出し）の無い既存の CHANGELOG は「既存の本文全体が編集後に部分文字列として残ること」で
-    // 検査される（規則 5）。本文の途中へ節を差し込むと拒否されるので、追記の置き場所を指示しておく。
     if current
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty() && parse(text).sections.is_empty())
@@ -1237,14 +1221,9 @@ pub fn check_released_entries(
     existed: Option<bool>,
     kind: &ResolvedKind,
 ) -> Option<String> {
-    // `rel` は作業ツリー側の名前（index の実キー）。
-    // Git 上の綴りが違ってもよいように、`rev` のツリーから実際の綴りを引く（大文字小文字を区別しない）。
     let lookup = lookup_in_rev(root, rev, rel);
-    // 呼び出し側が編集前の存在を知らない（None）ときは、`rev` にあるかで決める。判定不能は「あった」側に
-    // 倒す（下で検査不能として拒否される＝fail-closed）。
     let existed = existed.unwrap_or(!matches!(lookup, RevPath::Missing));
     if !existed {
-        // 新規作成（規則 6）: 上限と必須見出しの検査だけ（`kinds::limit_error` 側）。
         return None;
     }
     let fail = |why: &str| Some(crate::t!("changelog.check_unavailable", why = why));
@@ -1273,10 +1252,6 @@ pub fn check_released_entries(
         Err(_) => return fail(&crate::t!("changelog.after_unreadable", path = rel)),
     };
     let glob = crate::timing::release_tag_glob(kind);
-    // 範囲内のタグを取得できないときは「新しい版の節は許さない」側に倒す。
-    // 編集前の文書が `rev` にあるのに起点が取れない（git の失敗など）場合も同じ。`range_tags` に None を
-    // 渡すと到達できる全タグになり、検査が fail-open になってしまうため。
-    // 起点は Git 上の実際の綴りで引く（作業ツリー側の綴りでは見つからず、全タグを許す側に倒れるため）。
     let allowed: Vec<String> = match base_commit_of(root, rev, &name) {
         Some(base) => range_tags(root, rev, Some(&base), glob)
             .unwrap_or_default()
@@ -1289,7 +1264,8 @@ pub fn check_released_entries(
 }
 
 /// push モードで新しい保守の worker を起動する前の判定: CHANGELOG の種類を処理するのに、作業ツリーにある
-/// CHANGELOG が `rev`（保守開始時の HEAD）に無く、`.gitignore` で無視されているなら理由を返す。
+/// CHANGELOG が `rev`（保守開始時の HEAD）に無く `.gitignore` で無視されているか、`rev` の本文が読めない・
+/// UTF-8 でないなら理由を返す（後者も保守後の不変検査が必ず失敗し、worker の出力が全部捨てられる）。
 ///
 /// 無視されている共有文書は編集対象（`before`）に入る（ignore 訂正のため）ので、その状態で worker を動かすと
 /// 保守後の不変検査（`check_released_entries`）が「編集前の内容を Git から読めない」で必ず失敗し、worker の
@@ -1311,7 +1287,16 @@ pub fn untracked_changelog_hold(
     changelog_kind(kinds)?;
     let file = scope.files(&Document::Changelog).first()?;
     match lookup_in_rev(root, rev, CHANGELOG_PATH) {
-        RevPath::Found(_) => None,
+        RevPath::Found(name) => {
+            let why = match run_git(root, &["show", &format!("{rev}:{name}")]) {
+                None => crate::t!("changelog.before_unreadable", path = name),
+                Some(raw) if std::str::from_utf8(&raw).is_err() => {
+                    crate::t!("changelog.before_not_utf8", path = name)
+                }
+                Some(_) => return None,
+            };
+            Some(crate::t!("changelog.check_unavailable", why = why))
+        }
         RevPath::Missing => {
             let ignored = crate::maintenance::git_ignore_status(root, file).0 == "ignored";
             ignored.then(|| crate::t!("changelog.ignored", path = CHANGELOG_PATH))

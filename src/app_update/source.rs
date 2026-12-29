@@ -27,7 +27,6 @@ pub(super) type Verify = fn(&Path) -> anyhow::Result<()>;
 pub(super) fn verify_download(_package: &Path) -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
-        // 導入済みの packId。読めなければ空文字で、manifest の検査に通らない。
         let app_id = super::locate()
             .map(|locator| locator.get_manifest_id())
             .unwrap_or_default();
@@ -135,7 +134,6 @@ impl UpdateSource for GuardedSource {
     ) -> Result<(), Error> {
         self.package
             .download_release_entry(asset, local_file, progress_sender)?;
-        // 転送の破損を署名の不一致と取り違えないよう、先にフィードと照合する。
         let refused = if !matches_feed(local_file, asset) {
             Error::Other("the downloaded package does not match the update feed".into())
         } else if let Err(error) = (self.verify)(local_file) {

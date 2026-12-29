@@ -1,6 +1,6 @@
 # 設定と保守の契約
 - 監視範囲外・サブモジュール・壊れた設定・未知キー・新しい schema・範囲外の値は「何もしない」（壊れた設定は書き換えない）。保守は commit と push だけ（例外は [remote-catch-up.md](../design/remote-catch-up.md)・[own-commit-rebase.md](../design/own-commit-rebase.md)）。登録は無く（例外は CHANGELOG を作らない Web サイトの指定 `sites`）、廃止した `worker.max_budget_usd` は拒否する。
-- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・`Revision` 照合・`config-history/` への退避（50 件）・アトミック保存）。変更関数は純粋・短時間にする。
+- **設定の書き込みは `ops` / `config::update_in` だけ**（設定ロック・`Revision` 照合・`config-history/` への退避（50 件）・アトミック保存）。`config.toml` がリンクならリンク先へ書き（解決できないリンクは書かずにエラー。`templates/`・履歴・ロックの場所は変えない）、unix では既存の権限を本体と履歴の写しに引き継ぐ。変更関数は純粋・短時間にする。
 - **schema は 4 で保存する**。旧形式（1〜3）の変換と `[watch]` の検査・範囲の拡大の記録（`maint.busy` を含む）は [watch-folders.md](../design/watch-folders.md)。新項目は `skip_serializing_if` にする。既定の `documents` は従来 3 種。
 - 設定ファイルが無いときは `Config::initial()`（agents・design に `max_chars = 3000`）で作る。移行・復元では書き足さない。`[defaults]` の `max_chars` / `max_bytes` は廃止で、読み込むが使わず（検証もしない）、`update_in` の保存で必ず消す（doctor の `defaultsLimits`）。`ops::restore` も範囲が広がるなら拡大を記録する。
 - 状態 DB の版は 1 のまま、新しい表は `CREATE TABLE IF NOT EXISTS` で足す（[poll-queue.md](../design/poll-queue.md)）。

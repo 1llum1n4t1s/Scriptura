@@ -10,4 +10,6 @@ commit のあとにリモートが進んでいた場合（push の拒否、ま�
 
 ## 再開
 
-記録の `head` はリモート先頭へ移るので、処理対象の push を `moved_from` に残す。poll は `push_pending` の再開（`own_pending`）を `head` か `moved_from` が処理対象の push と一致すれば許可し、追いついた後 commit 前に止まった記録も再開する（ないと出力が作業ツリーに残り続ける）。`moved_from` のある回の処理済み位置は開始時の push のままにする（間の bot の commit も次の保守の範囲に入る）。
+記録の `head` はリモート先頭へ移るので、処理対象の push を `moved_from` に残す。poll は `push_pending` の再開（`own_pending`）を `head` か `moved_from` が処理対象の push と一致すれば許可し、追いついた後 commit 前に止まった記録も再開する（ないと出力が作業ツリーに残り続ける）。`moved_from` のある回の処理済み位置は開始時の push のままにする（間の bot の commit も次の保守の範囲に入る）。再開の中で初めて載せ直した回、利用者が載せ直された commit を自分で公開した回、間に hook が挟まった回も同じ。
+
+push が 0 以外で終わっても、remote の先頭が保守の commit で push 先の URL が 1 つなら、送信できたものとして完了する。

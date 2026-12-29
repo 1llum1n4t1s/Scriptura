@@ -1,11 +1,3 @@
-// 文書の種類（組み込み 4 種とカスタム）の定数表・解決・設定検証。
-//
-// - 種類ごとの設定は利用者の config.toml の `[kinds.<id>]` だけから読む（リポジトリ内のファイルは
-//   設定として読まない）。解決順は「組み込み既定 → `[kinds.<id>]`」。
-// - 上半分（解決・検証）は I/O を持たない純粋な処理。下半分（「実行時」節）は保守の実行時に実ファイルを
-//   見る処理（対象パスの組み立て・テンプレート読み込み・上限と必須見出しの検査）。
-// - 検証は設定読み込み時（`Config::validate`）に行い、worker の許可パス・プロンプトに入る値が
-//   安全な形であることをここで保証する。違反した設定は丸ごと Invalid（何もしない側）に倒す。
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -140,13 +132,10 @@ impl ResolvedKind {
 pub fn builtin_kind(document: &Document) -> Option<ResolvedKind> {
     let (template, changelog) = match document {
         Document::Agents | Document::Design | Document::Readme => (TemplateSpec::None, None),
-        // CHANGELOG の新規作成だけ Keep a Changelog の組み込みテンプレートを使う。
         Document::Changelog => (TemplateSpec::Builtin, Some(ResolvedChangelog::default())),
         Document::Custom(_) => return None,
     };
     let mut kind = blank_kind(document, template, changelog);
-    // 分割しない組み込み（README）の統合元は、設定が無くても既定の `docs/<id>`（既定の機密パターンに
-    // 当たるときは持たない）。設定から解決した結果（`resolve_kind`）と同じにする。
     if !kind.allow_split && kind.document != Document::Changelog {
         let dir = default_split_dir(kind.id());
         kind.merge_dir = (!is_sensitive(&DEFAULT_SENSITIVE, &format!("{dir}/x.md"))).then_some(dir);
@@ -167,7 +156,6 @@ fn blank_kind(
         create_if_missing: true,
         template,
         max_chars: None,
-        // 大きさの上限は利用者が設定した値だけ。隠れた既定値は持たない。
         max_bytes: None,
         instructions: String::new(),
         common_instructions: String::new(),
@@ -362,7 +350,6 @@ pub fn align_dir_cases(root: &Path, kinds: &mut [ResolvedKind]) -> bool {
                 changed = true;
             }
         }
-        // 組み込みの種類の対象は固定の名前で、`paths` を持たない。
         for path in kind.paths.iter_mut() {
             let aligned = align_file_with_index(root, path, &tracked);
             if aligned != *path {
@@ -456,7 +443,6 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
     let mut kind = match document {
         Document::Custom(_) => {
             let s = settings?;
-            // カスタムは既定で「対象が無ければ作らない」（`create_if_missing = false`）。
             let mut k = blank_kind(document, TemplateSpec::None, None);
             k.create_if_missing = false;
             k.paths = s.paths.clone();
@@ -511,8 +497,6 @@ pub fn resolve_kind(config: &Config, document: &Document) -> Option<ResolvedKind
             base.backfill_max_commits = c.backfill_max_commits.unwrap_or(base.backfill_max_commits);
         }
     }
-    // 上限は種類ごとの設定だけで決まる（廃止した `[defaults]` の上限は使わない）。
-    // 全体設定の言語は、種類ごとの（旧）設定より優先する。
     if global_language.is_some() {
         kind.language = global_language;
     }
@@ -541,10 +525,6 @@ fn parse_template(spec: &str) -> TemplateSpec {
 pub fn normalize_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
-
-// ---------------------------------------------------------------------------
-// 検証
-// ---------------------------------------------------------------------------
 
 /// 文面（追加指示・guidance）の検証: `\n` `\t`（と正規化される CR）以外の制御文字・NUL を拒否し、
 /// 正規化後の文字数が上限以内であること。プロンプトに埋め込む利用者文面なので、区切りを壊す
@@ -596,7 +576,6 @@ pub fn validate_template_spec(field: &str, spec: &str) -> Result<(), String> {
         return Err(bad());
     }
     for seg in rest.split('/') {
-        // 区切りごとに検査する。`.`・`..`・空・Windows が別名として解釈する末尾ドットを拒否する。
         let stem_ok = seg.len() > ".md".len() || !seg.ends_with(".md");
         if seg.is_empty()
             || seg == "."
@@ -713,8 +692,6 @@ fn check_safe_rel_path<'a>(
     if path.is_empty() || path.len() > max_len {
         return Err(length_why);
     }
-    // worker の許可規則（`Edit(./<path>)`）と `--allowedTools` の区切りを壊さないよう ASCII の安全字種だけ。
-    // 空白・カンマ・グロブ・括弧・バックスラッシュ・制御文字はここで落ちる。
     if !path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
@@ -766,8 +743,6 @@ pub fn validate_custom_path(field: &str, path: &str, sensitive: &GlobSet) -> Res
     {
         return bad(crate::t!("kinds.path_why_extension"));
     }
-    // 組み込みの対象（AGENTS / DESIGN / README / CHANGELOG・個人 override・.gitignore）と同名は不可。
-    // AGENTS・DESIGN はサブディレクトリでも scoped 検出の対象なので階層を問わず拒否する。
     let lower = name.to_ascii_lowercase();
     let lower_path = path.to_ascii_lowercase();
     if matches!(
@@ -835,7 +810,6 @@ fn validate_changelog_table(id: &str, c: &ChangelogSettings) -> Result<(), Strin
     let at = format!("kinds.{id}.changelog");
     if let Some(tag) = &c.release_tag {
         validate_glob_list(&format!("{at}.release_tag"), std::slice::from_ref(tag))?;
-        // git の引数として使うので、オプションに見える値は拒否する。
         if tag.starts_with('-') {
             return Err(crate::t!(
                 "kinds.release_tag_dash",
@@ -886,19 +860,17 @@ fn validate_timing(id: &str, t: &Timing) -> Result<(), String> {
 
 /// `[kinds.<id>]` 全体の検証（`Config::validate` から呼ぶ）。
 pub fn validate_kinds(config: &Config) -> Result<(), String> {
-    // 機密パターンは既定 + defaults.exclude の加算（置換不可）。
     let sensitive = config_sensitive(config);
 
     let mut custom_count = 0usize;
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
     for (id, s) in &config.kinds {
         let at = format!("kinds.{id}");
-        let builtin = Document::BUILTIN.iter().any(|d| d.id() == id);
+        let builtin = is_builtin_id(id);
         if !builtin && !is_valid_kind_id(id) {
             return Err(crate::t!("kinds.id_invalid", field = at));
         }
         if builtin {
-            // 組み込みの対象と説明は固定。変えられると保守対象や指針をすり替えられてしまう。
             if !s.paths.is_empty() {
                 return Err(crate::t!(
                     "kinds.builtin_field",
@@ -1027,14 +999,6 @@ pub fn is_builtin_id(id: &str) -> bool {
     Document::BUILTIN.iter().any(|d| d.id() == id)
 }
 
-// ---------------------------------------------------------------------------
-// 実行時（保守エンジン）: 対象パスの組み立て・テンプレート読み込み・上限と必須見出しの検査
-// ---------------------------------------------------------------------------
-//
-// ここから下は I/O を持つ。設定の検証（上の `validate_*`）とは別に、保守を実行する時点で
-// リポジトリの実ファイル・設定フォルダーの実体を見て判断する処理をまとめている。
-// 保守（maintenance.rs）が許可パス・プロンプト・保守後検査を同じ関数で決める。
-
 /// テンプレート 1 件の最大バイト数（16 KiB）。
 pub const TEMPLATE_MAX_BYTES: u64 = 16 * 1024;
 /// 利用者設定の枠でテンプレート本文を囲む区切り。テンプレート本文に `<<<` を含めさせないことで、
@@ -1115,8 +1079,6 @@ fn path_state(root: &Path, rel: &str) -> PathState {
 /// リンクやディレクトリは含めない（許可パスにもプロンプトにも出さない）。
 pub fn other_scope(root: &Path, kinds: &[ResolvedKind]) -> BTreeMap<Document, Vec<PathBuf>> {
     let mut out = BTreeMap::new();
-    // git が大文字小文字を区別しないときは、FS の名前より index の名前を正本にする（従来 3 種だけの
-    // 構成では git を呼ばない）。
     let mut index: Option<Option<Tracked>> = None;
     for kind in kinds {
         if matches!(
@@ -1205,13 +1167,12 @@ pub struct SplitMemo {
 }
 
 impl SplitMemo {
-    pub fn candidates(&mut self, root: &Path, _scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+    pub fn candidates(&mut self, root: &Path, kind: &ResolvedKind) -> Vec<String> {
         if let Some(found) = self.by_kind.get(kind.id()) {
             return found.clone();
         }
         let mut complete = true;
         let found = dir_candidates(root, kind, &mut complete);
-        // 取得に失敗した結果（空候補）は保持しない。
         if complete {
             self.by_kind.insert(kind.id().to_string(), found.clone());
         }
@@ -1238,11 +1199,7 @@ pub fn plan_documents_with(
                 .iter()
                 .map(|p| root.join(p)),
         );
-        docs.extend(
-            memo.candidates(root, scope, kind)
-                .iter()
-                .map(|p| root.join(p)),
-        );
+        docs.extend(memo.candidates(root, kind).iter().map(|p| root.join(p)));
     }
     docs.extend(deleted.iter().cloned());
     docs
@@ -1392,14 +1349,12 @@ fn only_allowed_markdown(root: &Path, dir: &str, allowed: &[String]) -> bool {
     ) else {
         return false;
     };
-    // 各項目は `XY パス`。名前変更の元のパスだけは状態の 2 文字が付かない。
     let changed = String::from_utf8_lossy(&status)
         .split('\0')
         .any(|item| direct(item) || item.get(3..).is_some_and(direct));
     if changed {
         return false;
     }
-    // status に出ない追跡済みのファイル（非 ASCII 名など、候補に入らないもの）も許可一覧と突き合わせる。
     let Some(tracked) = crate::maintenance::run_git(root, &["ls-files", "-z", "--", dir]) else {
         return false;
     };
@@ -1407,7 +1362,6 @@ fn only_allowed_markdown(root: &Path, dir: &str, allowed: &[String]) -> bool {
         .split('\0')
         .filter(|path| direct(path))
         .all(allows);
-    // 実体の側も確かめる（設定と index で分割先の大文字小文字が違うと、git の一覧には出ない）。
     let on_disk = match entry_names(&root.join(dir)) {
         Ok(names) => names
             .iter()
@@ -1468,7 +1422,6 @@ pub fn new_split_entries(
             }
             continue;
         };
-        // 既存名と、今回受理した名前（大文字小文字を区別しない重複の判定に使う）。
         let mut taken: BTreeSet<String> = grant.existing.iter().cloned().collect();
         taken.extend(
             allowed
@@ -1522,7 +1475,7 @@ fn added_names(grant: &SplitGrant, allowed: &[String], names: Vec<String>) -> Ve
 /// 種類の分割先に既にある、worker が編集してよいファイル（リポジトリルート相対）。分割先の直下に追跡されて
 /// いる安全な名前の `*.md` を `MAX_SPLIT_FILES` 件まで。分割先が無い種類・リンクなどの危険な実体は含めない。
 /// 分割を許さない種類では、統合元（`merge_dir`）の同じ条件のファイルを候補にする。
-pub fn split_candidates(root: &Path, _scope: &Scope, kind: &ResolvedKind) -> Vec<String> {
+pub fn split_candidates(root: &Path, kind: &ResolvedKind) -> Vec<String> {
     dir_candidates(root, kind, &mut true)
 }
 
@@ -1565,7 +1518,6 @@ fn dir_candidates(root: &Path, kind: &ResolvedKind, complete: &mut bool) -> Vec<
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !windows_reserved(rest)
             && !rest.ends_with('.');
-        // 統合元（分割先を持たない種類）では、他の種類の組み込み文書の名前を候補にしない。
         if safe
             && (kind.split_dir.is_some() || merge_name_ok(rest))
             && matches!(path_state(root, &name), PathState::File)
@@ -1683,7 +1635,6 @@ pub fn load_templates(
         validate_template_spec("template", spec).map_err(|e| fail(&e))?;
         let templates_dir = settings_dir.join(TEMPLATES_DIR);
         let path = settings_dir.join(spec);
-        // 設定フォルダーから目的のファイルまで、途中にリンク・再解析点が無いこと。
         let mut current = settings_dir.to_path_buf();
         for segment in spec.split('/') {
             current.push(segment);
@@ -1705,7 +1656,6 @@ pub fn load_templates(
         if meta.len() > TEMPLATE_MAX_BYTES {
             return Err(fail(crate::t!("kinds.template_why_too_large")));
         }
-        // 正規化した実体が templates/ の中で、処理中のリポジトリの外であること。
         let real =
             fs::canonicalize(&path).map_err(|_| fail(crate::t!("kinds.template_why_resolve")))?;
         let real_templates = fs::canonicalize(&templates_dir)
@@ -1760,12 +1710,10 @@ pub fn has_heading(text: &str, wanted: &str) -> bool {
     };
     let mut fence = None;
     for line in text.lines() {
-        // フェンスの判定は CHANGELOG の節分割と共通。
         if crate::changelog::step_fence(&mut fence, line) || fence.is_some() {
             continue;
         }
         let trimmed = line.trim_start();
-        // 先頭 3 文字までのインデントだけが見出しとして有効（CommonMark）。
         if line.len() - trimmed.len() > 3 {
             continue;
         }
@@ -1778,7 +1726,6 @@ pub fn has_heading(text: &str, wanted: &str) -> bool {
             continue;
         }
         let mut heading = rest.trim();
-        // 閉じの `#` 列（空白で区切られているもの、または見出し全体が `#` だけ）を落とす。
         let stripped = heading.trim_end_matches('#');
         if stripped.len() != heading.len()
             && (stripped.is_empty() || stripped.ends_with([' ', '\t']))
@@ -2056,11 +2003,9 @@ fn merge_problems(
             Ok(m) if m.is_file() && !crate::maintenance::linked(&m) => {
                 fs::read(root.join(file)).map_or(true, |d| !is_blank(&d))
             }
-            // 読めない・通常ファイルでないものは、統合が済んでいない側に倒す。
             _ => true,
         };
         if filled {
-            // 分割 ON の種類の中身ある分割ファイルは普通の状態（寄せ戻しは任意）。統合の残りではない。
             if kind.merge_dir.is_some() {
                 out.push(Violation::UnmergedSplitFile {
                     name: name.clone(),
@@ -2203,7 +2148,6 @@ fn split_link_problems(
             let lower = f.to_lowercase();
             is_split_child(kind, &lower)
                 && is_plain_file(root, f)
-                // 空にした分割ファイルは消えるので案内を求めない（残った案内は `StaleMergeLink`）。
                 && !(is_removable_child(kind, &lower)
                     && fs::read(root.join(f)).is_ok_and(|d| is_blank(&d)))
         })
@@ -2389,7 +2333,6 @@ pub fn fixup_prompt(
                 format!("- {path}: the required heading \"{heading}\" is missing. Add it."),
             ),
             Violation::MissingSplitLink { path, file, .. } => {
-                // 検査が求めるのは、この文書のフォルダーからの相対パス（入れ子の文書では `../` 付き）。
                 let rel = relative_link(path, file);
                 let example =
                     if kind_of_path(kinds, path).is_some_and(|k| k.document == Document::Agents) {
@@ -2466,13 +2409,8 @@ fn split_creation_sentence(dir: &str, count: usize) -> String {
 }
 
 /// 分割を許さない種類の `Merging` 行（worker が読む文なので英語に固定）。統合元が無ければ None。
-fn merging_line(
-    root: &Path,
-    scope: &Scope,
-    kind: &ResolvedKind,
-    memo: &mut SplitMemo,
-) -> Option<String> {
-    let files = memo.candidates(root, scope, kind);
+fn merging_line(root: &Path, kind: &ResolvedKind, memo: &mut SplitMemo) -> Option<String> {
+    let files = memo.candidates(root, kind);
     if files.is_empty() {
         return None;
     }
@@ -2514,10 +2452,8 @@ fn merging_back_lines(
     let Some(shallowest) = parents.iter().map(|(rel, ..)| rel).min_by_key(|r| depth(r)) else {
         return Vec::new();
     };
-    // 分割ファイル → (宛先, 文字数, バイト数)。読めない・UTF-8 でないものは戻す候補にしない。
     let mut children: Vec<(&String, &String, u64, u64)> = Vec::new();
     for child in split {
-        // 予約名（別の種類の組み込み文書の名前）は、空にしても Rust が消さないので戻す候補にしない。
         if !is_removable_child(kind, &child.to_lowercase()) {
             continue;
         }
@@ -2591,7 +2527,6 @@ fn merging_back_lines(
 /// 種類の表示名（カスタムは id とパスを併記する）。プロンプト・メッセージ用。
 pub fn display_name(kind: &ResolvedKind) -> String {
     match &kind.document {
-        // worker へのプロンプトに入るので英語の記号で書く（表示言語では変えない）。
         Document::Custom(id) => format!("{id} ({})", kind.paths.join(", ")),
         d => d.name().to_string(),
     }
@@ -2648,7 +2583,6 @@ pub fn settings_frame_with(
             }
             let mut now = Vec::new();
             let mut early: Vec<String> = Vec::new();
-            // 寄せ戻しの宛先を決めるための親文書（AGENTS.override.md を除く）の相対パス・本文・文字数。
             let mut parents: Vec<(String, Vec<u8>, u64)> = Vec::new();
             for file in scope.files(&kind.document) {
                 if let Ok(data) = fs::read(file) {
@@ -2678,7 +2612,7 @@ pub fn settings_frame_with(
                 "- Limits: {}{current}. These are requirements that the program checks after maintenance. If a file already exceeds a limit, bringing it within the limit is itself a required part of this task. {approach}, and aim for at most {FIXUP_TARGET_PERCENT}% of the limit.",
                 limits.join(", ")
             ));
-            let split = memo.candidates(root, scope, kind);
+            let split = memo.candidates(root, kind);
             if let Some(grant) = split_grant(root, kind, &split) {
                 let dir = &grant.dir;
                 let count = grant.remaining(&split);
@@ -2688,7 +2622,6 @@ pub fn settings_frame_with(
                 } else {
                     ""
                 };
-                // 既存の分割先は親文書の一部。上限に関係なく、push に関係するものを読んで古い記述を直させる。
                 let existing = if split.is_empty() {
                     "none.".to_string()
                 } else {
@@ -2711,7 +2644,6 @@ pub fn settings_frame_with(
                         "- Splitting: when a file reaches or exceeds its limit, start splitting immediately instead of trimming first. Move detail into files under `{dir}/`, and consider what to condense or drop only while you do the splitting. Existing files there that you may edit: {existing} {creation} Use one topic per file, and leave a one- or two-sentence summary with a relative link to that file in the main document.{naming}{agents_rule}"
                     )
                 });
-                // 上限に達した文書（ちょうど上限）は `Splitting` 行が「達したら分割」と指示するので、ここには入れない。
                 if !early.is_empty() && !(split.is_empty() && count == 0) {
                     let (verb, pronoun) = if early.len() == 1 {
                         ("is", "its")
@@ -2728,7 +2660,7 @@ pub fn settings_frame_with(
             }
         }
         if kind.merge_dir.is_some() {
-            lines.extend(merging_line(root, scope, kind, memo));
+            lines.extend(merging_line(root, kind, memo));
         }
         if let Some(dir) = &kind.split_dir {
             let pointer = if kind.document == Document::Agents {
@@ -2756,9 +2688,6 @@ pub fn settings_frame_with(
                 "- Required headings: {list}. Add any that are missing (they are checked after maintenance by the program)."
             ));
         }
-        // 組み込みテンプレート（CHANGELOG の Keep a Changelog 形式）は新規作成のときと、形式に
-        // keep-a-changelog を指定したときだけ見せる。既存の文書は既存の形式を踏襲するのが既定なので、
-        // 毎回テンプレート本文を載せてトークンを使わない。
         let builtin_hidden = |t: &LoadedTemplate| {
             t.spec == "builtin"
                 && !scope.files(&kind.document).is_empty()

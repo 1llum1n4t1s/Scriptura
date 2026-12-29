@@ -1,5 +1,3 @@
-// 文書の種類（組み込み既定・`[kinds.<id>]` の検証と解決）のテスト。
-// すべて文字列の設定を読むだけで、実環境の設定フォルダー・状態フォルダーには触れない。
 use scriptura::config::*;
 use scriptura::kinds::{self, TemplateSpec};
 
@@ -57,7 +55,6 @@ fn custom_path_rules() {
         ok(&custom(good));
     }
     for bad in [
-        // 文字種（空白・カンマ・グロブ・括弧・バックスラッシュ・非 ASCII）
         "docs/a b.md",
         "docs/a,b.md",
         "docs/*.md",
@@ -67,7 +64,6 @@ fn custom_path_rules() {
         "!docs/a.md",
         "~/a.md",
         "#a.md",
-        // 相対パスの規則
         "/docs/a.md",
         "docs//a.md",
         "docs/../a.md",
@@ -76,11 +72,9 @@ fn custom_path_rules() {
         ".git/a.md",
         "docs/.git/a.md",
         "docs/",
-        // 拡張子
         "docs/a.rs",
         "docs/a",
         "docs/.md",
-        // 組み込みの対象と同一・別名
         "AGENTS.md",
         "agents.md",
         "sub/AGENTS.md",
@@ -90,11 +84,9 @@ fn custom_path_rules() {
         "README.md",
         "CHANGELOG.md",
         "changelog.md",
-        // Windows の別名・予約名
         "docs/a.md.",
         "docs/nul.md",
         "docs/COM1.txt",
-        // 既定の機密パターン
         "secrets/notes.md",
         "docs/secrets/notes.md",
         ".env.md",
@@ -104,17 +96,14 @@ fn custom_path_rules() {
         let reason = invalid(&custom(bad));
         assert!(reason.contains("paths"), "{bad}: {reason}");
     }
-    // 長すぎる
     invalid(&custom(&format!("{}.md", "a".repeat(200))));
 }
 
 #[test]
 fn custom_path_respects_user_excludes_additively() {
-    // defaults.exclude が加算で効く（既定の機密パターンは外せない）。
     ok(&custom("docs/private/notes.md"));
     let text = "schema = 2\n[defaults]\ndocuments = [\"architecture\"]\nexclude = [\"docs/private/**\"]\n[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/private/notes.md\"]\n";
     assert!(invalid(text).contains("paths"));
-    // リポジトリ別の exclude は廃止した。旧形式の登録は捨てるので、その exclude は効かない。
     let text = "schema = 2\n[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/private/notes.md\"]\n[[repository]]\nroot = \"/r\"\nexclude = [\"docs/private/**\"]\n";
     ok(text);
 }
@@ -130,7 +119,6 @@ fn duplicate_paths_are_rejected_within_and_across_kinds() {
 
 #[test]
 fn custom_kind_requirements() {
-    // paths 必須（1〜10 件）・guidance 必須（1000 字以内）。
     assert!(invalid("[kinds.a]\nguidance = \"g\"\n").contains("paths"));
     assert!(invalid("[kinds.a]\npaths = [\"docs/a.md\"]\n").contains("guidance"));
     assert!(
@@ -155,7 +143,6 @@ fn custom_kind_requirements() {
         ))
         .contains("paths")
     );
-    // id の形式。
     for id in ["Arch", "1a", "a_b", "a.b", &"a".repeat(33)] {
         let text = format!("[kinds.\"{id}\"]\nguidance = \"g\"\npaths = [\"docs/a.md\"]\n");
         assert!(invalid(&text).contains("id"), "{id}");
@@ -164,7 +151,6 @@ fn custom_kind_requirements() {
         "[kinds.{}]\nguidance = \"g\"\npaths = [\"docs/a.md\"]\n",
         "a".repeat(32)
     ));
-    // 上限 20 種。
     let mut text = String::new();
     for i in 0..21 {
         text.push_str(&format!(
@@ -185,7 +171,6 @@ fn builtin_kinds_cannot_override_paths_or_guidance() {
         let r = invalid(&format!("[kinds.{id}]\nguidance = \"g\"\n"));
         assert!(r.contains("guidance"), "{id}: {r}");
     }
-    // changelog 表は changelog にだけ書ける。
     let r = invalid("[kinds.readme.changelog]\nformat = \"existing\"\n");
     assert!(r.contains("changelog"), "{r}");
     let r = invalid(
@@ -254,7 +239,6 @@ fn instructions_length_and_characters() {
     assert!(
         invalid(&format!("[kinds.readme]\ninstructions = \"{over}\"\n")).contains("instructions")
     );
-    // 改行・タブ・CR は許す（CR は LF に正規化）。それ以外の制御文字と NUL は拒否。
     ok("[defaults]\ninstructions = \"a\\nb\\tc\\r\\nd\"\n");
     for bad in ["\\u0000", "\\u001b", "\\u007f", "\\u0085"] {
         let r = invalid(&format!("[defaults]\ninstructions = \"a{bad}b\"\n"));
@@ -264,7 +248,6 @@ fn instructions_length_and_characters() {
             Loaded::Invalid(_)
         ));
     }
-    // CRLF の 1000 組は正規化後 1000 字（2 字扱いにしない）。
     let crlf = "\\r\\n".repeat(1000);
     ok(&format!("[defaults]\ninstructions = \"{crlf}\"\n"));
     let c = ok("schema = 2\n[defaults]\ninstructions = \"a\\r\\nb\\rc\"\n");
@@ -278,7 +261,6 @@ fn size_limits_and_agents_accept_any_max_bytes() {
     assert!(invalid("[kinds.readme]\nallow_split = true\nmax_chars = 0\n").contains("max_chars"));
     assert!(invalid("[kinds.readme]\nmax_bytes = 0\n").contains("max_bytes"));
     assert!(invalid("[kinds.readme]\nmax_bytes = -1\n").contains("kinds"));
-    // 上限は利用者が設定した値だけ。AGENTS も 30,000 以上を指定できる。
     ok("[kinds.agents]\nmax_bytes = 20000\n");
     let old_cap = 30 * 1000;
     ok(&format!("[kinds.agents]\nmax_bytes = {old_cap}\n"));
@@ -324,7 +306,6 @@ fn language_headings_and_timing_ranges() {
         invalid("[kinds.readme]\nrequired_headings = [\"a\\nb\"]\n").contains("required_headings")
     );
 
-    // timing
     ok(
         "[kinds.changelog.timing]\nwhen = \"push\"\npaths = [\"src/**\"]\nmin_interval_hours = 720\n",
     );
@@ -338,7 +319,6 @@ fn language_headings_and_timing_ranges() {
     assert!(
         invalid("[kinds.readme.timing]\nmin_interval_hours = 721\n").contains("min_interval_hours")
     );
-    // 早めの分割を始める割合は 0（提案しない）と 50・60・70・80・90 だけ。
     for percent in [0, 50, 60, 70, 80, 90] {
         ok(&format!("[kinds.readme]\nsplit_hint_percent = {percent}\n"));
     }
@@ -353,7 +333,6 @@ fn language_headings_and_timing_ranges() {
     assert!(invalid("[kinds.readme.timing]\npaths = [\"\"]\n").contains("paths"));
     assert!(invalid("[kinds.readme.timing]\npaths = [\"src/[\"]\n").contains("paths"));
 
-    // changelog 表の範囲。
     ok(
         "[kinds.changelog.changelog]\nrelease_tag = \"v*\"\non_release = \"ignore\"\nbackfill = \"none\"\nbackfill_max_releases = 50\nbackfill_max_commits = 1000\n",
     );
@@ -406,9 +385,7 @@ fn builtin_defaults_resolve_without_settings() {
     assert_eq!(c.backfill, Backfill::Tags);
     assert_eq!((c.backfill_max_releases, c.backfill_max_commits), (20, 300));
     assert_eq!(c.format, ChangelogFormat::Existing);
-    // カスタムは既定を持たない。
     assert!(kinds::builtin_kind(&Document::Custom("x".into())).is_none());
-    // 既定の対象 3 種を解決すると 3 件（CHANGELOG はオプトイン）。
     assert_eq!(
         kinds::resolve_builtin_kinds(&Document::ALL)
             .iter()
@@ -471,7 +448,6 @@ template = "builtin"
     assert_eq!(ch.release_tag, "release-*");
     assert_eq!(ch.backfill, Backfill::Off);
     assert_eq!(ch.backfill_max_commits, 100);
-    // 指定しなかった項目は組み込み既定のまま。
     assert_eq!(ch.on_release, OnRelease::Promote);
     assert_eq!(ch.backfill_max_releases, 20);
     let arch = &resolved[2];
@@ -480,7 +456,6 @@ template = "builtin"
     assert_eq!(arch.guidance, "構成を書く");
     assert!(arch.create_if_missing);
     assert_eq!(arch.template, TemplateSpec::Builtin);
-    // カスタムの既定は create_if_missing = false。
     let c = ok(&custom("docs/ARCHITECTURE.md"));
     assert!(
         !kinds::resolve_kind(&c, &Document::Custom("architecture".into()))
@@ -488,7 +463,6 @@ template = "builtin"
             .create_if_missing
     );
 
-    // Decision.kinds は documents と同じ順序で解決される（defaults.documents の順）。
     let mut c = ok(text);
     c.watch.folders = vec!["/r".into()];
     c.defaults.documents = vec![Document::Readme, Document::Custom("architecture".into())];
@@ -502,7 +476,6 @@ template = "builtin"
         ["readme", "architecture"]
     );
     assert_eq!(d.kinds[0].common_instructions, "共通の指示");
-    // 旧来の設定（kinds 無し）は従来の 3 種が既定値のまま解決される。
     let mut watched = Config::default();
     watched.watch.folders = vec!["/r".into()];
     let d = resolve_for_os(&watched, std::path::Path::new("/r"), "main", false);
@@ -512,7 +485,6 @@ template = "builtin"
 
 #[test]
 fn document_text_forms_round_trip() {
-    // 組み込みは文書名で書き出し、文書名・id のどちらでも読める。カスタムは id。
     let c = ok("[defaults]\ndocuments = [\"agents\", \"DESIGN.md\", \"readme\", \"changelog\"]\n");
     assert_eq!(c.defaults.documents, Document::BUILTIN.to_vec());
     let text = toml::to_string_pretty(&c).unwrap();
@@ -520,7 +492,6 @@ fn document_text_forms_round_trip() {
         text.contains("\"AGENTS.md\"") && text.contains("\"CHANGELOG.md\""),
         "{text}"
     );
-    // 大文字小文字の違いは設定ファイルでは受け付けない（CLI だけ区別しない）。
     for bad in [
         "readme.md",
         "Readme.md",
@@ -573,12 +544,6 @@ fn sensitive_matcher_matches_defaults_and_additions() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 実行時（P2）: 対象パスの組み立て・上限と必須見出しの検査・テンプレートの場所検査・プロンプトの断片
-// ---------------------------------------------------------------------------
-//
-// 使い捨てフォルダーは `SCRIPTURA_TEST_BASE`（未指定なら `validation/`）の下に作り、テストの終わりに消す
-// （残すときは `SCRIPTURA_KEEP_TEST_DIRS`。`tests/common/mod.rs`）。実環境の設定・状態には触れない。
 mod common;
 use common::Scratch;
 use scriptura::kinds::{
@@ -657,8 +622,6 @@ fn plan_documents_follows_kind_data_and_existence() {
         other: other_scope(&root, &kinds),
         ..Scope::default()
     };
-    // CHANGELOG（組み込みは既定で新規作成可）とカスタム notes（create_if_missing=true）は欠落でも許可パスに入る。
-    // architecture は既定の create_if_missing=false で対象も無いので、どこにも出ない。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
     assert_eq!(
         plan,
@@ -670,9 +633,6 @@ fn plan_documents_follows_kind_data_and_existence() {
         .collect();
     assert_eq!(ids, ["readme", "changelog", "notes"]);
 
-    // 対象ができると有効になる。複数パスの種類（create_if_missing=true）は、同じ種類の別のパスが存在しても、
-    // 存在しないパスの新規作成を許す（パスごとに独立した対象文書）。create_if_missing=false の種類は
-    // 存在するパスだけ。
     write(&root, "docs/ARCHITECTURE.md", "arch");
     write(&root, "CHANGELOG.md", "log");
     write(&root, "docs/N2.md", "n2");
@@ -692,7 +652,6 @@ fn plan_documents_follows_kind_data_and_existence() {
             "docs/NOTES.md"
         ]
     );
-    // 削除された対象（呼び出し側が AGENTS・DESIGN に絞り済み）は最後に足される。
     let deleted = vec![root.join("DESIGN.md")];
     let plan = plan_documents(&root, &scope, &kinds, &deleted);
     assert_eq!(plan.last(), Some(&root.join("DESIGN.md")));
@@ -706,10 +665,8 @@ fn builtin_kinds_keep_the_legacy_fallback_candidates() {
         agents: vec![root.join("AGENTS.md")],
         ..Scope::default()
     };
-    // 従来どおり: 欠落している DESIGN・README は既定の作成先を許可する。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
     assert_eq!(plan, ["AGENTS.md", "DESIGN.md", "README.md"]);
-    // 組み込みでも create_if_missing=false なら対象が無い間は出ない。
     let kinds = resolve(
         "[kinds.design]\ncreate_if_missing = false\n",
         "\"AGENTS.md\", \"DESIGN.md\"",
@@ -721,7 +678,6 @@ fn builtin_kinds_keep_the_legacy_fallback_candidates() {
 #[test]
 fn links_and_directories_are_never_documents() {
     let root = runtime_dir("unsafe");
-    // 「CHANGELOG.md」という名前のディレクトリ: 対象にも新規作成先にもしない。
     fs::create_dir_all(root.join("CHANGELOG.md")).unwrap();
     let kinds = resolve("", "\"CHANGELOG.md\"");
     let other = other_scope(&root, &kinds);
@@ -740,7 +696,6 @@ fn deleted_filter_and_path_classification() {
         &format!("{ARCH}create_if_missing = true\n"),
         "\"README.md\", \"CHANGELOG.md\", \"architecture\"",
     );
-    // README・CHANGELOG・カスタムの削除は差分の削除一覧では扱わない（前回存在したかで判定する）。
     for name in [
         "README.md",
         "CHANGELOG.md",
@@ -769,7 +724,6 @@ fn deleted_filter_and_path_classification() {
     assert_eq!(id("AGENTS.md").as_deref(), Some("agents"));
     assert_eq!(id("sub/AGENTS.override.md").as_deref(), Some("agents"));
     assert_eq!(id("README.md").as_deref(), Some("readme"));
-    // README・CHANGELOG はルートのものだけ。
     assert_eq!(id("sub/README.md"), None);
     assert_eq!(id("CHANGELOG.md").as_deref(), Some("changelog"));
     assert_eq!(id("docs/ARCHITECTURE.md").as_deref(), Some("architecture"));
@@ -782,15 +736,12 @@ fn heading_check_reads_markdown_headings_outside_code_fences() {
     let doc = "# 概要\n\n本文\n\n## 使い方 ##\n\n```md\n## 例の見出し\n```\n\n    ## インデント付き\n\n### 詳細\n";
     assert!(has_heading(doc, "# 概要"));
     assert!(has_heading(doc, "概要"));
-    // 階層を書いたら階層も一致が必要。閉じの # は無視する。
     assert!(has_heading(doc, "## 使い方"));
     assert!(!has_heading(doc, "# 使い方"));
     assert!(has_heading(doc, "使い方"));
-    // コードブロック内・インデント 4 以上は見出しではない。
     assert!(!has_heading(doc, "例の見出し"));
     assert!(!has_heading(doc, "インデント付き"));
     assert!(has_heading(doc, "### 詳細"));
-    // 部分一致や見出しでない行は不可。
     assert!(!has_heading(doc, "使い"));
     assert!(!has_heading("概要だけの行\n", "概要"));
     assert!(!has_heading("#概要\n", "概要"));
@@ -819,7 +770,6 @@ fn heading_check_ignores_leading_bom() {
 #[test]
 fn limits_count_characters_bytes_and_headings() {
     let root = runtime_dir("limits");
-    // 5 文字・15 バイト。
     write(&root, "docs/ARCHITECTURE.md", "あいうえお");
     let files = vec!["docs/ARCHITECTURE.md".to_string()];
     let make = |limits: &str| resolve(&format!("{ARCH}{limits}"), "\"architecture\"");
@@ -832,16 +782,13 @@ fn limits_count_characters_bytes_and_headings() {
         e.contains("15 バイト") && e.contains("上限 14 バイト"),
         "{e}"
     );
-    // 両方指定なら両方適用する（文字数は通ってもバイト数で落ちる）。
     assert!(limit_error(&root, &make("max_chars = 100\nmax_bytes = 14\n"), &files).is_some());
-    // 必須見出し。
     write(&root, "docs/ARCHITECTURE.md", "# 概要\n本文\n");
     let headings = make("required_headings = [\"## 責務\", \"概要\"]\n");
     let e = limit_error(&root, &headings, &files).unwrap();
     assert!(e.contains("「## 責務」") && !e.contains("「概要」"), "{e}");
     write(&root, "docs/ARCHITECTURE.md", "# 概要\n## 責務\n");
     assert_eq!(limit_error(&root, &headings, &files), None);
-    // 存在しない・種類の無いパス・上限の無い種類は検査しない。
     assert_eq!(
         limit_error(&root, &headings, &["docs/missing.md".to_string()]),
         None
@@ -851,11 +798,9 @@ fn limits_count_characters_bytes_and_headings() {
         None
     );
     assert_eq!(limit_error(&root, &make(""), &files), None);
-    // 文字数が要るのに UTF-8 でない場合は検査できないので違反（fail-closed）。
     fs::write(root.join("docs/ARCHITECTURE.md"), [0xff, 0xfe, 0x41]).unwrap();
     let e = limit_error(&root, &make("max_chars = 100\n"), &files).unwrap();
     assert!(e.contains("UTF-8"), "{e}");
-    // バイト数だけなら中身を解釈しない。
     assert_eq!(limit_error(&root, &make("max_bytes = 100\n"), &files), None);
 }
 
@@ -902,7 +847,6 @@ fn templates_are_loaded_with_normalization_and_a_hash_of_the_raw_bytes() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    // builtin / none は実体を読まない（builtin の実体は CHANGELOG の種類だけにあり、カスタム種類では空扱い）。
     for spec in ["builtin", "none"] {
         let kinds = resolve(
             &format!("{ARCH}template = \"{spec}\"\n"),
@@ -919,14 +863,11 @@ fn template_runtime_checks_hold_the_run() {
     let err = |kinds: &[ResolvedKind], settings: &Path, repo: &Path| {
         load_templates(kinds, settings, repo).unwrap_err()
     };
-    // ファイルが無い。
     assert!(err(&kinds, &settings, &repo).contains("ファイルがありません"));
-    // 16 KiB ちょうどは可、1 バイト超えると不可。
     fs::write(&path, "a".repeat(16 * 1024)).unwrap();
     assert!(load_templates(&kinds, &settings, &repo).is_ok());
     fs::write(&path, "a".repeat(16 * 1024 + 1)).unwrap();
     assert!(err(&kinds, &settings, &repo).contains("16 KiB"));
-    // 区切り `<<<`・制御文字・UTF-8 でない・ディレクトリ。
     fs::write(&path, "x <<< y").unwrap();
     assert!(err(&kinds, &settings, &repo).contains("<<<"));
     fs::write(&path, "x\u{1b}[31m").unwrap();
@@ -936,14 +877,12 @@ fn template_runtime_checks_hold_the_run() {
     fs::remove_file(&path).unwrap();
     fs::create_dir_all(&path).unwrap();
     assert!(err(&kinds, &settings, &repo).contains("通常のファイル"));
-    // メッセージは種類とテンプレートを示し、worker を起動しない旨（見送り）を伝える。
     let message = err(&kinds, &settings, &repo);
     assert!(message.contains("architecture") && message.contains("見送りました"));
 }
 
 #[test]
 fn template_inside_the_processed_repository_is_rejected() {
-    // 設定フォルダーが処理中のリポジトリの中にある（＝リポジトリ内のファイルをテンプレートにできてしまう）形は不可。
     let dir = runtime_dir("tpl-inside");
     let settings = dir.join("repo").join("cfg");
     fs::create_dir_all(settings.join("templates")).unwrap();
@@ -989,7 +928,6 @@ fn template_links_and_escapes_are_rejected() {
     let (_dir, settings, repo, kinds) = template_setup("link");
     let outside = settings.parent().unwrap().join("outside.md");
     fs::write(&outside, "# outside").unwrap();
-    // 権限が無い環境ではシンボリックリンクを作れないので、その場合は確認を省く（他の検査は別テストで行う）。
     #[cfg(windows)]
     let linked = std::os::windows::fs::symlink_file(&outside, settings.join("templates/arch.md"));
     #[cfg(not(windows))]
@@ -1001,8 +939,6 @@ fn template_links_and_escapes_are_rejected() {
     let e = load_templates(&kinds, &settings, &repo).unwrap_err();
     assert!(e.contains("リンク"), "{e}");
 }
-
-// ---- プロンプトの断片 ------------------------------------------------------
 
 /// `.gitignore` 付きの使い捨てリポジトリ（ignore 判定の文面を再現するため `git init` する）。
 fn git_repo(name: &str) -> Scratch {
@@ -1043,26 +979,21 @@ fn custom_and_changelog_fragments_appear_only_when_active() {
         "{text}"
     );
     assert!(text.contains("Guidance for architecture: システム構成を書く."));
-    // CHANGELOG は欠落（既定で新規作成可）なので作成指示になる。
     assert!(
         text.contains("The CHANGELOG targets (`CHANGELOG.md`)"),
         "{text}"
     );
     assert!(text.contains("in CHANGELOG.md, record user-visible changes"));
-    // ignore 判定は存在する対象について出る。共有対象の名前一覧にも入る。
     assert!(text.contains("Effective ignore status of `docs/ARCHITECTURE.md`:"));
     assert!(text.contains(
         "Regular README.md, CHANGELOG.md, architecture (docs/ARCHITECTURE.md) files are meant to be shared."
     ));
-    // AGENTS・DESIGN は出ない。
     assert!(
         !text.contains("AGENTS") && !text.contains("DESIGN"),
         "{text}"
     );
-    // 既定の構成（設定の追加指示なし）では利用者設定の枠は無い。
     assert!(!text.contains("from user settings"));
 
-    // 対象が無く create_if_missing=false の種類は、どこにも現れない。
     fs::remove_file(root.join("docs/ARCHITECTURE.md")).unwrap();
     let scope = Scope {
         readme: vec![root.join("README.md")],
@@ -1097,7 +1028,6 @@ fn settings_frame_carries_limits_language_headings_template_and_instructions() {
         body: "# 概要\n\n## 責務\n".into(),
     };
     let text = prompt(&root, &scope, &kinds, std::slice::from_ref(&template));
-    // 枠の注記は定められた文面どおり。枠は末尾の側に 1 つだけ。
     assert_eq!(
         text.matches("【Additional instructions from user settings】")
             .count(),
@@ -1122,15 +1052,12 @@ fn settings_frame_carries_limits_language_headings_template_and_instructions() {
     assert!(frame.contains("follow the template's structure when creating a new document; for an existing document, prefer its existing structure"));
     assert!(frame.contains("<<<TEMPLATE>>>\n# 概要\n\n## 責務\n<<<END OF TEMPLATE>>>"));
     assert!(frame.contains("Additional instructions:\n  表は使わない"));
-    // 枠の外（本体）には、利用者設定の追加指示・テンプレート本文は出ない。
     let body = &text[..text
         .find("【Additional instructions from user settings】")
         .unwrap()];
     assert!(!body.contains("表は使わない") && !body.contains("<<<"));
-    // テンプレートを渡さなければ本文は入らない（呼び出し側が検査済みのものだけを渡す）。
     let without = prompt(&root, &scope, &kinds, &[]);
     assert!(!without.contains("<<<TEMPLATE>>>"));
-    // settings_frame 単体: 何も設定が無ければ空。
     let plain = resolve(ARCH, "\"architecture\"");
     let scope = Scope {
         other: other_scope(&root, &plain),
@@ -1157,7 +1084,6 @@ fn readme_only_prompt_has_no_other_kind_vocabulary() {
 
 #[test]
 fn reserved_kind_id_new_is_rejected_everywhere() {
-    // 管理画面の `/kinds/new`（新規作成画面）と衝突するので、id `new` の種類は作れない。
     assert!(!is_valid_kind_id("new"));
     assert!(RESERVED_KIND_IDS.contains(&"new"));
     let text = "[kinds.new]\nguidance = \"g\"\npaths = [\"docs/a.md\"]\n";
@@ -1166,16 +1092,10 @@ fn reserved_kind_id_new_is_rejected_everywhere() {
         reason.contains("kinds.new") && reason.contains("予約語"),
         "{reason}"
     );
-    // 対象の文書（documents）にも書けない。
     assert!(invalid("[defaults]\ndocuments = [\"new\"]\n").contains("new"));
-    // 似た名前は使える。
     ok("[kinds.news]\nguidance = \"g\"\npaths = [\"docs/a.md\"]\n");
     ok("[kinds.new-arch]\nguidance = \"g\"\npaths = [\"docs/a.md\"]\n");
 }
-
-// ---------------------------------------------------------------------------
-// 分割先（split_dir）・構造化した違反・再実行用のプロンプト
-// ---------------------------------------------------------------------------
 
 #[test]
 fn split_dir_defaults_to_docs_id_only_for_kinds_with_a_limit() {
@@ -1194,16 +1114,13 @@ fn split_dir_defaults_to_docs_id_only_for_kinds_with_a_limit() {
     };
     assert_eq!(dir("readme").as_deref(), Some("docs/readme"));
     assert_eq!(dir("agents").as_deref(), Some("docs/agents"));
-    // 上限の無い種類・CHANGELOG は分割しない。
     assert_eq!(dir("design"), None);
     assert_eq!(dir("changelog"), None);
-    // 明示した値が優先される。
     let config = ok(
         "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\nsplit_dir = \"guide/parts\"\n",
     );
     let kinds = kinds::resolve_kinds(&config, &config.defaults.documents);
     assert_eq!(kinds[0].split_dir.as_deref(), Some("guide/parts"));
-    // 上限が無ければ明示しても分割しない。
     let config = ok(
         "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nsplit_dir = \"guide\"\n",
     );
@@ -1233,19 +1150,15 @@ fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
         "a/b/c/d",
         "docs/con",
         "README.md",
-        // 他の種類の対象パス（docs/ARCHITECTURE.md）を含む・同じ
         "docs",
         "docs/ARCHITECTURE.md",
     ] {
         invalid(&base(bad));
     }
-    // CHANGELOG には指定できない。
     invalid("schema = 2\n[kinds.changelog]\nsplit_dir = \"docs/changelog\"\n");
-    // 他の種類の明示した分割先と重なる。
     invalid(
         "schema = 2\n[kinds.readme]\nsplit_dir = \"docs/x\"\n[kinds.design]\nsplit_dir = \"docs/x/y\"\n",
     );
-    // 機密パターンに一致する分割先。理由は機密パターンのもの（組み込みの対象名とは区別する）。
     let reason = invalid("schema = 2\n[kinds.readme]\nsplit_dir = \"secrets\"\n");
     assert!(
         reason.contains(scriptura::locale::tr("kinds.path_why_sensitive")),
@@ -1256,7 +1169,6 @@ fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
         reason.contains(scriptura::locale::tr("kinds.path_why_builtin")),
         "{reason}"
     );
-    // 長さの上限は 100 文字で、理由もその数を示す（対象パスの 200 ではない）。
     ok(&base(&format!("docs/{}", "a".repeat(95))));
     let reason = invalid(&base(&format!("docs/{}", "a".repeat(150))));
     assert!(
@@ -1267,7 +1179,6 @@ fn split_dir_validation_rejects_unsafe_overlapping_and_changelog_values() {
         !reason.contains(scriptura::locale::tr("kinds.path_why_length")),
         "{reason}"
     );
-    // 既定の分割先が他の種類の対象と重なるときは、拒否せず分割しない側に倒す。
     let config = ok(
         "schema = 2\n[defaults]\ndocuments = [\"README.md\"]\n[kinds.readme]\nallow_split = true\nmax_chars = 3000\n[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
     );
@@ -1327,23 +1238,20 @@ fn split_candidates_come_only_from_tracked_files() {
         readme: vec![root.join("README.md")],
         ..Scope::default()
     };
-    // 追跡されている直下の *.md だけ（見出し由来の名前・未追跡・md 以外は入らない）。
     assert_eq!(
-        kinds::split_candidates(&root, &scope, &kinds[0]),
+        kinds::split_candidates(&root, &kinds[0]),
         vec!["docs/readme/existing.md"]
     );
-    // 許可パスにも入る（分割先が無い種類は入らない）。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
     assert_eq!(plan, ["README.md", "docs/readme/existing.md"]);
     let none = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
-    assert!(kinds::split_candidates(&root, &scope, &none[0]).is_empty());
-    // 1 種類 20 件まで。
+    assert!(kinds::split_candidates(&root, &none[0]).is_empty());
     for i in 1..=25 {
         write(&root, &format!("docs/readme/topic-{i:02}.md"), "x");
     }
     git_ok(&root, &["add", "-A"]);
     assert_eq!(
-        kinds::split_candidates(&root, &scope, &kinds[0]).len(),
+        kinds::split_candidates(&root, &kinds[0]).len(),
         kinds::MAX_SPLIT_FILES
     );
 }
@@ -1357,10 +1265,8 @@ fn split_grant_allows_new_files_only_when_every_markdown_there_is_editable() {
         "\"README.md\"",
     );
     let grant = |allowed: &[String]| kinds::split_grant(&root, &kinds[0], allowed).unwrap();
-    // 分割先を持たない種類には記録が無い。
     let none = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
     assert_eq!(kinds::split_grant(&root, &none[0], &[]), None);
-    // 分割先がまだ無ければ許可する。
     commit_all(&root);
     let got = grant(&[]);
     assert_eq!(
@@ -1368,7 +1274,6 @@ fn split_grant_allows_new_files_only_when_every_markdown_there_is_editable() {
         ("docs/readme", 0, true)
     );
     assert_eq!(got.remaining(&[]), kinds::MAX_SPLIT_FILES);
-    // 追跡済みで未変更の .md が許可一覧にあれば許可する。.md 以外は妨げにしない。
     write(&root, "docs/readme/Usage.md", "x");
     write(&root, "docs/readme/sub/inner.txt", "x");
     commit_all(&root);
@@ -1378,12 +1283,10 @@ fn split_grant_allows_new_files_only_when_every_markdown_there_is_editable() {
     assert!(got.granted);
     assert_eq!(got.existing, ["memo.txt", "sub", "usage.md"]);
     assert_eq!(got.remaining(&allowed), kinds::MAX_SPLIT_FILES - 1);
-    // 許可一覧に無い .md（未追跡）があれば許可しない。
     write(&root, "docs/readme/draft.MD", "x");
     let got = grant(&allowed);
     assert!(!got.granted);
     assert_eq!(got.remaining(&allowed), 0);
-    // 追跡済みで未変更の非 ASCII 名は status には出ないが、許可一覧に入らないので許可しない。
     fs::rename(
         root.join("docs/readme/draft.MD"),
         root.join("docs/readme/日本語.md"),
@@ -1452,7 +1355,6 @@ fn new_split_entries_accepts_descriptive_names_and_rejects_everything_else() {
     rejected.push("folder");
     assert_eq!(got.accepted, sorted(&good));
     assert_eq!(got.rejected, sorted(&rejected));
-    // 受理済み（許可一覧に入ったもの）は次の起動では新規として数えない。
     let mut allowed = allowed;
     allowed.extend(got.accepted.clone());
     let again = kinds::new_split_entries(&root, std::slice::from_ref(&grant), &allowed);
@@ -1480,7 +1382,6 @@ fn new_split_entries_counts_files_and_respects_ungranted_directories() {
     let entries = |grant: &kinds::SplitGrant, allowed: &[String]| {
         kinds::new_split_entries(&root, std::slice::from_ref(grant), allowed)
     };
-    // 残り 1 件: 名前順で先の 1 件だけを受理する。
     write(&root, "docs/readme/bravo.md", "x");
     write(&root, "docs/readme/alpha.md", "x");
     let got = entries(&grant, &allowed);
@@ -1490,13 +1391,11 @@ fn new_split_entries_counts_files_and_respects_ungranted_directories() {
     let got = entries(&grant, &allowed);
     assert!(got.accepted.is_empty());
     assert_eq!(got.rejected, ["docs/readme/bravo.md"]);
-    // 許可していない分割先は、新しい .md だけを拒否する。
     grant.granted = false;
     write(&root, "docs/readme/note.txt", "x");
     let got = entries(&grant, &allowed);
     assert!(got.accepted.is_empty());
     assert_eq!(got.rejected, ["docs/readme/bravo.md"]);
-    // 分割先が無ければ何も無い。許可した分割先がファイルに置き換わったら分割先を拒否する。
     grant.dir = "docs/absent".into();
     grant.existing.clear();
     grant.granted = true;
@@ -1523,12 +1422,10 @@ fn files_in_the_split_dir_share_the_limits_but_not_the_required_headings() {
         kind_of_path(&kinds, "docs/readme/part.md").map(|k| k.id().to_string()),
         Some("readme".to_string())
     );
-    // 入れ子のディレクトリ・md 以外は分割先の文書ではない。
     assert!(kind_of_path(&kinds, "docs/readme/sub/part.md").is_none());
     assert!(kind_of_path(&kinds, "docs/readme/part.txt").is_none());
     let files = vec!["README.md".to_string(), "docs/readme/part.md".to_string()];
     let found = kinds::check_documents(&root, &kinds, &files);
-    // 本文は文字数も見出しも検査し、分割先のファイルは文字数だけ（見出しは本文だけ）。
     assert!(found.iter().all(|v| v.is_soft()));
     let paths: Vec<_> = found
         .iter()
@@ -1546,7 +1443,6 @@ fn files_in_the_split_dir_share_the_limits_but_not_the_required_headings() {
         ],
         "{paths:?}"
     );
-    // 検査不能（UTF-8 でない）はソフトではない（再実行しても直らない）。
     fs::write(root.join("docs/readme/part.md"), [0xff, 0xfe]).unwrap();
     let found = kinds::check_documents(&root, &kinds, &files);
     assert!(found.iter().any(|v| !v.is_soft()));
@@ -1589,11 +1485,9 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
             })
             .collect()
     };
-    // 大文字小文字を区別せずに案内を認め、案内の無い既存ファイルだけを返す（存在しないファイルは対象外）。
     let found = kinds::check_documents(&root, &kinds, &files);
     assert!(found.iter().all(|v| v.is_soft()));
     assert_eq!(missing(found), ["README.md:docs/readme/beta.md"]);
-    // 親文書のフォルダーからの相対パスで書く（入れ子の親文書）。別のフォルダーの同名の末尾には一致しない。
     write(
         &root,
         "docs/DESIGN.md",
@@ -1609,8 +1503,6 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
     assert_eq!(missing(found), ["docs/DESIGN.md:docs/design/beta.md"]);
     write(&root, "docs/DESIGN.md", "see design/beta.md\n");
     assert!(missing(kinds::check_documents(&root, &nested, &design_files)).is_empty());
-    // AGENTS: ルートの AGENTS.override.md（許可パスに無い）の案内を認め、入れ子の AGENTS.md からは
-    // `../` 付きの案内でも認める。どこにも無いものは、許可パスの中で最も浅い親文書へ向ける。
     write(&root, "AGENTS.override.md", "- docs/agents/a.md\n");
     write(&root, "AGENTS.md", "# 全体\n");
     write(&root, "sub/AGENTS.md", "- [b](../docs/agents/b.md)\n");
@@ -1629,21 +1521,17 @@ fn every_split_dir_file_must_be_linked_from_the_parent_document() {
     .to_vec();
     let found = kinds::check_documents(&root, &agents, &agents_files);
     assert_eq!(missing(found.clone()), ["sub/AGENTS.md:docs/agents/c.md"]);
-    // 追い修正の文は、宛先（入れ子の AGENTS.md）からの相対パスを示す。リポジトリ基準の例は出さない。
     let prompt = kinds::fixup_prompt(&agents, &found, &agents_files, &[]);
     assert!(
         prompt.contains("`../docs/agents/c.md`")
             && prompt.contains("Before changing X, read ../docs/agents/c.md"),
         "{prompt}"
     );
-    // 許可パスに親文書が 1 つも無ければ直せないので検査しない。
     assert!(missing(kinds::check_documents(&root, &agents, &agents_files[1..])).is_empty());
-    // 検査対象に親文書が無い、または分割先を持たない種類は何も検査しない。
     let only_children = vec!["docs/readme/beta.md".to_string()];
     assert!(missing(kinds::check_documents(&root, &kinds, &only_children)).is_empty());
     let unlimited = resolve("", "\"README.md\"");
     assert!(missing(kinds::check_documents(&root, &unlimited, &files)).is_empty());
-    // worker 向けの再実行文は、案内の欠けたファイルを名指しする。
     let prompt = kinds::fixup_prompt(
         &kinds,
         &[kinds::Violation::MissingSplitLink {
@@ -1668,13 +1556,11 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
         "\"README.md\"",
     );
     let stage = |k: &ResolvedKind, c, b| kinds::size_stage(k, c, b);
-    // ちょうど 80% は含まない。
     assert_eq!(stage(&chars[0], 80, 9999), Within);
     assert_eq!(stage(&chars[0], 81, 0), OverHint);
     assert_eq!(stage(&chars[0], 99, 0), OverHint);
     assert_eq!(stage(&chars[0], 100, 0), AtLimit);
     assert_eq!(stage(&chars[0], 101, 0), OverLimit);
-    // バイト数の上限は別に効く（どちらか一方でも該当）。割り切れない上限（80% = 80.8）は小数まで厳密に比べる。
     let both = resolve(
         "[kinds.agents]\nmax_chars = 1000\nmax_bytes = 101\n",
         "\"AGENTS.md\"",
@@ -1685,17 +1571,14 @@ fn size_stage_flips_strictly_above_80_percent_then_at_and_above_the_limit_for_ei
     assert_eq!(stage(&both[0], 800, 10), Within);
     assert_eq!(stage(&both[0], 10, 101), AtLimit);
     assert_eq!(stage(&both[0], 10, 102), OverLimit);
-    // 大きな上限でも、u64 であふれる掛け算（n * 5）をしない。
     let huge = resolve(
         "[kinds.readme]\nallow_split = true\nmax_chars = 9000000000000000000\n",
         "\"README.md\"",
     );
     assert_eq!(stage(&huge[0], 7_200_000_000_000_000_000, 0), Within);
     assert_eq!(stage(&huge[0], 7_200_000_000_000_000_001, 0), OverHint);
-    // 上限の無い種類は常に範囲内。
     let none = resolve("", "\"README.md\"");
     assert_eq!(stage(&none[0], 1_000_000, 1_000_000), Within);
-    // 割合は種類ごとに選べる（省略は 80。ちょうどは含まない。0 は早めの段階を出さない）。
     assert_eq!(chars[0].split_hint_percent, 80);
     for (percent, within, over) in [(50, 50, 51), (60, 60, 61), (70, 70, 71), (90, 90, 91)] {
         let k = resolve(
@@ -1738,7 +1621,6 @@ fn the_settings_frame_suggests_an_early_split_only_between_80_percent_and_the_li
     assert!(!early(80));
     assert!(early(81));
     assert!(early(99));
-    // ちょうど上限・上限超過は既存の分割指示（Splitting 行）だけで、早めの分割の文は出ない。
     assert!(!early(100));
     assert!(!early(101));
     let frame = frame_of(100);
@@ -1747,7 +1629,6 @@ fn the_settings_frame_suggests_an_early_split_only_between_80_percent_and_the_li
         "{frame}"
     );
     assert!(!frame.contains("Early split"), "{frame}");
-    // 分割先へ何も置けない状態（追跡済みの .md が無く、未追跡の .md が新規作成を止める）では出さない。
     write(&root, "README.md", &"a".repeat(90));
     write(&root, "docs/readme/draft.md", "x");
     let frame = settings_frame(&root, &scope, &active, &[]);
@@ -1756,11 +1637,9 @@ fn the_settings_frame_suggests_an_early_split_only_between_80_percent_and_the_li
         "{frame}"
     );
     assert!(!frame.contains("Early split"), "{frame}");
-    // 分割先を持たない種類（上限の無い種類）には、枠ごと出ない。
     let none = resolve("", "\"README.md\"");
     let active: Vec<&ResolvedKind> = none.iter().collect();
     assert!(!settings_frame(&root, &scope, &active, &[]).contains("Early split"));
-    // 割合を選んだ種類は、その割合を文に出す。0 は提案しない。
     let root = split_repo("early-split-percent");
     let scope = Scope {
         readme: vec![root.join("README.md")],
@@ -1819,7 +1698,6 @@ fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
         },
     ];
     let allowed = vec!["README.md".to_string(), "docs/readme/a.md".to_string()];
-    // 許可が残っている分割先は件数と命名の規則を、残りの無い分割先は作らないことを示す。
     let split = vec![
         ("docs/readme".to_string(), 3),
         ("docs/design".to_string(), 0),
@@ -1845,7 +1723,6 @@ fn fixup_prompt_names_each_violation_with_numbers_and_the_editable_paths() {
     ] {
         assert!(prompt.contains(needle), "{needle}\n{prompt}");
     }
-    // CHANGELOG の違反にはリリース済みの節を変えない注記が付く。
     let kinds = resolve("[kinds.changelog]\nmax_chars = 100\n", "\"CHANGELOG.md\"");
     let prompt = kinds::fixup_prompt(
         &kinds,
@@ -1868,10 +1745,8 @@ fn fixup_budget_shares_the_worker_timeout() {
     let secs = Duration::from_secs;
     assert_eq!(kinds::fixup_budget(1200, secs(0)), Some(secs(1200)));
     assert_eq!(kinds::fixup_budget(1200, secs(600)), Some(secs(600)));
-    // 残りが 120 秒未満なら再実行しない（ちょうど 120 秒は行う）。
     assert_eq!(kinds::fixup_budget(1200, secs(1080)), Some(secs(120)));
     assert_eq!(kinds::fixup_budget(1200, secs(1081)), None);
-    // 期限を過ぎていても panic しない。
     assert_eq!(kinds::fixup_budget(100, secs(500)), None);
 }
 
@@ -1897,7 +1772,6 @@ fn split_dirs_prefer_the_case_in_the_index() {
     let root = split_repo("case-index");
     write(&root, "docs/guide.md", "x");
     commit_all(&root);
-    // FS 上だけ `docs` → `Docs` に変える（git mv しない）。
     fs::rename(root.join("docs"), root.join("docs-tmp")).unwrap();
     fs::rename(root.join("docs-tmp"), root.join("Docs")).unwrap();
     let mut kinds = resolve("[kinds.agents]\nmax_chars = 100\n", "\"AGENTS.md\"");
@@ -1908,8 +1782,6 @@ fn split_dirs_prefer_the_case_in_the_index() {
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn split_dirs_follow_the_case_of_an_existing_folder() {
-    // 大文字小文字を区別しない FS では、既存の `Docs/` に `docs/agents` で書くと git が `Docs/agents` として
-    // 登録し、`--literal-pathspecs` の commit が一致せず失敗する。分割先・統合元は実在の名前へそろえる。
     let root = split_repo("case");
     write(&root, "Docs/guide.md", "x");
     write(&root, "README.md", "# 題\n");
@@ -1923,12 +1795,9 @@ fn split_dirs_follow_the_case_of_an_existing_folder() {
     assert_eq!(agents.split_dir.as_deref(), Some("Docs/agents"));
     let readme = kinds.iter().find(|k| k.id() == "readme").unwrap();
     assert_eq!(readme.merge_dir.as_deref(), Some("Docs/readme"));
-    // 実在の名前とすでに一致していれば変えない。
     assert!(!kinds::align_dir_cases(&root, &mut kinds));
-    // 下の階層も実在の名前へそろえる。
     write(&root, "Docs/Agents/a.md", "x");
     assert_eq!(kinds::align_dir_case(&root, "docs/agents"), "Docs/Agents");
-    // 実在しない部分はそのまま残す。
     assert_eq!(kinds::align_dir_case(&root, "other/x"), "other/x");
 }
 
@@ -1942,14 +1811,12 @@ fn custom_paths_follow_the_case_in_the_index() {
     write(&root, "Docs/Old.md", "x");
     commit_all(&root);
     fs::remove_file(root.join("Docs/Old.md")).unwrap();
-    // FS 上だけ `Docs` → `docs` に変える（git mv しない）。
     fs::rename(root.join("Docs"), root.join("docs-tmp")).unwrap();
     fs::rename(root.join("docs-tmp"), root.join("docs")).unwrap();
     let mut kinds = resolve(
         "[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/ARCHITECTURE.md\", \"docs/old.md\", \"docs/guide.md\"]\n",
         "\"architecture\"",
     );
-    // 整列の前でも、既存の文書は index の綴りで対象になる。
     assert_eq!(
         rel(&root, &other_scope(&root, &kinds)[&kinds[0].document]),
         ["Docs/Guide.md"]
@@ -1964,8 +1831,6 @@ fn custom_paths_follow_the_case_in_the_index() {
 
 #[test]
 fn document_paths_follow_the_case_of_the_existing_file() {
-    // 既定の名前（README.md）で実在の `Readme.md` を見つけたら、git の操作を実在の名前で行う
-    // （`--literal-pathspecs` は大文字小文字を区別し、違う名前では stage も commit もできない）。
     let root = split_repo("doc-case");
     write(&root, "Readme.md", "# 題\n");
     write(&root, "Docs/Guide.md", "x");
@@ -1975,13 +1840,11 @@ fn document_paths_follow_the_case_of_the_existing_file() {
         kinds::align_path_case(&root, "docs/guide.md"),
         "Docs/Guide.md"
     );
-    // ファイルは分割先（フォルダーだけ）の対象にしない。
     assert_eq!(kinds::align_dir_case(&root, "readme.md"), "readme.md");
     assert_eq!(
         kinds::actual_file_path(&root.join("README.md")),
         root.join("Readme.md")
     );
-    // 実在しない名前はそのまま。
     assert_eq!(
         kinds::actual_file_path(&root.join("DESIGN.md")),
         root.join("DESIGN.md")
@@ -2035,25 +1898,20 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
     ] {
         assert!(frame.contains(needle), "{needle}\n{frame}");
     }
-    // 固定の候補は出さない。
-    // 既存の分割先が無いときは、分割先を読む指示を出さない。
     assert!(!frame.contains("as part of the document"), "{frame}");
     for needle in ["section-01.md", "testing.md", "usage-notes.md"] {
         assert!(!frame.contains(needle), "{needle}\n{frame}");
     }
-    // 追跡済みの分割先は編集できる一覧に出て、その分だけ新規の件数が減る。
     write(&root, "docs/readme/usage.md", "x");
     commit_all(&root);
     let frame = settings_frame(&root, &scope, &active, &[]);
     for needle in [
         "Existing files there that you may edit: docs/readme/usage.md.",
         "create at most 19 new files directly under `docs/readme/`",
-        // 既存の分割先は上限に関係なく親文書の一部として読み、古い記述を直させる。
         "Treat these existing files as part of the document: read the ones related to this push, fix outdated statements in them, and apply the same writing guidance to them.",
     ] {
         assert!(frame.contains(needle), "{needle}\n{frame}");
     }
-    // 新規作成を許せない状態（未追跡の .md がある）では作らせない。
     write(&root, "docs/readme/draft.md", "x");
     let frame = settings_frame(&root, &scope, &active, &[]);
     assert!(
@@ -2061,15 +1919,10 @@ fn settings_frame_demands_the_limit_and_lists_the_split_files() {
         "{frame}"
     );
     assert!(!frame.contains("new files directly under"), "{frame}");
-    // 上限の無い構成は枠ごと出ない（従来 3 種の既定構成のプロンプトを変えない）。
     let kinds = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
     let active: Vec<&ResolvedKind> = kinds.iter().collect();
     assert_eq!(settings_frame(&root, &scope, &active, &[]), "");
 }
-
-// ---------------------------------------------------------------------------
-// 分割の許可（allow_split）・統合元（merge_dir）
-// ---------------------------------------------------------------------------
 
 #[test]
 fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
@@ -2081,7 +1934,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         (k.allow_split, k.split_dir, k.merge_dir)
     };
     let s = |v: &str| Some(v.to_string());
-    // README は既定で分割せず、上限の有無に関係なく docs/readme を統合元にする。
     assert_eq!(
         pick("[kinds.readme]\nmax_chars = 3000\n", "readme"),
         (false, None, s("docs/readme"))
@@ -2091,7 +1943,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         kinds::builtin_kind(&Document::Readme).unwrap().merge_dir,
         s("docs/readme")
     );
-    // 許可すれば従来どおり分割先を持ち、統合元は持たない。
     assert_eq!(
         pick(
             "[kinds.readme]\nallow_split = true\nmax_chars = 3000\n",
@@ -2099,7 +1950,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         ),
         (true, s("docs/readme"), None)
     );
-    // 明示の分割先 + 許可しない: 明示のディレクトリが統合元になる（設定として有効）。
     assert_eq!(
         pick(
             "[kinds.readme]\nallow_split = false\nmax_chars = 3000\nsplit_dir = \"guide/parts\"\n",
@@ -2107,7 +1957,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         ),
         (false, None, s("guide/parts"))
     );
-    // DESIGN の既定は変わらない。許可しなければ統合元を持つ。
     assert_eq!(
         pick("[kinds.design]\nmax_chars = 3000\n", "design"),
         (true, s("docs/design"), None)
@@ -2117,7 +1966,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         pick("[kinds.design]\nallow_split = false\n", "design"),
         (false, None, s("docs/design"))
     );
-    // CHANGELOG は分割も統合もしない。allow_split は値に関係なく書けない。
     assert_eq!(pick("", "changelog"), (false, None, None));
     for v in ["true", "false"] {
         let r = invalid(&format!(
@@ -2125,7 +1973,6 @@ fn allow_split_decides_between_the_split_dir_and_the_merge_dir() {
         ));
         assert!(r.contains("kinds.changelog.allow_split"), "{r}");
     }
-    // 既定の統合元が他の種類の対象・機密パターンと重なるときは持たない。
     let k = resolve(
         "[kinds.other]\nguidance = \"x\"\npaths = [\"docs/readme/a.md\"]\n",
         "\"README.md\"",
@@ -2146,7 +1993,6 @@ fn merging_kinds_offer_their_old_split_files_and_explain_the_merge() {
     write(&root, "README.md", readme);
     write(&root, "docs/readme/usage.md", "使い方\n");
     commit_all(&root);
-    // README が上限の 80% を超えていても、分割の行は出さない。
     let max = readme.chars().count() + 2;
     let kinds = resolve(
         &format!("[kinds.readme]\nmax_chars = {max}\n"),
@@ -2157,10 +2003,9 @@ fn merging_kinds_offer_their_old_split_files_and_explain_the_merge() {
         ..Scope::default()
     };
     assert_eq!(
-        kinds::split_candidates(&root, &scope, &kinds[0]),
+        kinds::split_candidates(&root, &kinds[0]),
         ["docs/readme/usage.md"]
     );
-    // 統合元は編集できるが、新規作成の許可は出ず、種類の文書としては扱わない（上限検査も受けない）。
     let plan = rel(&root, &plan_documents(&root, &scope, &kinds, &[]));
     assert_eq!(plan, ["README.md", "docs/readme/usage.md"]);
     assert_eq!(kinds::split_grant(&root, &kinds[0], &plan), None);
@@ -2189,7 +2034,6 @@ fn merging_kinds_offer_their_old_split_files_and_explain_the_merge() {
     ] {
         assert!(!frame.contains(needle), "{needle}\n{frame}");
     }
-    // 上限が無くても統合の行は出る（上限の行・縮める注記は出ない）。
     let kinds = resolve("", "\"README.md\"");
     let active: Vec<&ResolvedKind> = kinds.iter().collect();
     let frame = settings_frame(&root, &scope, &active, &[]);
@@ -2234,7 +2078,6 @@ fn merged_files_must_be_emptied_and_their_links_removed() {
             })
             .collect()
     };
-    // 中身が残る統合元と、消えた統合元への案内（空白と BOM だけのファイルは中身が無い扱い）。
     let found = kinds::check_documents(&root, &kinds, &files);
     assert!(found.iter().all(|v| v.is_soft()));
     assert_eq!(
@@ -2255,7 +2098,6 @@ fn merged_files_must_be_emptied_and_their_links_removed() {
     ] {
         assert!(prompt.contains(needle), "{needle}\n{prompt}");
     }
-    // 空にしたのに案内が残っていれば案内の違反になり、案内を消せば違反は無い。
     write(&root, "docs/readme/usage.md", "");
     assert_eq!(
         got(&kinds::check_documents(&root, &kinds, &files)),
@@ -2266,7 +2108,6 @@ fn merged_files_must_be_emptied_and_their_links_removed() {
     );
     write(&root, "README.md", "# 題\n使い方\n");
     assert!(kinds::check_documents(&root, &kinds, &files).is_empty());
-    // 親文書が許可パスに無ければ直せないので出さない。分割を許した種類も対象外。
     write(&root, "docs/readme/usage.md", "使い方\n");
     assert!(kinds::check_documents(&root, &kinds, &files[1..]).is_empty());
     let split = resolve("[kinds.readme]\nallow_split = true\n", "\"README.md\"");
@@ -2287,9 +2128,8 @@ fn other_kinds_documents_under_a_merge_dir_are_not_merge_files() {
         readme: vec![root.join("README.md")],
         ..Scope::default()
     };
-    // 統合元の候補・`Merging` 行・検査のどれにも、別の種類の文書は入らない。
     assert_eq!(
-        kinds::split_candidates(&root, &scope, &kinds[0]),
+        kinds::split_candidates(&root, &kinds[0]),
         ["docs/readme/usage.md"]
     );
     let active: Vec<&ResolvedKind> = kinds.iter().collect();
@@ -2320,18 +2160,13 @@ fn other_kinds_documents_under_a_merge_dir_are_not_merge_files() {
         })
         .collect();
     assert_eq!(unmerged, ["docs/readme/usage.md"], "{found:?}");
-    // 分割を許さない AGENTS の統合元にある AGENTS.md も、統合元の子ではない。
     let agents = resolve("[kinds.agents]\nallow_split = false\n", "\"AGENTS.md\"");
     write(&root, "AGENTS.md", "# 規約\n");
     write(&root, "docs/agents/rules.md", "規則\n");
     write(&root, "docs/agents/AGENTS.md", "入れ子の AGENTS\n");
     commit_all(&root);
-    let scope = Scope {
-        agents: vec![root.join("AGENTS.md")],
-        ..Scope::default()
-    };
     assert_eq!(
-        kinds::split_candidates(&root, &scope, &agents[0]),
+        kinds::split_candidates(&root, &agents[0]),
         ["docs/agents/rules.md"]
     );
 }
@@ -2376,7 +2211,6 @@ fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() 
         .remove(0)
     };
     let k = readme("max_chars = 100\n");
-    // 基準 80: 50% ちょうどまで開き、1 つ超えると閉じる。天井は 70%。
     let room = kinds::merge_back_room(&k, 50, 9999).unwrap();
     assert_eq!(
         (room.percent, room.cap_percent, room.chars, room.bytes),
@@ -2384,7 +2218,6 @@ fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() 
     );
     assert_eq!(kinds::merge_back_room(&k, 51, 0), None);
     assert_eq!(kinds::merge_back_room(&k, 0, 0).unwrap().chars, Some(70));
-    // 設定のあるすべての上限が条件を満たすときだけ。一方が外れれば None。
     let both = readme("max_chars = 100\nmax_bytes = 200\n");
     let room = kinds::merge_back_room(&both, 50, 100).unwrap();
     assert_eq!(
@@ -2393,13 +2226,10 @@ fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() 
     );
     assert_eq!(kinds::merge_back_room(&both, 50, 101), None);
     assert_eq!(kinds::merge_back_room(&both, 51, 100), None);
-    // 上限が 1 つも無い種類は範囲外。
     assert_eq!(kinds::merge_back_room(&readme(""), 0, 0), None);
-    // 0（提案しない）は 80 で代用する。
     let off = readme("max_chars = 100\nsplit_hint_percent = 0\n");
     assert!(kinds::merge_back_room(&off, 50, 0).is_some());
     assert_eq!(kinds::merge_back_room(&off, 51, 0), None);
-    // 50 は 20% まで開いて 40% が天井、90 は 60% まで開いて 80% が天井。
     let low = readme("max_chars = 100\nsplit_hint_percent = 50\n");
     let room = kinds::merge_back_room(&low, 20, 0).unwrap();
     assert_eq!((room.cap_percent, room.chars), (40, Some(20)));
@@ -2408,10 +2238,8 @@ fn merge_back_room_opens_30_points_under_the_hint_and_caps_10_points_under_it() 
     let room = kinds::merge_back_room(&high, 60, 0).unwrap();
     assert_eq!((room.cap_percent, room.chars), (80, Some(20)));
     assert_eq!(kinds::merge_back_room(&high, 61, 0), None);
-    // 割り切れない上限は切り捨てた天井で数える（101 の 70% = 70.7 → 70）。
     let odd = readme("max_chars = 101\n");
     assert_eq!(kinds::merge_back_room(&odd, 40, 0).unwrap().chars, Some(30));
-    // u64 の最大でもあふれない。
     let mut huge = readme("max_chars = 100\n");
     huge.max_chars = Some(u64::MAX);
     let room = kinds::merge_back_room(&huge, 0, 0).unwrap();
@@ -2458,7 +2286,6 @@ fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_spl
             .find(|l| l.starts_with("- Merging back:"))
             .map(str::to_string)
     };
-    // 余裕がある（500 文字以下）。天井は 70% = 700 文字。a は余裕に収まり、b は収まらない。
     let parent = readme_of(&[a, b], 200);
     let used = parent.chars().count();
     let frame = merge_back_frame("mb-fits", "", &parent, &[(a, 300), (b, 700)]);
@@ -2485,7 +2312,6 @@ fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_spl
     }
     assert!(!merging.contains("b.md ("), "{merging}");
     assert!(!frame.contains("Early split"), "{frame}");
-    // どれも収まらなければ、その旨を書く。
     let frame = merge_back_frame("mb-nofit", "", &parent, &[(a, 600), (b, 700)]);
     assert!(
         line(&frame)
@@ -2493,12 +2319,9 @@ fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_spl
             .contains("No whole file fits; move back only short rules or key points."),
         "{frame}"
     );
-    // 開始の割合（500 文字）を超えると出ない。
     let big = readme_of(&[a], 600);
     assert!(line(&merge_back_frame("mb-big", "", &big, &[(a, 10)])).is_none());
-    // 分割ファイルが無ければ出ない。
     assert!(line(&merge_back_frame("mb-none", "", &parent, &[])).is_none());
-    // 上限の無い種類（分割先も無い）には出ない。
     let root = split_repo("mb-unlimited");
     write(&root, "README.md", &parent);
     write(&root, a, "x");
@@ -2510,7 +2333,6 @@ fn the_settings_frame_offers_merging_back_only_for_a_roomy_parent_that_links_spl
     };
     let active: Vec<&ResolvedKind> = kinds.iter().collect();
     assert!(line(&settings_frame(&root, &scope, &active, &[])).is_none());
-    // 早めの分割と同時には出ない（81% 以上は Early split だけ）。
     let early = readme_of(&[a], 850);
     let frame = merge_back_frame("mb-early", "", &early, &[(a, 10)]);
     assert!(frame.contains("Early split"), "{frame}");
@@ -2537,7 +2359,6 @@ fn merging_back_uses_the_agents_wording_and_never_targets_the_override_file() {
         .lines()
         .filter(|l| l.starts_with("- Merging back:"))
         .collect();
-    // 行は AGENTS.md の 1 つだけ（AGENTS.override.md は宛先にしない）。案内の無い y.md も最も浅い AGENTS.md へ。
     assert_eq!(lines.len(), 1, "{frame}");
     let line = lines[0];
     assert!(line.contains("AGENTS.md is at "), "{line}");
@@ -2590,8 +2411,6 @@ fn emptied_split_files_need_their_links_removed_instead_of_a_split_link() {
             })
             .collect()
     };
-    // 空の分割ファイルは案内を求められず、残った案内は消えた・空のものだけ指摘する。中身のある分割ファイルは
-    // 統合の対象ではない（寄せ戻しは任意）。
     let found = kinds::check_documents(&root, &kinds, &files);
     assert!(found.iter().all(|v| v.is_soft()));
     assert_eq!(
@@ -2601,10 +2420,8 @@ fn emptied_split_files_need_their_links_removed_instead_of_a_split_link() {
             "stale:README.md:docs/readme/gone.md"
         ]
     );
-    // 案内を消せば違反は無い。
     write(&root, "README.md", "# 題\n[あ](docs/readme/live.md)\n");
     assert!(kinds::check_documents(&root, &kinds, &files).is_empty());
-    // 予約名の空ファイルは対象外で、従来どおり案内を求める。
     write(&root, "docs/readme/AGENTS.md", "");
     let mut with_reserved = files.clone();
     with_reserved.push("docs/readme/AGENTS.md".into());
@@ -2613,7 +2430,6 @@ fn emptied_split_files_need_their_links_removed_instead_of_a_split_link() {
         .filter(|d| d.starts_with("missing:"))
         .collect();
     assert_eq!(missing, ["missing:docs/readme/AGENTS.md"]);
-    // 案内を直す追い修正の文は、消えたファイルの案内を消すよう伝える。
     let prompt = kinds::fixup_prompt(
         &kinds,
         &[kinds::Violation::StaleMergeLink {

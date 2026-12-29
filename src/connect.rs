@@ -1,18 +1,3 @@
-// Claude Code の settings.json へ Scriptura の hook を登録・解除する。
-//
-// 既定では登録内容を表示するだけで、--apply を付けたときだけ書き込む。
-// 登録するのは「git push の直後」（PostToolUse と、後段が失敗したときの PostToolUseFailure。Bash・PowerShell ツールで `push` を含むコマンドだけ）と
-// 「セッション開始時」（SessionStart。取りこぼしの回収）の hook。毎ターン発火する旧登録の Stop hook は
-// 新しく登録せず、`--apply` と Setup 版の登録が外して置き換える。コマンドは導入先の固定の実行ファイルを指す。
-// Scriptura 自身の hook だけを置き換え、ほかの設定は保つ。壊れた settings.json は書き換えずに止め、
-// 最初の変更前に元の内容を退避する。
-//
-// `--remove` は逆操作で、Scriptura 自身の項目だけを取り除く。プラグイン方式へ移ったあとに
-// 単独登録を片付ける用途（二重登録の解消）。
-//
-// Setup（Velopack）版の自動登録・解除（`register_for_setup` / `refresh_for_setup` / `unregister_for_setup`）も
-// ここに置く。scriptura プラグインが有効なら登録せず、二重実行を防ぐために settings.json の Scriptura 自身の hook を外す
-// （他ツールの hook は残す）。解除は完全パス一致の hook だけにする（呼び出し元は app_update::registration）。
 use crate::paths;
 use serde_json::{Value, json};
 use std::{
@@ -51,7 +36,6 @@ pub const PUSH_RULES: [(&str, &str); 2] = [
 ];
 /// セッション開始時の hook の matcher（`startup` と `resume`。`clear`・`compact` では回収しない）。
 pub const SESSION_START_MATCHER: &str = "startup|resume";
-// worker のタイムアウト（1200 秒）より長く取り、非同期で動かす。
 const TIMEOUT: u64 = 1800;
 
 /// Claude Code の settings.json の場所。doctor も二重登録の確認に使う。
@@ -105,7 +89,6 @@ fn hook_executable(hook: &Value) -> Option<&str> {
         return (is_hook && !command.is_empty()).then_some(command);
     }
     let executable = command.strip_suffix(" hook")?.trim();
-    // 旧 shell form は実行ファイルを二重引用符で囲んでいた。引用符なしの記述も許す。
     Some(
         executable
             .strip_prefix('"')
@@ -405,7 +388,6 @@ pub fn merge_setup_hooks(settings: &mut Value, executable: &Path) -> Result<bool
             lists.push((event, strip(entries, &is_own).0));
             continue;
         };
-        // 最初に Scriptura の hook を含んでいた項目より前は変わらないので、その位置へ新しい項目を差し込む。
         let first = entries
             .iter()
             .position(|e| e["hooks"].as_array().is_some_and(|l| l.iter().any(is_own)));
@@ -444,10 +426,6 @@ pub fn register_for_setup(path: &Path, executable: &Path) -> SetupRegistration {
     let original = settings.clone();
     let scan = scan_settings(&settings, Some(executable));
     if scan.plugin_enabled {
-        // プラグインの hook は `${CLAUDE_PLUGIN_ROOT}/bin/scriptura` を呼ぶプラグイン側の定義で、settings.json には
-        // 無い。settings.json にある Scriptura の hook（旧 Stop 登録・旧単独導入・Setup 版自身）は、プラグインと二重に
-        // 実行されるので外す。書き換えは他の登録と同じ（最初に退避・一時ファイルから rename）で、
-        // 1 つも外さなければ何も書かない。
         return match remove_hooks_with(&mut settings, Some(executable)) {
             Ok(0) => SetupRegistration::Plugin { removed: 0 },
             Ok(removed) => match write_settings(path, &original, &settings) {
@@ -556,12 +534,15 @@ fn write_migrated_settings(path: &Path, original: &Value, next: &Value) -> Optio
     }
     let backup = migration_backup_path(path)?;
     let mut source = fs::File::open(&target).ok()?;
-    let mut copy = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)
-        .ok()?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut copy = options.open(&backup).ok()?;
     std::io::copy(&mut source, &mut copy).ok()?;
+    #[cfg(unix)]
+    copy.set_permissions(source.metadata().ok()?.permissions())
+        .ok()?;
     crate::config::write_atomic(&target, &bytes).ok()?;
     Some(backup.file_name()?.to_string_lossy().into_owned())
 }
@@ -677,7 +658,6 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             "claude-code" if index == 0 => {}
             "--apply" => apply = true,
             "--remove" => remove = true,
-            // 出力は常に JSON。bin 側が失敗も JSON で返すための目印として受け付ける。
             "--json" => {}
             "--executable" => {
                 index += 1;
@@ -697,7 +677,6 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     }
     let path = settings_path();
     if remove {
-        // 解除は実行ファイルを必要としない（導入先が消えていても片付けられる）。
         if executable.is_some() {
             return Err(crate::t!("connect.usage").into());
         }
@@ -717,8 +696,6 @@ pub fn run(args: &[String]) -> Result<Value, String> {
         }
         return Ok(result);
     }
-    // Setup（Velopack）版から呼ばれたときは、既定の登録先を自分自身（current 配下・AppImage 本体）にする。
-    // それ以外は従来どおり単独導入の固定パス。
     let executable = executable
         .or_else(crate::app_update::setup_executable)
         .unwrap_or_else(|| paths::app_executable(&paths::app_dir()));
@@ -759,6 +736,10 @@ mod tests {
             "model":"keep",
             "hooks":{
                 "Stop":[
+                    {"matcher":"x","hooks":[
+                        {"type":"command","command":"\"C:/old/scriptura.exe\" hook"},
+                        {"type":"command","command":"other-tool"}
+                    ]},
                     {"hooks":[{"type":"command","command":"\"C:/old/scriptura.exe\" hook"}]},
                     {"hooks":[{"type":"command","command":"\"C:/x/remnifold.exe\" hook Stop"}]}
                 ],
@@ -774,11 +755,15 @@ mod tests {
             settings["hooks"]["Notification"][0]["hooks"][0]["command"],
             "notify"
         );
-        // 旧登録の Scriptura だけが外れ、他ツールの Stop hook は残る。Scriptura は Stop に登録しない。
         let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 1);
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["matcher"], "x");
         assert_eq!(
-            stop[0]["hooks"][0]["command"],
+            stop[0]["hooks"],
+            json!([{"type":"command","command":"other-tool"}])
+        );
+        assert_eq!(
+            stop[1]["hooks"][0]["command"],
             "\"C:/x/remnifold.exe\" hook Stop"
         );
         assert_new_registration(&settings, &exe);
@@ -865,30 +850,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_removes_scriptura_hooks_per_hook_and_keeps_coexisting_ones() {
-        let exe = std::env::temp_dir().join("bin/scriptura.exe");
-        let mut settings = json!({"hooks":{"Stop":[
-            {"matcher":"x","hooks":[
-                {"type":"command","command":"\"C:/old/scriptura.exe\" hook"},
-                {"type":"command","command":"other-tool"}
-            ]},
-            {"hooks":[{"type":"command","command":"\"C:/old/scriptura.exe\" hook"}]}
-        ]}});
-        merge_hooks(&mut settings, &exe).unwrap();
-        let once = settings.clone();
-        merge_hooks(&mut settings, &exe).unwrap();
-        assert_eq!(settings, once);
-        let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        // 同居していた別 hook を残した項目だけが Stop に残る（Scriptura の新しい登録は Stop に入れない）。
-        assert_eq!(stop.len(), 1);
-        assert_eq!(stop[0]["matcher"], "x");
-        let kept = stop[0]["hooks"].as_array().unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0]["command"], "other-tool");
-        assert_new_registration(&settings, &exe);
-    }
-
-    #[test]
     fn merge_migrates_an_old_stop_registration_and_keeps_other_events() {
         let exe = std::env::temp_dir().join("bin/scriptura.exe");
         let mut settings = json!({"hooks":{
@@ -900,7 +861,6 @@ mod tests {
         let once = settings.clone();
         merge_hooks(&mut settings, &exe).unwrap();
         assert_eq!(settings, once);
-        // 旧 Stop は外れて空になり、キーごと消える。他ツールの項目は先頭に残る。
         assert!(settings["hooks"].get("Stop").is_none());
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "Edit");
         assert_eq!(
@@ -911,7 +871,6 @@ mod tests {
             settings["hooks"]["SessionStart"].as_array().unwrap().len(),
             2
         );
-        // 他ツールの項目を除くと、新しい登録の形になる。
         let mut only = settings.clone();
         only["hooks"]["PostToolUse"]
             .as_array_mut()
@@ -932,13 +891,11 @@ mod tests {
         assert!(is("/home/u/.local/share/scriptura/bin/scriptura hook"));
         assert!(is("scriptura hook"));
         assert!(is("\"C:\\app\\scriptura.exe\" hook"));
-        // パスに scriptura を含むだけの別ツール・別サブコマンドは対象外。
         assert!(!is("\"C:/scriptura-tools/other.exe\" hook"));
         assert!(!is("\"C:/x/scriptura-helper.exe\" hook"));
         assert!(!is("\"C:/x/scriptura.exe\" status"));
         assert!(!is("bun C:/scriptura/run.ts hook"));
         assert!(!is(""));
-        // exec form は `args` がちょうど ["hook"] のときだけ。引用符は外さない。
         let exec = |v: Value| is_scriptura_hook(&v);
         assert!(exec(
             json!({"command":"C:/x/scriptura.exe","args":["hook"]})
@@ -991,14 +948,11 @@ mod tests {
         );
         assert_eq!(stop[1]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(settings["model"], "keep");
-        // Scriptura だけだった場合は Stop も hooks も残さない。
         let mut only = json!({"hooks":{"Stop":[{"hooks":[{"command":"scriptura hook"}]}]}});
         assert_eq!(remove_hooks(&mut only).unwrap(), 1);
         assert_eq!(only, json!({}));
         assert!(remove_hooks(&mut json!({"hooks":{"Stop":{}}})).is_err());
     }
-
-    // ───────────── Setup（Velopack）版の登録・解除 ─────────────
 
     /// Setup 版の実行ファイル（Windows 形式。区切りの違いと大小の違いを吸収できることも確かめる）。
     fn setup_exe() -> PathBuf {
@@ -1065,7 +1019,6 @@ mod tests {
         });
         assert!(merge_setup_hooks(&mut settings, &exe).unwrap());
         let found = commands(&settings);
-        // 他ツールの hook は置き換えない。旧単独導入の hook は外れ、新しい登録が入る。
         assert!(found[0].contains("other-tool.ts"));
         assert_eq!(found[1], "other-tool");
         assert_eq!(found.len(), 2);
@@ -1077,7 +1030,6 @@ mod tests {
                 .all(|c| *c == registered_command(&exe))
         );
         assert_eq!(settings["model"], "keep");
-        // 冪等: もう一度統合しても変わらない。
         let once = settings.clone();
         assert!(!merge_setup_hooks(&mut settings, &exe).unwrap());
         assert_eq!(settings, once);
@@ -1086,7 +1038,6 @@ mod tests {
     #[test]
     fn setup_registration_keeps_an_existing_own_hook_in_place() {
         let exe = setup_exe();
-        // 自分を指す hook（大小・区切りの違いを含む）が先頭にあれば、その位置のまま定義だけを最新にする。
         let own = legacy_command(&exe).to_uppercase().replace('/', "\\");
         let own = if cfg!(windows) {
             own
@@ -1107,9 +1058,7 @@ mod tests {
             ]
         }});
         assert!(merge_setup_hooks(&mut settings, &exe).unwrap());
-        // 旧 Stop の自分の hook は外れ、他ツールの hook は残る。
         assert_eq!(commands(&settings), ["notify"]);
-        // 新しい登録は、Scriptura の hook が最初にあった項目の位置へ入る（他ツールの並びを変えない）。
         let post = settings["hooks"]["PostToolUse"].as_array().unwrap();
         assert_eq!(post.len(), 2 + PUSH_RULES.len(), "{settings}");
         assert_eq!(post[0]["hooks"][0]["command"], "fmt");
@@ -1125,7 +1074,6 @@ mod tests {
 
     #[test]
     fn setup_registration_creates_a_missing_claude_config_folder() {
-        // Claude Code を一度も起動していない環境（`~/.claude` が無い）でも登録できる。
         let exe = setup_exe();
         let root = std::env::temp_dir().join(format!("scriptura-connect-{}", uuid::Uuid::new_v4()));
         let path = root.join(".claude").join("settings.json");
@@ -1135,7 +1083,7 @@ mod tests {
             SetupRegistration::Registered { changed: true }
         );
         assert_new_registration(&read(&path), &exe);
-        // 元のファイルが無かったので退避は作らない。
+        assert!(read(&path)["hooks"].get("Stop").is_none());
         assert!(
             !path
                 .with_file_name("settings.json.scriptura-backup")
@@ -1156,14 +1104,12 @@ mod tests {
             register_for_setup(&path, &exe),
             SetupRegistration::Plugin { removed: 0 }
         );
-        // Scriptura の hook が無ければ何も書かない（退避も作らない）。
         assert_eq!(read(&path), original);
         assert!(
             !path
                 .with_file_name("settings.json.scriptura-backup")
                 .exists()
         );
-        // プラグインを無効にすると登録する（退避を 1 度だけ作る）。
         let mut disabled = original.clone();
         disabled["enabledPlugins"]["scriptura@kagayoi"] = json!(false);
         fs::write(&path, serde_json::to_vec(&disabled).unwrap()).unwrap();
@@ -1227,12 +1173,9 @@ mod tests {
             SetupRegistration::Plugin { removed: 5 }
         );
         let after = read(&path);
-        // 新しい登録（PostToolUse・SessionStart）の自分の hook も外れ、他ツールの項目は残る。
         assert_eq!(event_commands(&after, "PostToolUse"), ["fmt"]);
         assert!(after["hooks"].get("SessionStart").is_none());
         assert!(after["hooks"].get("PostToolUseFailure").is_none());
-        // 旧単独導入と Setup 版自身の hook だけが消える。他ツールの hook・同居の別 hook・名前だけ似た別ツール・
-        // 他の設定は残る（項目の matcher も保たれる）。
         assert_eq!(
             commands(&after),
             vec![
@@ -1244,10 +1187,8 @@ mod tests {
         assert_eq!(after["hooks"]["Stop"][1]["matcher"], "x");
         assert_eq!(after["model"], "keep");
         assert_eq!(after["enabledPlugins"], original["enabledPlugins"]);
-        // 書き換える前の内容を退避している。
         let backup = path.with_file_name("settings.json.scriptura-backup");
         assert_eq!(read(&backup), original);
-        // 冪等: もう一度行っても何も変わらない・何も書かない。
         assert_eq!(
             register_for_setup(&path, &exe),
             SetupRegistration::Plugin { removed: 0 }
@@ -1270,7 +1211,6 @@ mod tests {
             SetupRegistration::Failed(_)
         ));
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
-        // 更新後の確認（refresh）でも、自分の hook が無く旧単独導入の hook だけが残る場合を含めて外す。
         let mut settings = plugin_enabled_with_duplicates(&exe);
         remove_hooks_pointing_at(&mut settings, &exe).unwrap();
         fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
@@ -1279,32 +1219,11 @@ mod tests {
             SetupRegistration::Plugin { removed: 1 }
         );
         assert_eq!(commands(&read(&path)).len(), 3);
-        // プラグインが無効なら従来どおり（自分の hook が無ければ Absent で何も書かない）。
         let mut disabled = read(&path);
         disabled["enabledPlugins"]["scriptura@kagayoi"] = json!(false);
         fs::write(&path, serde_json::to_vec(&disabled).unwrap()).unwrap();
         assert_eq!(refresh_for_setup(&path, &exe), SetupRegistration::Absent);
         assert_eq!(read(&path), disabled);
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn setup_registration_creates_missing_settings_and_refuses_broken_json() {
-        let exe = setup_exe();
-        let path = scratch_settings(None);
-        assert!(matches!(
-            register_for_setup(&path, &exe),
-            SetupRegistration::Registered { changed: true, .. }
-        ));
-        let written = read(&path);
-        assert_new_registration(&written, &exe);
-        assert!(written["hooks"].get("Stop").is_none());
-        fs::write(&path, b"{ broken").unwrap();
-        assert!(matches!(
-            register_for_setup(&path, &exe),
-            SetupRegistration::Failed(_)
-        ));
-        assert_eq!(fs::read(&path).unwrap(), b"{ broken");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1316,7 +1235,6 @@ mod tests {
         ]}})));
         assert_eq!(refresh_for_setup(&path, &exe), SetupRegistration::Absent);
         assert_eq!(commands(&read(&path)), vec!["notify".to_string()]);
-        // 自分の hook があれば定義を最新へ直す。
         fs::write(
             &path,
             serde_json::to_vec(&json!({"hooks":{"Stop":[
@@ -1329,11 +1247,9 @@ mod tests {
             refresh_for_setup(&path, &exe),
             SetupRegistration::Registered { changed: true, .. }
         ));
-        // 旧登録の Stop hook は外れ、新しい登録（PostToolUse・SessionStart）へ移る。
         let after = read(&path);
         assert!(after["hooks"].get("Stop").is_none());
         assert_new_registration(&after, &exe);
-        // 移行後はもう一度更新しても書き換えない。
         assert!(matches!(
             refresh_for_setup(&path, &exe),
             SetupRegistration::Registered { changed: false, .. }
@@ -1356,12 +1272,10 @@ mod tests {
         "SessionStart":[{"matcher":"startup|resume","hooks":[registered_hook(&exe, None)]}]
         }});
         let mut settings = original.clone();
-        // 旧登録の Stop と新しい登録（PostToolUse・SessionStart）の自分の hook を外す。
         assert_eq!(remove_hooks_pointing_at(&mut settings, &exe).unwrap(), 4);
         assert_eq!(commands(&settings).len(), 3);
         assert!(scriptura_commands(&settings).is_empty());
         assert_eq!(remove_hooks_pointing_at(&mut settings, &exe).unwrap(), 0);
-        // ファイル経由の解除も同じ。無いファイルは作らない。
         let path = scratch_settings(Some(&original));
         assert_eq!(
             unregister_for_setup(&path, &exe),
@@ -1403,7 +1317,6 @@ mod tests {
         let exe = std::env::temp_dir().join("Scriptura App/bin/scriptura.exe");
         let original = old_stop_settings(&exe);
         let path = scratch_settings(Some(&original));
-        // 既に最初の退避がある典型の利用者: それは上書きせず、移行直前の内容を別の新しい退避へ残す。
         let first = path.with_file_name("settings.json.scriptura-backup");
         fs::write(&first, b"first backup").unwrap();
         let message = migrate_old_stop_registration_at(&path, &exe).expect("移行の通知がある");
@@ -1431,7 +1344,6 @@ mod tests {
             original["hooks"]["Notification"]
         );
         assert_new_registration(&after, &exe);
-        // `connect --apply`（merge_hooks）と同じ形になる。
         let mut applied = original.clone();
         merge_hooks(&mut applied, &exe).unwrap();
         assert_eq!(
@@ -1446,7 +1358,6 @@ mod tests {
             after["hooks"]["SessionStart"],
             applied["hooks"]["SessionStart"]
         );
-        // 2 回目は何もしない（通知なし・書き換えなし）。
         assert_eq!(migrate_old_stop_registration_at(&path, &exe), None);
         assert_eq!(read(&path), after);
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -1455,12 +1366,10 @@ mod tests {
     #[test]
     fn stop_migration_does_nothing_without_an_own_stop_hook_or_with_unreadable_settings() {
         let exe = std::env::temp_dir().join("bin/scriptura.exe");
-        // 無いファイルは作らない。
         let missing = scratch_settings(None);
         assert_eq!(migrate_old_stop_registration_at(&missing, &exe), None);
         assert!(!missing.exists());
         let _ = fs::remove_dir_all(missing.parent().unwrap());
-        // 自分の Stop hook が無い（他ツールだけ）。--remove 済みの設定も戻さない。
         for value in [
             json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bun other-tool.ts"}]}]}}),
             json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}),
@@ -1476,13 +1385,11 @@ mod tests {
             );
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
-        // 新しい登録だけなら何もしない。
         let mut fresh = json!({});
         merge_hooks(&mut fresh, &exe).unwrap();
         let path = scratch_settings(Some(&fresh));
         assert_eq!(migrate_old_stop_registration_at(&path, &exe), None);
         assert_eq!(read(&path), fresh);
-        // 壊れた JSON・オブジェクトでない値・hooks.Stop が配列でない設定は書き換えない。
         fs::write(&path, b"{ broken").unwrap();
         assert_eq!(migrate_old_stop_registration_at(&path, &exe), None);
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
@@ -1500,7 +1407,6 @@ mod tests {
             json!({"hooks":{"Stop":commands.iter()
                 .map(|c| json!({"hooks":[{"type":"command","command":c}]})).collect::<Vec<_>>()}})
         };
-        // 別のパスを指す Stop hook・前置き付きの記述・チルダ付きは、実行中の本体と一致しないので何もしない。
         for command in [
             legacy_command(&other),
             format!("env {} hook", exe.to_string_lossy().replace('\\', "/")),
@@ -1521,10 +1427,20 @@ mod tests {
             );
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
-        // Stop hook が 2 本（旧版・別導入が先）でも、実行中の本体を指すものがあれば、実行中のパスで登録し直す。
         let value = stop(&[legacy_command(&other), legacy_command(&exe)]);
         let path = scratch_settings(Some(&value));
+        #[cfg(unix)]
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         assert!(migrate_old_stop_registration_at(&path, &exe).is_some());
+        #[cfg(unix)]
+        for file in ["settings.json", "settings.json.scriptura-migration-backup"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path.with_file_name(file))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
         let after = read(&path);
         assert!(after["hooks"].get("Stop").is_none());
         assert_new_registration(&after, &exe);
@@ -1544,7 +1460,6 @@ mod tests {
         let path = scratch_settings(Some(&original));
         assert!(migrate_old_stop_registration_at(&path, &exe).is_some());
         let after = read(&path);
-        // 新しい登録は足さず、Scriptura の hook だけを外す。
         assert_eq!(commands(&after), ["bun other-tool.ts", "other-tool"]);
         assert!(after["hooks"].get("PostToolUse").is_none());
         assert!(after["hooks"].get("SessionStart").is_none());
@@ -1560,7 +1475,6 @@ mod tests {
         assert!(is("\"/home/u/Apps/scriptura-x86_64.appimage\" hook"));
         assert!(!is("\"/home/u/Apps/Other.AppImage\" hook"));
         assert!(!is("\"/home/u/Apps/ScripturaApp.AppImage\" status"));
-        // 名前を変えた AppImage でも、自分の完全パスなら Scriptura のもの。前方一致だけの別パスは違う。
         let own = Path::new("/home/u/Apps/renamed.AppImage");
         let with = |c: &str| is_scriptura_hook_with(&json!({"command": c}), Some(own));
         assert!(with("\"/home/u/Apps/renamed.AppImage\" hook"));
@@ -1571,7 +1485,6 @@ mod tests {
             Some(own),
         );
         assert!(scan.own_hook && scan.scriptura_hook && !scan.plugin_enabled);
-        // プラグインの有効判定は `scriptura@*` が true のときだけ。
         assert!(plugin_enabled(
             &json!({"enabledPlugins":{"scriptura@m":true}})
         ));
@@ -1604,7 +1517,6 @@ mod tests {
         ));
         let after = read(&path);
         let post = after["hooks"]["PostToolUse"].as_array().unwrap();
-        // 旧 hook の位置へこの OS の形が入り、他ツールの hook の並びは変わらない。
         assert_eq!(post.len(), 2 + PUSH_RULES.len());
         assert_eq!(post[0]["hooks"][0]["command"], "fmt");
         assert_eq!(post[1]["matcher"], "Bash");
@@ -1654,21 +1566,6 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
-    #[test]
-    fn remove_drops_both_shell_and_exec_forms() {
-        let mut settings = json!({"hooks":{"PostToolUse":[
-            {"hooks":[{"type":"command","command":"\"C:/app/scriptura.exe\" hook"}]},
-            {"hooks":[{"type":"command","command":"C:/app/scriptura.exe","args":["hook"]}]},
-            {"hooks":[{"type":"command","command":"C:/app/scriptura.exe","args":["status"]}]},
-            {"hooks":[{"type":"command","command":"C:/app/other.exe","args":["hook"]}]}
-        ]}});
-        assert_eq!(remove_hooks(&mut settings).unwrap(), 2);
-        let left = settings["hooks"]["PostToolUse"].as_array().unwrap();
-        assert_eq!(left.len(), 2);
-        assert_eq!(left[0]["hooks"][0]["args"], json!(["status"]));
-        assert_eq!(left[1]["hooks"][0]["command"], "C:/app/other.exe");
-    }
-
     /// ファイルへのシンボリックリンクを作る。作れない環境（権限なし）では false。
     fn make_file_link(link: &Path, target: &Path) -> bool {
         #[cfg(unix)]
@@ -1692,7 +1589,6 @@ mod tests {
         let real = scratch_settings(Some(&original));
         let link = real.with_file_name("link.json");
         if !make_file_link(&link, &real) {
-            // リンクを作れない環境（Windows の開発者モード OFF など）でも一時フォルダーを残さない。
             let _ = fs::remove_dir_all(real.parent().unwrap());
             return;
         }
@@ -1737,14 +1633,12 @@ mod tests {
     fn write_settings_refuses_when_the_file_changed_after_reading() {
         let read_at_first = json!({"model":"old"});
         let path = scratch_settings(Some(&read_at_first));
-        // 読んだあとに他のプロセスが書き換えた。
         let changed = json!({"model":"changed-by-someone-else"});
         fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
         let error = write_settings(&path, &read_at_first, &json!({"model":"mine"})).unwrap_err();
         assert_eq!(error, crate::t!("connect.settings_changed"));
         assert_eq!(read(&path), changed);
         assert!(temporary_files(path.parent().unwrap()).is_empty());
-        // 拒否したときは退避も作らない。
         assert!(
             !path
                 .with_file_name("settings.json.scriptura-backup")

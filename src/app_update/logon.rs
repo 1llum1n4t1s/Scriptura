@@ -14,7 +14,13 @@
 //!   `com.kagayoi.<packId>.update.desktop` を置く。デスクトップ環境がログイン時に1回だけ
 //!   `<AppImage> update-apply` を起動する。起動するのは AppImage 本体（マウント先の実行ファイルは起動ごとに
 //!   消えるため）。他の OS と同じく、別の導入先を指す同名のファイルは上書きも削除もしない。
-use std::path::Path;
+//!
+//! 例外は、同名の登録が指す実行ファイルがもう無いとき（導入先を移動した後）で、登録は自分のものとして張り直す。
+//! 解除では引き続き自分を指すものだけを消す。
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 /// 登録の結果。
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +31,7 @@ pub enum Registration {
     Updated,
     /// 既に同じ定義だった。
     Unchanged,
-    /// 別の導入先を指す同名の値があるため、触らなかった。
+    /// 別の導入先（実行ファイルが在る、または判断できない）を指す同名の値があるため、触らなかった。
     ForeignKept,
 }
 
@@ -59,9 +65,53 @@ pub fn points_at(command: &str, executable: &Path) -> bool {
     command.to_ascii_lowercase().contains(&needle)
 }
 
+/// Run キーの値が起動する実行ファイル（`--headless` の次の引用符内）。形が違えば None。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn command_executable(command: &str) -> Option<PathBuf> {
+    let (_, rest) = command.split_once("--headless")?;
+    let (path, _) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+    Some(PathBuf::from(path))
+}
+
+/// plist の `ProgramArguments` の先頭（XML のエスケープを戻す）。形が違えば None。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_executable(body: &str) -> Option<PathBuf> {
+    let (_, rest) = body.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest
+        .trim_start()
+        .strip_prefix("<array>")?
+        .split_once("<string>")?;
+    let (text, _) = rest.split_once("</string>")?;
+    Some(PathBuf::from(
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&"),
+    ))
+}
+
+/// 登録が指す実行ファイルがもう無いか。無いと確かめられたときだけ真（取り出せない・相対パス・`NotFound` 以外の
+/// エラーは偽）。ドライブの根も無いとき（Windows の外した媒体など）は、移動ではないので偽。
+/// `stat` はリンクをたどらない存在確認（テストで差し替える）。
+fn is_moved_away(executable: Option<PathBuf>, stat: impl Fn(&Path) -> io::Result<()>) -> bool {
+    let Some(executable) = executable.filter(|path| path.is_absolute()) else {
+        return false;
+    };
+    matches!(stat(&executable), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && executable
+            .ancestors()
+            .last()
+            .is_some_and(|root| stat(root).is_ok())
+}
+
+fn stat(path: &Path) -> io::Result<()> {
+    std::fs::symlink_metadata(path).map(drop)
+}
+
 /// 登録で何をするかの判定（全 OS 共通の純関数。読み書きは各 OS が行う）。`existing` は既存の値（無ければ None）、
-/// `desired` は書く定義、`points_at` は既存の値が自分の導入先を指すかの判定。
-/// 無ければ `Created`、同じなら `Unchanged`、自分を指すなら `Updated`、それ以外は他の導入のものとして `ForeignKept`。
+/// `desired` は書く定義、`points_at` は既存の値を自分のものとみなすかの判定（自分の導入先を指すか、
+/// 指す実行ファイルがもう無い）。
+/// 無ければ `Created`、同じなら `Unchanged`、自分のものなら `Updated`、それ以外は他の導入のものとして `ForeignKept`。
 /// 書き込むのは `Created` と `Updated` のときだけ。
 fn decide_register(
     existing: Option<&str>,
@@ -156,15 +206,12 @@ pub fn unregister(app_id: &str, executable: &Path) -> std::io::Result<bool> {
     {
         let dir = macos::launch_agents_dir();
         if macos::points_at_file(&dir, app_id, executable) {
-            // 読み込み済みのジョブを外す（未読み込みなら失敗するが、それで構わない）。plist を消すだけでは、
-            // ログアウトまで launchd に定義が残るため。
             macos::bootout(app_id);
         }
         macos::unregister_in(&dir, app_id, executable)
     }
     #[cfg(target_os = "linux")]
     {
-        // autostart は次のログインで読まれるだけで、常駐の定義は無い（launchctl のような後始末は要らない）。
         xdg::unregister_in(&xdg::autostart_dir(), app_id, executable)
     }
 }
@@ -187,7 +234,6 @@ pub fn unregister(app_id: &str, executable: &Path) -> std::io::Result<bool> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod xdg {
     use super::*;
-    use std::{io, path::PathBuf};
 
     /// 本番の置き場。`$XDG_CONFIG_HOME` が絶対パスならその配下、無ければ `~/.config`。
     /// 隔離検証では `HOME`・`XDG_CONFIG_HOME` を差し替えると、その配下になる。
@@ -269,6 +315,13 @@ mod xdg {
         body.lines().any(|candidate| candidate == line)
     }
 
+    /// `X-Scriptura-Executable=` の行が指すパス（[`string_value`] のエスケープを戻す）。無ければ None。
+    fn executable_in(body: &str) -> Option<PathBuf> {
+        body.lines()
+            .find_map(|line| line.strip_prefix("X-Scriptura-Executable="))
+            .map(|value| PathBuf::from(value.replace("\\\\", "\\")))
+    }
+
     pub fn register_in(dir: &Path, app_id: &str, executable: &Path) -> io::Result<Registration> {
         let path = desktop_path(dir, app_id);
         let home = crate::app_update::scriptura_home();
@@ -279,10 +332,8 @@ mod xdg {
             )
         })?;
         let existing = read_existing(&path)?;
-        // 自分の AppImage を指すファイルだけを最新の定義へ書き直す。別の場所を指す同名のファイルは、
-        // 他の導入のものとして触らない。
         let action = decide_register(existing.as_deref(), &desired, |body| {
-            points_at(body, executable)
+            points_at(body, executable) || is_moved_away(executable_in(body), stat)
         });
         if matches!(action, Registration::Created | Registration::Updated) {
             write_entry(&path, &desired)?;
@@ -310,15 +361,17 @@ mod xdg {
 
         #[test]
         fn entry_is_created_updated_and_removed_only_for_the_own_appimage() {
-            // 置き場のフォルダーが無くても作る（新しい利用者環境には autostart が無いことがある）。
             let dir = scratch();
-            let mine = Path::new("/home/a b/Apps/ScripturaApp.AppImage");
-            let other = Path::new("/opt/ScripturaApp.AppImage");
+            let apps = scratch().join("a b");
+            std::fs::create_dir_all(&apps).unwrap();
+            let mine = &apps.join("Mine.AppImage");
+            let other = &apps.join("Other.AppImage");
+            std::fs::write(mine, "").unwrap();
+            std::fs::write(other, "").unwrap();
             assert_eq!(
                 register_in(&dir, "TestApp", mine).unwrap(),
                 Registration::Created
             );
-            // 他の製品のファイルは、登録・解除のどちらでも変わらない。
             std::fs::write(dir.join("other.desktop"), "other").unwrap();
             assert_eq!(
                 register_in(&dir, "TestApp", mine).unwrap(),
@@ -336,22 +389,22 @@ mod xdg {
             ] {
                 assert!(body.lines().any(|line| line == needed), "{needed}");
             }
-            // テストの実行環境に SCRIPTURA_HOME があれば env 経由になるため、末尾だけを確かめる。
-            assert!(body.lines().any(|line| line.starts_with("Exec=")
-                && line.ends_with("\"/home/a b/Apps/ScripturaApp.AppImage\" update-apply")));
-            // 別の導入先からの登録・解除は、既存のファイルを変えない。
+            let exec = exec_line(mine, None).unwrap();
+            assert!(
+                body.lines()
+                    .any(|line| line.starts_with("Exec=") && line.ends_with(&exec))
+            );
             assert_eq!(
                 register_in(&dir, "TestApp", other).unwrap(),
                 Registration::ForeignKept
             );
             assert!(!unregister_in(&dir, "TestApp", other).unwrap());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
-            // 古い定義でも、自分を指していれば書き直す。
             std::fs::write(
                 &path,
                 format!(
                     "[Desktop Entry]\nX-Scriptura-Executable={}\n",
-                    mine.display()
+                    string_value(&mine.to_string_lossy()).unwrap()
                 ),
             )
             .unwrap();
@@ -359,20 +412,26 @@ mod xdg {
                 register_in(&dir, "TestApp", mine).unwrap(),
                 Registration::Updated
             );
-            assert!(unregister_in(&dir, "TestApp", mine).unwrap());
+            std::fs::remove_file(mine).unwrap();
+            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
+            assert_eq!(
+                register_in(&dir, "TestApp", other).unwrap(),
+                Registration::Updated
+            );
+            assert!(unregister_in(&dir, "TestApp", other).unwrap());
             assert!(!path.exists());
-            assert!(!unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
             assert_eq!(
                 std::fs::read_to_string(dir.join("other.desktop")).unwrap(),
                 "other"
             );
             let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(apps.parent().unwrap());
         }
 
         #[test]
         fn exec_quotes_reserved_characters_and_carries_home() {
             let exe = Path::new(r#"/tmp/a"b$c`d\e%f/R.AppImage"#);
-            // 引数の引用（\ " $ ` を \ で前置）→ 文字列値として \ を重ねる → % を重ねる。
             assert_eq!(
                 exec_line(exe, None).unwrap(),
                 r#""/tmp/a\\"b\\$c\\`d\\\\e%%f/R.AppImage" update-apply"#
@@ -382,13 +441,11 @@ mod xdg {
                 with_home,
                 r#"/usr/bin/env "SCRIPTURA_HOME=/h o" "/x/R.AppImage" update-apply"#
             );
-            // 改行を含むパスは表せないので登録しない。
             assert!(desktop_body("TestApp", Path::new("/tmp/a\nb"), None).is_none());
             assert!(!points_at(
                 "X-Scriptura-Executable=/tmp/a",
                 Path::new("/tmp/a\nb")
             ));
-            // 専用キーの行の完全一致だけを見る（前方一致する別のパスは違う）。
             let body = desktop_body("TestApp", Path::new("/x/R.AppImage"), None).unwrap();
             assert!(points_at(&body, Path::new("/x/R.AppImage")));
             assert!(!points_at(&body, Path::new("/x/R.App")));
@@ -428,7 +485,6 @@ mod xdg {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use std::{io, path::PathBuf};
 
     /// 本番の置き場。`HOME` を差し替えた隔離検証では、その配下になる。
     pub fn launch_agents_dir() -> PathBuf {
@@ -491,10 +547,8 @@ mod macos {
         let home = crate::app_update::scriptura_home();
         let desired = plist_body(app_id, executable, home.as_deref());
         let existing = read_existing(&path)?;
-        // 自分の導入先を指す plist だけを最新の定義へ書き直す。別の場所を指す同名の plist は、
-        // 他の導入のものとして触らない。
         let action = decide_register(existing.as_deref(), &desired, |body| {
-            points_at(body, executable)
+            points_at(body, executable) || is_moved_away(plist_executable(body), stat)
         });
         if matches!(action, Registration::Created | Registration::Updated) {
             write_entry(&path, &desired)?;
@@ -543,9 +597,12 @@ mod macos {
         #[test]
         fn agent_is_created_updated_and_removed_only_for_the_own_install() {
             let dir = scratch();
-            let mine = Path::new("/Users/a b/Apps/Scriptura.app/Contents/MacOS/scriptura");
-            let other = Path::new("/Applications/Scriptura.app/Contents/MacOS/scriptura");
-            // 他の製品の plist は、登録・解除のどちらでも変わらない。
+            let apps = scratch().join("a b");
+            std::fs::create_dir_all(&apps).unwrap();
+            let mine = &apps.join("mine");
+            let other = &apps.join("other");
+            std::fs::write(mine, "").unwrap();
+            std::fs::write(other, "").unwrap();
             std::fs::write(dir.join("com.example.other.plist"), "other").unwrap();
 
             assert_eq!(
@@ -569,22 +626,31 @@ mod macos {
                 assert!(body.contains(needed), "{needed}");
             }
             assert!(!body.contains("KeepAlive"));
-            // 別の導入先からの登録・解除は、既存の plist を変えない。
             assert_eq!(
                 register_in(&dir, "TestApp", other).unwrap(),
                 Registration::ForeignKept
             );
             assert!(!unregister_in(&dir, "TestApp", other).unwrap());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
-            // 古い定義でも、自分を指していれば書き直す。
             std::fs::write(&path, format!("<string>{}</string>", mine.display())).unwrap();
             assert_eq!(
                 register_in(&dir, "TestApp", mine).unwrap(),
                 Registration::Updated
             );
-            assert!(unregister_in(&dir, "TestApp", mine).unwrap());
+            assert_eq!(
+                register_in(&dir, "TestApp", mine).unwrap(),
+                Registration::Unchanged
+            );
+            std::fs::write(&path, plist_body("TestApp", mine, None)).unwrap();
+            std::fs::remove_file(mine).unwrap();
+            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
+            assert_eq!(
+                register_in(&dir, "TestApp", other).unwrap(),
+                Registration::Updated
+            );
+            assert!(unregister_in(&dir, "TestApp", other).unwrap());
             assert!(!path.exists());
-            assert!(!unregister_in(&dir, "TestApp", mine).unwrap());
+            assert!(!unregister_in(&dir, "TestApp", other).unwrap());
             assert_eq!(
                 std::fs::read_to_string(dir.join("com.example.other.plist")).unwrap(),
                 "other"
@@ -622,7 +688,7 @@ mod macos {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{io, ptr::null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         System::Registry::{
@@ -803,9 +869,8 @@ mod windows {
         let name = value_name(app_id);
         let desired = run_command(executable);
         let existing = key.query_string(&name)?;
-        // 自分の導入先を指す値だけを最新の定義へ張り直す。別の場所を指す同名の値は、他の導入のものとして触らない。
         let action = decide_register(existing.as_deref(), &desired, |command| {
-            points_at(command, executable)
+            points_at(command, executable) || is_moved_away(command_executable(command), stat)
         });
         if matches!(action, Registration::Created | Registration::Updated) {
             key.set_string(&name, &desired)?;
@@ -852,8 +917,6 @@ mod windows {
 
         impl Drop for ScratchHive {
             fn drop(&mut self) {
-                // REG_PROCESS_APPKEY のハイブは最後のハンドルを閉じるとアンロードされる。
-                // アンロードがファイルの解放に追いつくまで、短く待って数回試す（失敗はテストを落とさない）。
                 drop(self.key.take());
                 for _ in 0..20 {
                     if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
@@ -877,9 +940,16 @@ mod windows {
         #[test]
         fn run_value_is_created_updated_and_removed_only_for_the_own_install() {
             let hive = scratch_hive();
-            let mine = Path::new(r"C:\Apps\Scriptura\current\scriptura.exe");
-            let other = Path::new(r"D:\Elsewhere\current\scriptura.exe");
-            // 他の製品の値は、登録・解除のどちらでも変わらない。
+            let mine = &hive.dir.join("mine dir").join("scriptura.exe");
+            let other = &hive.dir.join("other").join("scriptura.exe");
+            for exe in [mine, other] {
+                std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+                std::fs::write(exe, "").unwrap();
+            }
+            let command = run_command(mine);
+            assert!(command.contains("--headless"));
+            assert!(command.ends_with(&format!("\"{}\" update-apply", mine.display())));
+            assert_eq!(value_name("ScripturaApp"), "ScripturaApp Update");
             let key = hive.create_subkey(RUN_SUBKEY).unwrap();
             key.set_string("Other", "other.exe").unwrap();
 
@@ -891,7 +961,6 @@ mod windows {
                 register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
                 Registration::Unchanged
             );
-            // 別の導入先からの登録は、既存の値を上書きしない。
             assert_eq!(
                 register_in(&hive, RUN_SUBKEY, "TestApp", other).unwrap(),
                 Registration::ForeignKept
@@ -900,12 +969,27 @@ mod windows {
             let value = key.query_string("TestApp Update").unwrap().unwrap();
             assert!(points_at(&value, mine) && !points_at(&value, other));
             assert!(value.ends_with("update-apply"));
-            // 古い定義（コマンドの形が違う）でも、自分を指していれば張り直す。
             key.set_string(
                 "TestApp Update",
                 &format!("\"{}\" update-apply", mine.display()),
             )
             .unwrap();
+            assert_eq!(
+                register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
+                Registration::Updated
+            );
+            std::fs::remove_file(mine).unwrap();
+            assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", other).unwrap());
+            assert_eq!(
+                register_in(&hive, RUN_SUBKEY, "TestApp", other).unwrap(),
+                Registration::Updated
+            );
+            std::fs::write(mine, "").unwrap();
+            assert_eq!(
+                register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
+                Registration::ForeignKept
+            );
+            std::fs::remove_file(other).unwrap();
             assert_eq!(
                 register_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap(),
                 Registration::Updated
@@ -916,7 +1000,6 @@ mod windows {
                 key.query_string("Other").unwrap().as_deref(),
                 Some("other.exe")
             );
-            // 無い値の解除は何もしない。
             assert!(!unregister_in(&hive, RUN_SUBKEY, "TestApp", mine).unwrap());
         }
     }
@@ -927,32 +1010,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registration_decision_follows_ownership_on_every_os() {
-        let mine = |existing: &str| existing.contains("mine");
-        let decide = |existing: Option<&str>| decide_register(existing, "desired mine", mine);
-        assert_eq!(decide(None), Registration::Created);
-        assert_eq!(decide(Some("desired mine")), Registration::Unchanged);
-        assert_eq!(decide(Some("old mine")), Registration::Updated);
-        assert_eq!(decide(Some("other")), Registration::ForeignKept);
-        // 同じ定義でも、自分を指すかどうかより先に「同じ」と判定する。
-        assert_eq!(
-            decide_register(Some("same"), "same", |_| false),
-            Registration::Unchanged
+    fn only_a_confirmed_missing_executable_counts_as_moved() {
+        let exe = std::env::temp_dir().join("gone");
+        let root = exe.ancestors().last().unwrap().to_path_buf();
+        let fail = |kind: io::ErrorKind| Err::<(), _>(io::Error::from(kind));
+        let gone = |target: &Path, error: io::ErrorKind, root_exists: bool| {
+            is_moved_away(Some(target.to_path_buf()), |path| {
+                if path == root && root_exists {
+                    Ok(())
+                } else if path == root {
+                    fail(io::ErrorKind::NotFound)
+                } else {
+                    fail(error)
+                }
+            })
+        };
+        assert!(gone(&exe, io::ErrorKind::NotFound, true));
+        assert!(!gone(&exe, io::ErrorKind::PermissionDenied, true));
+        assert!(
+            !gone(&exe, io::ErrorKind::NotFound, false),
+            "drive is absent"
         );
-        // 解除は、既存があって自分を指すときだけ。
-        assert!(owns_existing(Some("old mine"), mine));
-        assert!(!owns_existing(Some("other"), mine));
-        assert!(!owns_existing(None, mine));
+        assert!(!gone(Path::new("gone"), io::ErrorKind::NotFound, true));
+        assert!(!is_moved_away(Some(exe.clone()), |_| Ok(())));
+        assert!(!is_moved_away(None, |_| fail(io::ErrorKind::NotFound)));
     }
 
     #[test]
-    fn command_quotes_the_path_and_names_the_subcommand() {
-        let exe = Path::new(r"C:\Users\a b\AppData\Local\ScripturaApp\current\scriptura.exe");
-        let command = run_command(exe);
-        assert!(command.contains("--headless"));
-        assert!(command.ends_with(&format!("\"{}\" update-apply", exe.display())));
-        assert!(points_at(&command, exe));
-        assert!(!points_at(&command, Path::new(r"C:\Other\scriptura.exe")));
-        assert_eq!(value_name("ScripturaApp"), "ScripturaApp Update");
+    fn the_executable_is_read_back_from_each_entry_format() {
+        assert_eq!(
+            command_executable(r#""C:\W\conhost.exe" --headless "C:\a b\s.exe" update-apply"#),
+            Some(PathBuf::from(r"C:\a b\s.exe"))
+        );
+        assert_eq!(command_executable(r#""C:\a b\s.exe" update-apply"#), None);
+        assert_eq!(command_executable(""), None);
+        let plist = "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/a&amp;lt;&lt;b&gt;/s</string>\n\t</array>";
+        assert_eq!(plist_executable(plist), Some(PathBuf::from("/a&lt;<b>/s")));
+        assert_eq!(plist_executable("<string>/x</string>"), None);
     }
 }

@@ -107,11 +107,6 @@ pub fn remove_exact(db: &Connection, repo_key: &str, generation: i64) {
     );
 }
 
-/// リポジトリの行を消す（run-now の成功）。
-pub fn remove(db: &Connection, repo_key: &str) {
-    let _ = db.execute("DELETE FROM poll_queue WHERE repo_root=?1", [repo_key]);
-}
-
 /// 登録の古い順（同じなら鍵の順）の全行。
 pub fn list(db: &Connection) -> Vec<Entry> {
     let sql = format!("SELECT {COLUMNS} FROM poll_queue ORDER BY enqueued_at, repo_root");
