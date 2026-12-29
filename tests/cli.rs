@@ -1238,6 +1238,44 @@ fn doctor_verify_checks_the_plugin_bundle_hashes() {
     // 親ディレクトリへ出るパスは拒否する。
     fs::write(plugin.join("SHA256SUMS"), format!("{hex}  ../{name}\n")).unwrap();
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail");
+    // 正しい行があっても、書式の違う行（短い hex、空白 1 つ）があれば fail。
+    for bad in [format!("short  bin/{name}"), format!("{hex} bin/{name}")] {
+        fs::write(
+            plugin.join("SHA256SUMS"),
+            format!("{hex}  bin/{name}\n{bad}\n"),
+        )
+        .unwrap();
+        assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail", "{bad}");
+    }
+}
+
+/// 呼び出し元が指定した表示言語（管理画面の要求）は、別スレッドで作る claudeAuth の診断にも使う。
+/// 言語の指定はプロセス内でしか表せないので、隔離した環境の子プロセスとしてこのテスト自身を動かす。
+#[test]
+fn doctor_keeps_the_callers_language_on_every_item() {
+    use scriptura::locale::{self, Language};
+    if env::var_os("SCRIPTURA_DOCTOR_CHILD").is_some() {
+        let v = locale::scoped(Language::German, || scriptura::doctor::run(false));
+        assert_eq!(
+            item(&v, "claudeAuth")["detail"].as_str().unwrap(),
+            locale::tr_in(Language::German, "doctor.claude_not_logged_in"),
+        );
+        return;
+    }
+    let fx = Fx::new();
+    let out = fx.exec_program(
+        &env::current_exe().unwrap(),
+        &["--exact", "doctor_keeps_the_callers_language_on_every_item"],
+        &[
+            ("SCRIPTURA_DOCTOR_CHILD", "1"),
+            ("SCRIPTURA_LANGUAGE", "en"),
+            ("HOOK_STUB_AUTH_EXIT", "1"),
+        ],
+        None,
+        None,
+    );
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("1 passed"), "{}", out.stdout);
 }
 
 // ---------------------------------------------------------------------------

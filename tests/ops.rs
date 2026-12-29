@@ -8,8 +8,11 @@ use common::Scratch;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use scriptura::config::{
@@ -527,17 +530,16 @@ fn update_waits_for_the_config_lock() {
     // 別の書き手がロックを持っている状態を作り、少ししてから外す。
     let holder = rusqlite::Connection::open(s.lock_path()).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let flag = released.clone();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(400));
+        // 解放の直前に印を立てる（戻った時点で印があれば、ロックを待っている）。
+        flag.store(true, Ordering::SeqCst);
         drop(holder);
     });
-    let started = Instant::now();
     ops::set_excluded(&s, &folder(&s, "one"), true, None).unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(300),
-        "ロックが外れるまで待つ: {:?}",
-        started.elapsed()
-    );
+    assert!(released.load(Ordering::SeqCst), "ロックが外れるまで待つ");
     release.join().unwrap();
 }
 

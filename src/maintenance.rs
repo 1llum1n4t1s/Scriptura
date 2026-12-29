@@ -232,8 +232,12 @@ fn git_output(
     c.arg("-C")
         .arg(root)
         .args(["-c", "core.quotepath=false"])
+        // 署名の検証文が `log`・`show` の出力に混ざると、sha やメッセージの読み取りが壊れる。
+        .args(["-c", "log.showSignature=false"])
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // 背景の `status`・`diff` が index の書き戻しのために index.lock を取り、利用者の git を失敗させない。
+        .env("GIT_OPTIONAL_LOCKS", "0");
     let timeout = Duration::from_secs(seconds);
     #[cfg(feature = "test-support")]
     let timeout = if seconds == 120
@@ -402,10 +406,68 @@ fn index_matches_record(root: &Path, recorded: &str, paths: &[String]) -> bool {
 }
 /// `paths` の index への変更を HEAD の内容へ戻す（作業ツリーには触れない）。戻ったことを `diff --cached` で確かめる
 /// （git の版で reset の終了コードが 1 になることがあるため、終了コードは見ない）。
-fn unstage_paths(root: &Path, paths: &[String]) -> bool {
+///
+/// `recorded` は自分が stage した内容の記録（`index`）。待つ前の index を取り直すと、直前に確定した利用者の stage を
+/// 自分のものと取り違えるため、必ず記録と比べる。
+fn unstage_paths(root: &Path, paths: &[String], recorded: &str) -> bool {
     if staged_paths_clear(root, paths) {
         return true;
     }
+    wait_for_index_lock(root);
+    // 待つ間に利用者が unstage していれば、reset は要らない。
+    if staged_paths_clear(root, paths) {
+        return true;
+    }
+    // 利用者が stage し直した内容は消さない。
+    index_matches_record(root, recorded, paths) && reset_paths(root, paths)
+}
+/// `paths` のうち、`git diff <options>` で違いのあるもの。`hash-object` は index を見ずに改行を変換するため、CRLF で
+/// 保存された文書では `git add` の結果と食い違う。比較は git に任せる。
+fn diff_names(root: &Path, options: &[&str], paths: &[String]) -> Option<BTreeSet<String>> {
+    let mut args = vec!["--literal-pathspecs", "diff"];
+    args.extend(options);
+    args.extend(["--name-only", "--no-renames", "-z", "--"]);
+    args.extend(paths.iter().map(String::as_str));
+    let names = String::from_utf8(run_git(root, &args)?).ok()?;
+    Some(
+        names
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+/// `paths` のうち、index と作業ツリーが違うもの。`git rm --cached` で index からだけ消したファイルは未追跡になり
+/// `git diff` に出ないので、足す。
+fn index_differs_from_worktree(root: &Path, paths: &[String]) -> Option<BTreeSet<String>> {
+    let mut names = diff_names(root, &[], paths)?;
+    names.extend(
+        diff_names(root, &["--cached", "--diff-filter=D"], paths)?
+            .into_iter()
+            .filter(|p| fs::symlink_metadata(root.join(p)).is_ok()),
+    );
+    Some(names)
+}
+/// `git add` の失敗の後始末。自分が stage したパス（index が作業ツリーの出力と同じもの）だけを戻し、利用者が stage した
+/// 別の内容には触れない。自分の stage が残らなければ真。作業ツリーが記録（`after`）の出力でなくなっていれば、
+/// 誰の stage か決められないので何もせず偽。
+fn unstage_failed_add(root: &Path, paths: &[String], after: &Value) -> bool {
+    wait_for_index_lock(root);
+    let Some(staged) = diff_names(root, &["--cached"], paths) else {
+        return false;
+    };
+    let is_output = |p: &String| document_hash(root, p).is_ok_and(|now| json!(now) == after[p]);
+    if !staged.iter().all(is_output) {
+        return false;
+    }
+    let Some(theirs) = index_differs_from_worktree(root, paths) else {
+        return false;
+    };
+    let ours: Vec<String> = staged.difference(&theirs).cloned().collect();
+    ours.is_empty() || reset_paths(root, &ours)
+}
+/// `paths` の index を HEAD へ戻し、戻ったことを確かめる。
+fn reset_paths(root: &Path, paths: &[String]) -> bool {
     let mut args = vec!["--literal-pathspecs", "reset", "-q", "--"];
     args.extend(paths.iter().map(String::as_str));
     if run_git_settled(root, &args).is_none() {
@@ -1053,6 +1115,7 @@ pub fn interrupted_ignored_error(
             let status = run_git(
                 root,
                 &[
+                    "--literal-pathspecs",
                     "status",
                     "--porcelain",
                     "-z",
@@ -1241,7 +1304,18 @@ pub fn maintenance_scope(root: &Path, previous: &str, pushed: &str) -> Result<Sc
         if previous.is_empty() {
             None
         } else {
-            run_git(root, &["diff", "--name-only", "-z", previous, pushed])
+            // 名前変更を検出すると元のパスが落ちるので、削除と追加の組で出す。
+            run_git(
+                root,
+                &[
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    previous,
+                    pushed,
+                ],
+            )
         }
         .or_else(|| {
             run_git(
@@ -2280,7 +2354,17 @@ fn poll_repository_inner(
             ],
         )
     } else {
-        run_git(root, &["diff", "--name-only", "-z", &prior_commit, &pushed])
+        run_git(
+            root,
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                &prior_commit,
+                &pushed,
+            ],
+        )
     };
     let Some(diff) = diff else {
         return save_error(
@@ -2439,6 +2523,7 @@ fn poll_repository_inner(
             root,
             &[
                 "diff",
+                "--no-renames",
                 "--diff-filter=D",
                 "--name-only",
                 "-z",
@@ -2856,19 +2941,25 @@ pub fn handle_hook(payload: &Value) -> Result<Option<String>> {
             _ => crate::queue::remove_upto(db, key, generation),
         }
     }
-    let queued = match (&result, &queue_db) {
-        (Ok(_), Some(db)) => {
+    // 自分の処理が失敗しても、列に並んだ他のリポジトリは処理する。
+    let queued = match &queue_db {
+        Some(db) => {
             let mut done = HashSet::new();
             if let (Some(key), Some(generation)) = (&key, own_generation) {
                 done.insert((key.clone(), generation));
             }
             drain_queue(db, deadline, key.as_deref(), done)
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     drop(lock);
-    let report = result?;
-    let mut message = join_messages(notice, report_text(report.message, report.notes));
+    let own = match result {
+        Ok(report) => report_text(report.message, report.notes),
+        // `run` は Err を固定文に置き換えて列の通知を落とすので、列の通知があるときは固定文と一緒に返す。
+        Err(_) if !queued.is_empty() => Some(crate::t!("maint.hook_internal_error").to_string()),
+        Err(error) => return Err(error),
+    };
+    let mut message = join_messages(notice, own);
     for queued_message in queued {
         message = join_messages(message, Some(queued_message));
     }
@@ -4058,13 +4149,27 @@ fn discard_outputs(root: &Path, state: &Value) -> Vec<String> {
             kept.push(relative.clone());
             continue;
         }
+        if !before_digest.is_null() {
+            // `git restore` は index.lock を取る。待った後の内容を下で確かめる。
+            wait_for_index_lock(root);
+        }
         let current = document_hash(root, relative).map(|v| json!(v));
         if current.as_ref().ok() != Some(&after_digest) {
             kept.push(relative.clone());
             continue;
         }
         if before_digest.is_null() {
-            let tracked = run_git(root, &["ls-files", "--error-unmatch", "--", relative]).is_some();
+            let tracked = run_git(
+                root,
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    relative,
+                ],
+            )
+            .is_some();
             let target = root.join(relative);
             if tracked || fs::remove_file(&target).is_err() {
                 kept.push(relative.clone());
@@ -4141,6 +4246,7 @@ fn carry_plan(
         return None;
     }
     let mut diff = vec![
+        "--literal-pathspecs",
         "diff",
         "--no-renames",
         "--name-only",
@@ -4268,14 +4374,12 @@ fn removable_changelog(root: &Path) -> Option<String> {
     if !status.is_empty() {
         return None;
     }
-    // assume-unchanged・skip-worktree の変更は status に出ないので、内容も比べる。
-    let head = gt(root, &["rev-parse", &format!("HEAD:{name}")]).ok()?;
-    let now = gt(
+    // assume-unchanged・skip-worktree の変更は status に出ないので、その印（`H` 以外）があれば判定できない。
+    let flags = run_git(
         root,
-        &["hash-object", &format!("--path={name}"), "--", &name],
-    )
-    .ok()?;
-    (head == now).then_some(name)
+        &["--literal-pathspecs", "ls-files", "-v", "--", &name],
+    )?;
+    flags.starts_with(b"H ").then_some(name)
 }
 /// ルート直下の CHANGELOG（綴りは問わない）で、追跡済みで変更がある（作業ツリーの削除を含む）か、
 /// ignored でない未追跡のもの。
@@ -4342,6 +4446,8 @@ fn restore_removal(root: &Path, state: &mut Value) {
         return;
     };
     let before = state["before"][name.as_str()].clone();
+    // `git restore` は index.lock を取る。待った後の状態を下の条件で確かめる。
+    wait_for_index_lock(root);
     if before.is_null()
         || !state["after"][name.as_str()].is_null()
         || fs::symlink_metadata(root.join(&name)).is_ok()
@@ -4392,7 +4498,7 @@ fn cancel_removal(path: &Path, state: &mut Value, root: &Path, head: &str) -> Re
         // 記録どおりなら unstage する。利用者が unstage 済みならそのまま続ける。
         let unstaged = head == s(state, "head")
             && if index_matches_record(root, &s(state, "index"), &changed) {
-                unstage_paths(root, &changed)
+                unstage_paths(root, &changed, &s(state, "index"))
             } else {
                 staged_paths_clear(root, &changed)
             };
@@ -4547,9 +4653,19 @@ pub fn discard_interrupted_outputs(root: &Path, state: &mut Value, head: &str) {
     let (new, existing): (Vec<String>, Vec<String>) =
         changed.into_iter().partition(|p| before[p].is_null());
     if !head_matches_before(root, state, &existing)
-        || new
-            .iter()
-            .any(|p| run_git(root, &["ls-files", "--error-unmatch", "--", p]).is_some())
+        || new.iter().any(|p| {
+            run_git(
+                root,
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    p,
+                ],
+            )
+            .is_some()
+        })
     {
         return;
     }
@@ -4710,16 +4826,24 @@ pub fn restore_checkpoint_for_test(
 /// 追い修正がタイムアウトしたとき、その追い修正が書いた変更だけを `checkpoint` の内容へ戻す。
 /// `measured` は終了確認の直後に測ったハッシュ。現在の内容がそれと一致するもの（利用者が触っていないもの）
 /// だけを戻し、書いた後もハッシュで確かめる。戻せなかったパスを返す。
+/// 既存の文書を先に戻し、1 つでも戻せなければ新規の文書は消さない（既存の文書から移した本文が失われるため）。
 fn restore_checkpoint(root: &Path, checkpoint: &Checkpoint, measured: &Value) -> Vec<String> {
     let mut failed = Vec::new();
-    for (relative, bytes) in checkpoint {
+    let mut existing_failed = false;
+    let (new, existing): (Vec<_>, Vec<_>) = checkpoint.iter().partition(|(_, b)| b.is_none());
+    for (relative, bytes) in existing.into_iter().chain(new) {
         let wanted = json!(bytes.as_ref().map(hash));
         let measured = measured.get(relative).cloned().unwrap_or(Value::Null);
         if measured == wanted {
             continue;
         }
+        if bytes.is_none() && existing_failed {
+            failed.push(relative.clone());
+            continue;
+        }
         let current = document_hash(root, relative).map(|v| json!(v));
         if current.as_ref().ok() != Some(&measured) {
+            existing_failed |= bytes.is_some();
             failed.push(relative.clone());
             continue;
         }
@@ -4745,6 +4869,7 @@ fn restore_checkpoint(root: &Path, checkpoint: &Checkpoint, measured: &Value) ->
         };
         let now = document_hash(root, relative).map(|v| json!(v));
         if !written || now.as_ref().ok() != Some(&wanted) {
+            existing_failed |= bytes.is_some();
             failed.push(relative.clone());
         }
     }
@@ -4925,6 +5050,10 @@ fn catch_up_to_remote(
         RemoteRange::Blocked => return Ok(CatchUp::Cannot),
         RemoteRange::Clear => {}
     }
+    wait_for_index_lock(root);
+    if !unmoved(head_raw) {
+        return Ok(CatchUp::Moved);
+    }
     if let Some(e) = publish_budget_error(options, "merge") {
         return Ok(CatchUp::Postponed(e));
     }
@@ -4977,17 +5106,13 @@ fn discard_all_outputs(
 /// 各パスの index が、HEAD のまま（stage していない）か作業ツリーと同じ（stage 済みで、その後の変更が無い）か。
 /// 一部だけ stage したなど、どちらでもなければ偽（利用者の操作が混ざる可能性があるので stash に回す）。
 fn index_consistent_with_worktree(root: &Path, targets: &[String]) -> bool {
-    targets.iter().all(|p| {
-        let diff = |cached: bool| {
-            let mut args = vec!["--literal-pathspecs", "diff", "--name-only", "-z"];
-            if cached {
-                args.push("--cached");
-            }
-            args.extend(["--", p.as_str()]);
-            run_git(root, &args)
-        };
-        diff(true) == Some(vec![]) || diff(false) == Some(vec![])
-    })
+    match (
+        diff_names(root, &["--cached"], targets),
+        index_differs_from_worktree(root, targets),
+    ) {
+        (Some(staged), Some(differs)) => staged.is_disjoint(&differs),
+        _ => false,
+    }
 }
 /// 変更前から存在したパスについて、HEAD の内容が記録の変更前（`before`）と同じか。違えば HEAD へ戻しても
 /// 変更前にならない（戻しを始める前に確かめ、違うなら stash に回す）。読めなければ偽。`git restore` は改行を
@@ -5091,6 +5216,8 @@ fn stash_for_advanced_remote(
 ) -> Result<Option<String>> {
     let head: String = s(state, "head").chars().take(12).collect();
     let name = format!("Scriptura: maintenance output ({head})");
+    // 下の `restore`・`rm`・`stash` は index.lock を取る。先に待ち、待った後の内容で対象と扱いを決める。
+    wait_for_index_lock(root);
     // 対象は、実在する変更（追跡済みの変更・削除、未追跡の新規）だけに絞る。存在しない・変更の無いパスを
     // 渡すと、stash が失敗するか、無関係な stash を指してしまう。パスは glob として解釈させない。
     let mut status = vec![
@@ -5295,10 +5422,30 @@ fn rebase_own_commit(
         return Ok(Rebase::Cannot);
     };
     let message = gt(root, &["log", "-1", "--format=%B", &commit])?;
-    let rebased = gt(
-        root,
-        &["commit-tree", &tree, "-p", remote_head, "-m", &message],
-    )?;
+    // `commit-tree` は `commit.gpgSign` を読まない。元の commit に署名があるときは署名し直し、失敗したら
+    // 無署名では続けない（元の commit は残る）。
+    let original = git(root, &["cat-file", "commit", &commit])?;
+    let signed = original
+        .split(|b| *b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "));
+    let mut args = vec!["commit-tree", &tree, "-p", remote_head, "-m", &message];
+    if signed {
+        args.push("-S");
+    }
+    let Ok(rebased) = gt(root, &args) else {
+        return Ok(Rebase::Cannot);
+    };
+    // index.lock を待ち、待つ間に HEAD やブランチが動いていないことを確かめる。
+    wait_for_index_lock(root);
+    if run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).as_deref() != Some(branch_raw)
+        || rt(root, &["rev-parse", "HEAD"]).as_deref() != Some(commit.as_str())
+    {
+        return Ok(Rebase::Cannot);
+    }
+    // 更新時刻だけが違うファイルは `read-tree` が "not uptodate" で拒むので、index の stat 情報を取り直す
+    // （内容が違うファイルがあれば終了コードは 0 以外だが、判定は `read-tree` に任せる）。
+    let _ = git(root, &["update-index", "-q", "--refresh"]);
     // 作業ツリーと index を新しい commit に合わせる。その後 ref を、古い commit との比較付きで動かす。
     if let Err(e) = git(root, &["read-tree", "-m", "-u", &commit, &rebased]) {
         return Ok(if e.starts_with("git exit") {
@@ -5309,6 +5456,8 @@ fn rebase_own_commit(
     }
     let reference_name = format!("refs/heads/{branch}");
     if git(root, &["update-ref", &reference_name, &rebased, &commit]).is_err() {
+        // 戻してよいかは `read-tree` の 2 本立ての照合が確かめる。
+        wait_for_index_lock(root);
         if git(root, &["read-tree", "-m", "-u", &rebased, &commit]).is_err() {
             // 作業ツリーが新しい commit のまま戻せなかった。差のあるパスを知らせる。
             let paths = rt(
@@ -5830,7 +5979,12 @@ fn worker_stage(stage: WorkerStage<'_>) -> Result<Option<String>> {
             .map(|g| g.dir.clone())
             .collect();
         let outcome = run_worker_outcome(root, &prompt, &allowed, &grant_dirs, options, timeout);
-        crate::activity::phase("checking");
+        // 失敗・期限切れは AI 編集の段階で止まったものとして扱う（検査に進んだとは見せない）。
+        if outcome.is_none() {
+            crate::activity::phase("checking");
+        } else {
+            crate::activity::worker_ended();
+        }
         // 終了を確認できないタイムアウトは、何も戻さず従来どおり停止する（子孫がまだ書くかもしれない）。
         if let Some(failure) = outcome.as_ref().filter(|f| f.timed_out && !f.confirmed) {
             // phase は worker_running のまま。同じ対象コミットでは hook から再実行しない印を残す
@@ -6504,6 +6658,7 @@ pub fn publish_locked_with(
             let status = run_git(
                 root,
                 &[
+                    "--literal-pathspecs",
                     "status",
                     "--porcelain",
                     "--untracked-files=all",
@@ -6775,6 +6930,17 @@ pub fn publish_locked_with(
             return fail(path, &mut state, crate::t!("maint.index_changed"));
         }
     }
+    if s(&state, "phase") == "staged" && !s(&state, "index").starts_with("ls:") {
+        // 旧形式（木の sha）の記録は、リモートへ追いつくと合わなくなる。照合が済んだ今の内容で、出力のパスだけの
+        // 記録へ替える（追いつきは出力のパスに触れないので、以後は取り直さない。取り直すと、その間の利用者の stage を
+        // 自分のものとして記録してしまう）。
+        let record = index_record(root, &changed)?;
+        if !index_matches_record(root, &s(&state, "index"), &changed) {
+            return fail(path, &mut state, crate::t!("maint.index_changed"));
+        }
+        state["index"] = json!(record);
+        save_publication(path, &mut state)?;
+    }
     let mut args = vec![
         "--literal-pathspecs",
         "diff",
@@ -6903,10 +7069,6 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                     }
                     state["head"] = json!(remote_head);
                     expected_head = raw;
-                    if s(&state, "phase") == "staged" {
-                        // index の木は新しい HEAD の上のものに変わる。再開時の照合のため取り直す。
-                        state["index"] = json!(index_record(root, &changed)?);
-                    }
                     push_note(
                         &mut state,
                         crate::t!(
@@ -6967,6 +7129,10 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                 {
                     return stop_for_moved(path, &mut state, root, &changed, head_moved);
                 }
+                // 照合の後（追いつきの間など）に利用者が同じ文書を stage していれば、add で上書きしない。
+                if !staged_paths_clear(root, &changed) {
+                    return fail(path, &mut state, crate::t!("maint.staged_elsewhere"));
+                }
                 operation = "add";
                 prior_phase = s(&state, "phase");
                 crate::activity::phase("committing");
@@ -6982,7 +7148,7 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
             if let Some(e) = agents_layout_error(root, &size_dirs) {
                 // 出力を stage したまま残さない（利用者の次の commit に紛れ込むため）。差分は作業ツリーに
                 // 残し、出力のパスの stage だけを戻して add の前（ready）へ戻す。戻せなければ従来どおり残す。
-                if unstage_paths(root, &changed) {
+                if unstage_paths(root, &changed, &s(&state, "index")) {
                     state["phase"] = json!("ready");
                     drop_keys(&mut state, &["index"]);
                 }
@@ -7003,12 +7169,16 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                 // 利用者の次の commit に紛れ込まないよう、自分が stage した内容のままなら戻す（利用者が
                 // stage し直していれば触らない）。
                 if index_record(root, &changed).is_ok_and(|v| json!(v) == state["index"])
-                    && unstage_paths(root, &changed)
+                    && unstage_paths(root, &changed, &s(&state, "index"))
                 {
                     state["phase"] = json!("ready");
                     drop_keys(&mut state, &["index"]);
                 }
                 return stop_for_moved(path, &mut state, root, &changed, head_moved);
+            }
+            // `commit --only` は index を作業ツリーの内容で置き換えるので、利用者の stage があれば止める。
+            if !index_matches_record(root, &s(&state, "index"), &changed) {
+                return fail(path, &mut state, crate::t!("maint.index_changed"));
             }
             let mut a = vec![
                 "--literal-pathspecs",
@@ -7055,11 +7225,8 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                 let matches = if expected.is_null() {
                     git(root, &["ls-tree", &committed, "--", relative])?.is_empty()
                 } else {
-                    gt(root, &["rev-parse", &format!("{committed}:{relative}")])?
-                        == gt(
-                            root,
-                            &["hash-object", &format!("--path={relative}"), "--", relative],
-                        )?
+                    diff_names(root, &[&committed], std::slice::from_ref(relative))
+                        .is_some_and(|v| v.is_empty())
                 };
                 if !matches {
                     return fail(path, &mut state, crate::t!("maint.commit_content_differs"));
@@ -7089,6 +7256,8 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
                 root,
                 &[
                     "push",
+                    // `push.followTags` があると、利用者がまだ送っていない注釈付きタグまで送られる。
+                    "--no-follow-tags",
                     &remote,
                     &format!("{}:{reference}", s(&state, "commit")),
                 ],
@@ -7142,13 +7311,14 @@ fn publish_stage(stage: PublishStage<'_>) -> Result<Option<String>> {
             }
             if operation == "add" {
                 // add／write-tree の確定した失敗。git add は一部のパスを stage して失敗することがあるので、
-                // 文書のパスだけ HEAD の内容へ戻す。戻せたら add の前へ、戻せなければ自動再処理を止める。
+                // 自分が stage したパスだけ HEAD の内容へ戻す（利用者が同時に stage した内容は消さない。残っていれば
+                // 次の回に `maint.staged_elsewhere` で止まる）。戻せたら add の前へ、戻せなければ自動再処理を止める。
                 let from = if prior_phase.is_empty() {
                     "ready".to_string()
                 } else {
                     prior_phase.clone()
                 };
-                if unstage_paths(root, &changed) {
+                if unstage_failed_add(root, &changed, &state["after"]) {
                     state["phase"] = json!(from);
                     drop_keys(&mut state, &["index"]);
                     return fail(
@@ -7344,6 +7514,106 @@ mod catch_up_tests {
         assert_eq!(edited, "2");
     }
 
+    #[test]
+    fn a_stage_made_while_waiting_for_the_index_lock_is_not_reset() {
+        let dir = repo("restage");
+        let paths = ["AGENTS.md".to_owned()];
+        fs::write(dir.join("AGENTS.md"), "output").unwrap();
+        git(&dir, &["add", "AGENTS.md"]);
+        // 利用者の git add が index.lock を持っている状態を作り、待ちの間に確定させる。
+        let index = dir.join(".git/index");
+        let ours = fs::read(&index).unwrap();
+        let recorded = super::index_record(&dir, &paths).unwrap();
+        fs::write(dir.join("AGENTS.md"), "user").unwrap();
+        git(&dir, &["add", "AGENTS.md"]);
+        let lock = dir.join(".git/index.lock");
+        fs::rename(&index, &lock).unwrap();
+        fs::write(&index, ours).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            fs::rename(&lock, &index).unwrap();
+        });
+        let waited = super::unstage_paths(&dir, &paths, &recorded);
+        holder.join().unwrap();
+        // 呼ばれる前に確定していた利用者の stage も同じ。
+        let settled = super::unstage_paths(&dir, &paths, &recorded);
+        let staged = git(&dir, &["show", ":AGENTS.md"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((waited, settled), (false, false));
+        assert_eq!(staged, "user");
+    }
+
+    #[test]
+    fn a_failed_add_only_unstages_what_scriptura_staged() {
+        let dir = repo("failed-add");
+        let paths = ["AGENTS.md".to_owned(), "B1.md".to_owned()];
+        fs::write(dir.join("AGENTS.md"), "output a").unwrap();
+        fs::write(dir.join("B1.md"), "user").unwrap();
+        git(&dir, &["add", "AGENTS.md", "B1.md"]);
+        fs::write(dir.join("B1.md"), "output b").unwrap();
+        let mut after = json!({"AGENTS.md": super::hash(b"output a"), "B1.md": "changed later"});
+        // 作業ツリーが記録の出力でなければ、誰の stage か決められないので触らない。
+        assert!(!super::unstage_failed_add(&dir, &paths, &after));
+        after["B1.md"] = json!(super::hash(b"output b"));
+        let done = super::unstage_failed_add(&dir, &paths, &after);
+        let staged = git(&dir, &["diff", "--cached", "--name-only"]);
+        let kept = git(&dir, &["show", ":B1.md"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(done);
+        assert_eq!((staged.as_str(), kept.as_str()), ("B1.md", "user"));
+    }
+
+    #[test]
+    fn a_path_removed_only_from_the_index_is_not_taken_for_an_output() {
+        let dir = repo("rm-cached");
+        let paths = ["B1.md".to_owned()];
+        fs::write(dir.join("B1.md"), "output").unwrap();
+        git(&dir, &["rm", "-q", "--cached", "B1.md"]);
+        let consistent = super::index_consistent_with_worktree(&dir, &paths);
+        let after = json!({"B1.md": super::hash(b"output")});
+        let done = super::unstage_failed_add(&dir, &paths, &after);
+        let staged = git(&dir, &["diff", "--cached", "--name-status"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((consistent, done), (false, true));
+        assert_eq!(staged, "D\tB1.md");
+    }
+
+    #[test]
+    fn an_output_removed_only_from_the_index_is_stashed_not_discarded() {
+        let dir = repo("rm-cached-stash");
+        fs::write(dir.join("B1.md"), "output").unwrap();
+        git(&dir, &["rm", "-q", "--cached", "B1.md"]);
+        let state = record(&dir, &["B1.md"], &["B1.md"]);
+        let state = run_stash(&dir, state, &["B1.md"], false);
+        let stashes = git(&dir, &["stash", "list"]);
+        let status = git(&dir, &["status", "--porcelain"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(state["phase"], "complete", "{state}");
+        assert_eq!(stashes.lines().count(), 1, "{state}");
+        assert_eq!(status, "");
+    }
+
+    #[test]
+    fn a_failed_add_is_unstaged_for_crlf_documents_and_deletions() {
+        let dir = repo("failed-add-crlf");
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        fs::write(dir.join("AGENTS.md"), "a\r\nb\r\n").unwrap();
+        git(&dir, &["commit", "-am", "crlf"]);
+        // index に CRLF がある文書を、git add は autocrlf でも変換しない。
+        git(&dir, &["config", "core.autocrlf", "true"]);
+        let output = "a\r\nc\r\n";
+        fs::write(dir.join("AGENTS.md"), output).unwrap();
+        fs::remove_file(dir.join("B1.md")).unwrap();
+        git(&dir, &["add", "AGENTS.md", "B1.md"]);
+        let after = json!({"AGENTS.md": super::hash(output.as_bytes()), "B1.md": null});
+        let paths = ["AGENTS.md".to_owned(), "B1.md".to_owned()];
+        let done = super::unstage_failed_add(&dir, &paths, &after);
+        let staged = git(&dir, &["diff", "--cached", "--name-only"]);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(done);
+        assert_eq!(staged, "");
+    }
+
     /// 保守の記録（`before` / `after`）を、現在の作業ツリーの内容から作る（`before` は HEAD の内容）。
     fn record(dir: &std::path::Path, head_files: &[&str], changed: &[&str]) -> serde_json::Value {
         let mut before = serde_json::Map::new();
@@ -7374,8 +7644,8 @@ mod catch_up_tests {
         }
         let state_dir = std::env::temp_dir().join(format!(
             "scriptura-discard-{}-{}",
-            paths.join("_"),
-            std::process::id()
+            std::process::id(),
+            uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&state_dir).unwrap();
         let changed: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();

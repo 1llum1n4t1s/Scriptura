@@ -216,10 +216,11 @@ fn update(p: &Parsed) -> R {
 fn unix_time(value: &Value) -> String {
     value
         .as_i64()
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
         .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+            jiff::tz::TimeZone::system()
+                .to_datetime(time)
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })
         .unwrap_or_else(|| crate::t!("cli.none").into())
@@ -639,8 +640,8 @@ fn render_recover(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 fn unix_to_rfc3339(secs: f64) -> Value {
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .map(|t| json!(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+    jiff::Timestamp::from_second(secs as i64)
+        .map(|t| json!(t.to_string()))
         .unwrap_or(Value::Null)
 }
 

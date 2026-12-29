@@ -797,6 +797,17 @@ fn heading_check_reads_markdown_headings_outside_code_fences() {
     assert!(has_heading("# 概要\r\n", "概要"));
 }
 
+/// フェンスは同じ記号で開始以上の長さ・後ろが空白だけの行で閉じる。バッククォートの開始行の情報文字列に
+/// バッククォートがあれば開始ではない（行内コード）。
+#[test]
+fn heading_check_follows_fence_length_and_trailing_text() {
+    assert!(!has_heading("````\n```\n# A\n````\n", "A"));
+    assert!(has_heading("````\n```\n````\n# A\n", "A"));
+    assert!(has_heading("``` a ``` \n# A\n", "A"));
+    assert!(!has_heading("```\n``` rust\n# A\n```\n", "A"));
+    assert!(!has_heading("~~~ `x`\n# A\n~~~\n", "A"));
+}
+
 #[test]
 fn heading_check_ignores_leading_bom() {
     assert!(has_heading("\u{feff}# Title\n", "# Title"));
@@ -1874,6 +1885,9 @@ fn split_dirs_are_kept_when_git_is_case_sensitive() {
     let mut kinds = resolve("[kinds.agents]\nmax_chars = 100\n", "\"AGENTS.md\"");
     assert!(!kinds::align_dir_cases(&root, &mut kinds));
     assert_eq!(kinds[0].split_dir.as_deref(), Some("docs/agents"));
+    let mut custom = resolve(ARCH, "\"architecture\"");
+    assert!(!kinds::align_dir_cases(&root, &mut custom));
+    assert_eq!(custom[0].paths, ["docs/ARCHITECTURE.md"]);
 }
 
 /// index の名前を正本にする（FS で大文字小文字だけ名前を変えても、git は index の名前で登録するため）。
@@ -1916,6 +1930,36 @@ fn split_dirs_follow_the_case_of_an_existing_folder() {
     assert_eq!(kinds::align_dir_case(&root, "docs/agents"), "Docs/Agents");
     // 実在しない部分はそのまま残す。
     assert_eq!(kinds::align_dir_case(&root, "other/x"), "other/x");
+}
+
+/// カスタム種類の `paths` も index を正本にそろえる（未作成の文書のフォルダー、index に別の綴りで残る
+/// ファイル名、FS の綴りが index と違う既存の文書）。
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn custom_paths_follow_the_case_in_the_index() {
+    let root = split_repo("case-custom");
+    write(&root, "Docs/Guide.md", "x");
+    write(&root, "Docs/Old.md", "x");
+    commit_all(&root);
+    fs::remove_file(root.join("Docs/Old.md")).unwrap();
+    // FS 上だけ `Docs` → `docs` に変える（git mv しない）。
+    fs::rename(root.join("Docs"), root.join("docs-tmp")).unwrap();
+    fs::rename(root.join("docs-tmp"), root.join("docs")).unwrap();
+    let mut kinds = resolve(
+        "[kinds.architecture]\nguidance = \"g\"\npaths = [\"docs/ARCHITECTURE.md\", \"docs/old.md\", \"docs/guide.md\"]\n",
+        "\"architecture\"",
+    );
+    // 整列の前でも、既存の文書は index の綴りで対象になる。
+    assert_eq!(
+        rel(&root, &other_scope(&root, &kinds)[&kinds[0].document]),
+        ["Docs/Guide.md"]
+    );
+    assert!(kinds::align_dir_cases(&root, &mut kinds));
+    assert_eq!(
+        kinds[0].paths,
+        ["Docs/ARCHITECTURE.md", "Docs/Old.md", "Docs/Guide.md"]
+    );
+    assert!(!kinds::align_dir_cases(&root, &mut kinds));
 }
 
 #[test]

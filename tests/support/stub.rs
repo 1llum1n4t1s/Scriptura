@@ -58,6 +58,19 @@ fn main() {
         if let Ok(seconds) = env::var("HOOK_STUB_SLEEP") {
             std::thread::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(0)));
         }
+        // テストが指定のファイルを作るまで待つ（実行中の割り込みを、固定の時間に頼らず順序づける）。
+        if let Some(path) = env::var_os("HOOK_STUB_WAIT_FOR") {
+            let path = PathBuf::from(path);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "waited too long for {}",
+                    path.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         // 起動回数を数え、各回のプロンプトを `<HOOK_STUB_PROMPT>.<n>` に残す（再実行のテスト用）。
         let prompt_path = PathBuf::from(env::var_os("HOOK_STUB_PROMPT").unwrap());
         let count_path = prompt_path.with_extension("runs");
@@ -307,6 +320,16 @@ fn main() {
             .with_file_name(format!("pipe-parent{}", env::consts::EXE_SUFFIX));
         let c = scriptura::process::command(exe.to_str().unwrap());
         let _ = scriptura::process::capture(c, None, std::time::Duration::from_secs(60), true);
+    } else if role == "gpg" {
+        // `gpg.program` の代役。署名（`-bsau`）は固定の署名を返し、検証は固定文だけを出して成功する。
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        if args.iter().any(|a| a == "-bsau") {
+            println!("-----BEGIN PGP SIGNATURE-----\n\nfake\n-----END PGP SIGNATURE-----");
+            eprintln!("[GNUPG:] SIG_CREATED D 1 8 00 0 0000000000000000");
+        } else {
+            eprintln!("gpg: fake signature check");
+        }
     } else if role == "git" {
         if args.iter().any(|a| a == "push") && env::var("HOOK_GIT_FAIL_PUSH").is_ok()
             || args.iter().any(|a| a == "commit") && env::var("HOOK_GIT_FAIL_COMMIT").is_ok()

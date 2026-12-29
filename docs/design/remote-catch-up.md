@@ -5,7 +5,7 @@
 ## 追いつく
 
 - 条件: HEAD とブランチが開始時のまま、`head` がリモート先頭の祖先、`git diff --no-renames --name-only <head> <リモート先頭>` が記録（`before`）の許可文書の全パスと重ならない（worker が変えていない許可文書も含む。追いついた後の確認で「文書が変わった」になるため）。
-- `git fetch --no-tags --refmap= <remote> <ref>` のあと `git merge --ff-only --no-autostash` で進め、記録の `head` と HEAD の期待値（staged なら `index` も `write-tree` で）を取り直して commit・push へ進む（`maint.remote_caught_up`）。
+- `git fetch --no-tags --refmap= <remote> <ref>` のあと `git merge --ff-only --no-autostash` で進め、記録の `head` と HEAD の期待値を取り直して commit・push へ進む（`maint.remote_caught_up`）。staged の `index` は取り直さない（追いつきは出力のパスに触れず、取り直すと間に入った利用者の stage を自分のものとして記録するため）。旧形式（木の sha）の記録は、追いつく前の照合の直後に `ls:` 形式へ替える。
   - `--refmap=` は追跡ブランチを動かさない（動かすと、後で失敗したとき poll が再開しなくなる）。`--no-autostash` は `merge.autoStash` で未コミットの編集が混ざるのを防ぐ。
   - merge は期限 120 秒の `git()` で、結果は HEAD で確かめる（post-merge の hook で期限を超えても HEAD だけ進んだ状態を見落とさない）。`read-tree -m -u` ＋ `update-ref` は、`merge --ff-only` の「衝突したら何も動かさない」を失うため採らない。
 - 進めた後にまたリモートが進んでいたら繰り返す（最大 `REMOTE_CATCH_UP_MAX` = 2 回）。各 git の前に残り時間を見て、足りなければ見送る（出力は次の再開で公開まで進む）。

@@ -284,6 +284,55 @@ fn missing_keys_fall_back_to_english_then_to_the_key_and_placeholders_fill_once(
     );
 }
 
+/// 使い方は、廃止していないコマンドだけを実際の引数の形で案内する。
+#[test]
+fn cli_help_lists_the_current_commands_in_every_language() {
+    let retired = ["enable", "disable", "review", "apply", "discard"];
+    for language in Language::ALL {
+        let help = &dictionary(language)["cli.help"];
+        let listed = |form: &str| help.contains(&format!("\n  {form}"));
+        for command in scriptura::cli::COMMANDS {
+            assert_eq!(
+                listed(command),
+                !retired.contains(command),
+                "{}: {command}",
+                language.tag()
+            );
+        }
+        for form in [
+            "watch list ",
+            "watch add --path ",
+            "watch remove --path ",
+            "watch exclude add --path ",
+            "watch exclude remove --path ",
+            "watch branches set <branch>...",
+            "watch branches reset ",
+        ] {
+            assert!(listed(form), "{}: {form}", language.tag());
+        }
+    }
+}
+
+/// 廃止した `enable` / `disable` を案内する文言は、どのキーにも無い。
+#[test]
+fn no_message_guides_to_the_retired_registration_commands() {
+    let forms = [
+        "scriptura enable",
+        "scriptura disable",
+        "enable --",
+        "disable --",
+        "\n  enable ",
+        "\n  disable ",
+    ];
+    for language in Language::ALL {
+        for (key, text) in dictionary(language) {
+            for form in forms {
+                assert!(!text.contains(form), "{} {key}: {form:?}", language.tag());
+            }
+        }
+    }
+}
+
 #[test]
 fn scoped_language_applies_only_inside_the_closure() {
     let before = locale::current();

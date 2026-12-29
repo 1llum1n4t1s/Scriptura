@@ -294,32 +294,79 @@ fn align_dir_with_index(root: &Path, dir: &str, tracked_dirs: &BTreeSet<String>)
     out.join("/")
 }
 
-/// 種類の分割先・統合元を実在の名前（index を正本、無ければ FS）へそろえる。変えたら true。
-/// git が大文字小文字を区別するときは何もしない。
+/// index（`git ls-files`）のファイルと、そのフォルダー。
+struct Tracked {
+    files: BTreeSet<String>,
+    dirs: BTreeSet<String>,
+}
+
+fn tracked(root: &Path) -> Tracked {
+    let mut out = Tracked {
+        files: BTreeSet::new(),
+        dirs: BTreeSet::new(),
+    };
+    if let Some(list) = crate::maintenance::run_git(root, &["ls-files", "-z"]) {
+        for file in String::from_utf8_lossy(&list)
+            .split('\0')
+            .filter(|f| !f.is_empty())
+        {
+            let mut end = 0;
+            while let Some(pos) = file[end..].find('/') {
+                end += pos;
+                out.dirs.insert(file[..end].to_string());
+                end += 1;
+            }
+            out.files.insert(file.to_string());
+        }
+    }
+    out
+}
+
+/// 文書のパスを実在の名前へそろえる。index にあるファイル（作業ツリーに無くても）はその綴り、無ければ
+/// フォルダー部分を index 正本でそろえ、ファイル名は FS の実在の名前にする。
+fn align_file_with_index(root: &Path, path: &str, tracked: &Tracked) -> String {
+    if tracked.files.contains(path) {
+        return path.to_string();
+    }
+    let lower = path.to_lowercase();
+    let mut found = tracked.files.iter().filter(|f| f.to_lowercase() == lower);
+    if let (Some(file), None) = (found.next(), found.next()) {
+        return file.clone();
+    }
+    match path.rsplit_once('/') {
+        Some((dir, name)) => {
+            let dir = align_dir_with_index(root, dir, &tracked.dirs);
+            let name = align_path_case(&root.join(&dir), name);
+            format!("{dir}/{name}")
+        }
+        None => align_path_case(root, path),
+    }
+}
+
+/// 種類の分割先・統合元とカスタム種類の `paths` を実在の名前（index を正本、無ければ FS）へそろえる。
+/// 変えたら true。git が大文字小文字を区別するときは何もしない。
 pub fn align_dir_cases(root: &Path, kinds: &mut [ResolvedKind]) -> bool {
     if !git_ignores_case(root) {
         return false;
     }
-    let mut tracked_dirs: BTreeSet<String> = BTreeSet::new();
-    if let Some(list) = crate::maintenance::run_git(root, &["ls-files", "-z"]) {
-        for file in String::from_utf8_lossy(&list).split('\0') {
-            let mut end = 0;
-            while let Some(pos) = file[end..].find('/') {
-                end += pos;
-                tracked_dirs.insert(file[..end].to_string());
-                end += 1;
-            }
-        }
-    }
+    let tracked = tracked(root);
     let mut changed = false;
     for kind in kinds.iter_mut() {
         for dir in [&mut kind.split_dir, &mut kind.merge_dir]
             .into_iter()
             .flatten()
         {
-            let aligned = align_dir_with_index(root, dir, &tracked_dirs);
+            let aligned = align_dir_with_index(root, dir, &tracked.dirs);
             if aligned != *dir {
                 *dir = aligned;
+                changed = true;
+            }
+        }
+        // 組み込みの種類の対象は固定の名前で、`paths` を持たない。
+        for path in kind.paths.iter_mut() {
+            let aligned = align_file_with_index(root, path, &tracked);
+            if aligned != *path {
+                *path = aligned;
                 changed = true;
             }
         }
@@ -1068,6 +1115,9 @@ fn path_state(root: &Path, rel: &str) -> PathState {
 /// リンクやディレクトリは含めない（許可パスにもプロンプトにも出さない）。
 pub fn other_scope(root: &Path, kinds: &[ResolvedKind]) -> BTreeMap<Document, Vec<PathBuf>> {
     let mut out = BTreeMap::new();
+    // git が大文字小文字を区別しないときは、FS の名前より index の名前を正本にする（従来 3 種だけの
+    // 構成では git を呼ばない）。
+    let mut index: Option<Option<Tracked>> = None;
     for kind in kinds {
         if matches!(
             kind.document,
@@ -1078,7 +1128,12 @@ pub fn other_scope(root: &Path, kinds: &[ResolvedKind]) -> BTreeMap<Document, Ve
         let files: Vec<PathBuf> = default_paths(kind)
             .iter()
             .filter(|p| matches!(path_state(root, p), PathState::File))
-            .map(|p| root.join(align_path_case(root, p)))
+            .map(|p| {
+                match index.get_or_insert_with(|| git_ignores_case(root).then(|| tracked(root))) {
+                    Some(tracked) => root.join(align_file_with_index(root, p, tracked)),
+                    None => root.join(align_path_case(root, p)),
+                }
+            })
             .collect();
         out.insert(kind.document.clone(), files);
     }
@@ -1703,25 +1758,15 @@ pub fn has_heading(text: &str, wanted: &str) -> bool {
     } else {
         (None, wanted)
     };
-    let mut fence: Option<char> = None;
+    let mut fence = None;
     for line in text.lines() {
+        // フェンスの判定は CHANGELOG の節分割と共通。
+        if crate::changelog::step_fence(&mut fence, line) || fence.is_some() {
+            continue;
+        }
         let trimmed = line.trim_start();
-        // 先頭 3 文字までのインデントだけがフェンス・見出しとして有効（CommonMark）。
+        // 先頭 3 文字までのインデントだけが見出しとして有効（CommonMark）。
         if line.len() - trimmed.len() > 3 {
-            continue;
-        }
-        if let Some(marker) = ['`', '~']
-            .into_iter()
-            .find(|m| trimmed.starts_with(&m.to_string().repeat(3)))
-        {
-            match fence {
-                None => fence = Some(marker),
-                Some(open) if open == marker => fence = None,
-                _ => {}
-            }
-            continue;
-        }
-        if fence.is_some() {
             continue;
         }
         let depth = trimmed.chars().take_while(|c| *c == '#').count();

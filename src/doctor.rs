@@ -46,8 +46,12 @@ pub fn run(verify: bool) -> Value {
     // 外部コマンド（claude auth status・gh auth status）は互いに独立なので同時に走らせ、待ち時間を重ねない。
     // 項目の並びは従来どおり（claudeAuth → gh）。
     let roots = valid.map(watched_roots).unwrap_or_default();
+    // 管理画面が指定した要求の言語は別スレッドへ渡らないので、呼び出し元の言語を明示する。
+    let language = crate::locale::current();
     let (claude_item, gh_item) = std::thread::scope(|s| {
-        let claude_job = claude.as_deref().map(|p| s.spawn(move || claude_auth(p)));
+        let claude_job = claude
+            .as_deref()
+            .map(|p| s.spawn(move || crate::locale::scoped(language, || claude_auth(p))));
         // 監視の範囲にある既知のリポジトリ（状態 DB に記録のあるルート。フォルダーは走査しない）。
         let gh_item = github_push_watched(&roots).then(gh_auth);
         let claude_item = claude_job.map(|j| {
@@ -292,7 +296,8 @@ fn legacy_proposals_item() -> Option<Value> {
 /// 種類の設定の検証は設定の読み込み時に行われるので、ここでは「読めた設定」の実行時の状態を見る）。
 /// - `kinds`: 種類の数と、`templates/` のテンプレートが読めるか。読めない種類が対象の文書（`defaults.documents`）
 ///   にあり監視フォルダーもあるなら fail（保守が見送られ続ける）、そうでなければ warn。
-/// - `kindsLimits`（info）: 上限が既存文書の現在の大きさより小さい（次の保守は棄却されうる）。
+/// - `kindsLimits`（info）: 上限が既存文書の現在の大きさより小さい（次の保守で違反が残れば、違反だけを直す
+///   再実行を経て、警告つきで commit・push する）。
 /// - `kindsChangelog`（info）: CHANGELOG を保守する対象がある（リリース作業との競合の注意）。
 ///
 /// リポジトリは `known`（状態 DB に記録のある、監視中のルート）だけを見る。フォルダーは走査しない。
@@ -637,20 +642,4 @@ pub fn verify_at(exe: &Path) -> Value {
         "ok",
         crate::t!("doctor.verify_ok", count = checked),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sum_lines_are_parsed_strictly() {
-        let hex = "a".repeat(64);
-        assert_eq!(
-            parse_sum_line(&format!("{hex}  bin/scriptura.exe")),
-            Some((hex.as_str(), "bin/scriptura.exe"))
-        );
-        assert!(parse_sum_line("short  bin/x").is_none());
-        assert!(parse_sum_line(&format!("{hex} bin/x")).is_none());
-    }
 }

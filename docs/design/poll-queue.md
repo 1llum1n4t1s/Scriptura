@@ -3,7 +3,7 @@
 `src/queue.rs`、状態 DB の `poll_queue` 表。ロックを取れなかった push を、次にロックを取った hook が続けて処理するための印。`CREATE TABLE IF NOT EXISTS` で足し、表を作れなくても保守は止めない。
 
 - 行はリポジトリごとに 1 つ（鍵は正規化した `repo_root`）。登録のたびに上書きして `generation` を 1 増やし、`enqueued_at` と `attempts` は保つ。ほかの列は `waiter_pid`・`waiter_started`・`deadline_at`・`updated_at`・`last_message`。待つ登録は待ち手（PID と開始時刻）と締め切りを差し替え、待たない登録（旧 Stop）と識別値が取れないときは既存の値を保つ。
-- ロックを持った hook は自分のリポジトリを先に処理し、保守を始めた時点の `generation` 以下の自分の行を消す。そのあと列を古い順に処理する（`drain_queue`）。行ごとに `attempts` を 1 増やし、設定を読み直して処理し、結果を `maint.queued_result` で知らせる。締め切りは自分のものを使い、延ばさない。
+- ロックを持った hook は自分のリポジトリを先に処理し、保守を始めた時点の `generation` 以下の自分の行を消す。そのあと列を古い順に処理する（`drain_queue`）。行ごとに `attempts` を 1 増やし、設定を読み直して処理し、結果を `maint.queued_result` で知らせる。締め切りは自分のものを使い、延ばさない。自分の処理が失敗（Err）しても列は処理し、列の通知があれば `maint.hook_internal_error` と一緒に知らせる（通知が無ければ Err のまま返す）。
 - 行を消すのは `generation` が取り出した時と同じときだけ。同じ（リポジトリ, `generation`）は 1 プロセスで 1 回だけ処理する。
 - 列の処理をやめる: `worker_budget` の残りが足りない。worker の期限が縮む状況で、生きている待ち手の締め切りが自分より後なら、その行だけ飛ばして任せる。
 - 見送った回（`PollReport.postponed`。`hook_budget_postponed`・公開の見送り・期限を縮めた worker の期限切れ）は行を残し `last_message` だけ更新する。

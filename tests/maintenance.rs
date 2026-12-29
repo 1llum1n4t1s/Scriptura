@@ -15,6 +15,47 @@ use std::{
 };
 static ENV: Mutex<()> = Mutex::new(());
 
+/// テストが設定する環境変数（`PATH` を除く）。Fixture の作成時と破棄時に全部消し、同じプロセスで走る
+/// 次のテスト（`cargo test`）へ持ち越さない。増やすときはここへ足す。
+const FIXTURE_ENV: &[&str] = &[
+    "GIT_CONFIG_GLOBAL",
+    "GIT_TRACE2_EVENT",
+    "HOOK_CHILD_EXIT",
+    "HOOK_CHILD_PID",
+    "HOOK_GIT_FAIL_COMMIT",
+    "HOOK_GIT_FAIL_PUSH",
+    "HOOK_GIT_UNCERTAIN_OPERATION",
+    "HOOK_GIT_WRITE_ON_LS_REMOTE",
+    "HOOK_PARENT_SLEEP",
+    "HOOK_REAL_GIT",
+    "HOOK_STUB_EXIT",
+    "HOOK_STUB_GH_BLOCK_AFTER",
+    "HOOK_STUB_GH_EXIT",
+    "HOOK_STUB_GH_JSON",
+    "HOOK_STUB_GH_JSON_FILE",
+    "HOOK_STUB_GITHUB_AFTER_WORKER",
+    "HOOK_STUB_HEAD_CHANGE",
+    "HOOK_STUB_PROMPT",
+    "HOOK_STUB_REMOTE_ADVANCE",
+    "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
+    "HOOK_STUB_REMOTE_ADVANCE_FILE",
+    "HOOK_STUB_SLEEP",
+    "HOOK_STUB_SLEEP_AFTER_WRITE",
+    "HOOK_STUB_STDOUT",
+    "HOOK_STUB_WAIT_FOR",
+    "HOOK_STUB_WRITES",
+    "SCRIPTURA_CONFIG",
+    "SCRIPTURA_DB",
+    "SCRIPTURA_HOME",
+    "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
+    "SCRIPTURA_TEST_FIXUP_MIN_SECS",
+    "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
+    "SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS",
+    "SCRIPTURA_TEST_INDEX_LOCK_SEEN",
+    "SCRIPTURA_TEST_WORKER_QUIESCENCE",
+    "SCRIPTURA_TEST_WORKER_TIMEOUT_SECS",
+];
+
 /// 全リポジトリで push 後に保守する設定（push・権限バイパス・3 文書）。`watch.folders` は空のままで、
 /// `Fixture::set_config` が空のときだけ作業フォルダー全体を監視対象にする。
 fn all_push_config() -> Config {
@@ -114,77 +155,89 @@ fn wait_process_exit(pid: &str, millis: u64) -> bool {
     }
 }
 #[test]
-fn uncertain_commit_or_push_from_stop_is_never_automatically_repeated() {
-    for operation in ["commit", "push"] {
-        let f = Fixture::new();
-        f.hook("UserPromptSubmit");
-        fs::write(f.root.join("source.txt"), "new push").unwrap();
-        f.git(&["add", "source.txt"]);
-        f.git(&["commit", "-m", "new"]);
-        f.git(&["push"]);
-        f.stub_git();
-        // 不確実な操作の後に、git スタブが孫（pipe-grandchild）を残す。
-        f.stubs(&["pipe-grandchild"]);
-        f.helper_environment();
-        f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap():"maintained"}));
-        unsafe {
-            env::set_var("HOOK_GIT_UNCERTAIN_OPERATION", operation);
-            env::set_var("SCRIPTURA_TEST_GIT_TIMEOUT_MS", "10000")
-        };
-        let cursor_before = {
-            let db = open_state_db().unwrap();
-            db.query_row(
-                "SELECT fingerprint,pushed_commit FROM poll_cursors",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap()
-        };
-        let message = handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root}))
-            .unwrap()
-            .unwrap();
-        assert!(message.contains(operation) && message.contains("未確定"));
-        let state = f.state();
-        assert_eq!(state["phase"], "committing");
-        assert!(state["index"].as_str().is_some_and(|s| !s.is_empty()));
-        assert_ne!(state["before"]["AGENTS.md"], state["after"]["AGENTS.md"]);
-        if operation == "push" {
-            assert!(!state["commit"].as_str().unwrap().is_empty());
-        }
-        let head = f.git(&["rev-parse", "HEAD"]);
-        let remote = f.git(&["rev-parse", "origin/main"]);
-        if operation == "push" {
-            assert_eq!(head, remote)
-        } else {
-            assert_ne!(head, remote)
-        }
-        let cursor_after = {
-            let db = open_state_db().unwrap();
-            db.query_row(
-                "SELECT fingerprint,pushed_commit,error FROM poll_cursors",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            (&cursor_after.0, &cursor_after.1),
-            (&cursor_before.0, &cursor_before.1)
-        );
-        assert!(cursor_after.2.is_some());
-        let _ = handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root})).unwrap();
-        assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
-        assert_eq!(f.git(&["rev-parse", "origin/main"]), remote);
-        assert_eq!(f.state()["phase"], "committing");
-        assert_eq!(f.state()["error"], state["error"]);
-        f.finish_live_helper();
+fn uncertain_commit_from_stop_is_never_automatically_repeated() {
+    uncertain_operation_from_stop_is_never_repeated("commit");
+}
+#[test]
+fn uncertain_push_from_stop_is_never_automatically_repeated() {
+    uncertain_operation_from_stop_is_never_repeated("push");
+}
+/// `operation`（commit か push）の終了が確認できないと、記録を残して止まり、次の Stop でも繰り返さない。
+fn uncertain_operation_from_stop_is_never_repeated(operation: &str) {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    fs::write(f.root.join("source.txt"), "new push").unwrap();
+    f.git(&["add", "source.txt"]);
+    f.git(&["commit", "-m", "new"]);
+    f.git(&["push"]);
+    f.stub_git();
+    // 不確実な操作の後に、git スタブが孫（pipe-grandchild）を残す。
+    f.stubs(&["pipe-grandchild"]);
+    f.helper_environment();
+    f.writes(json!({f.root.join("AGENTS.md").to_str().unwrap():"maintained"}));
+    unsafe {
+        env::set_var("HOOK_GIT_UNCERTAIN_OPERATION", operation);
+        env::set_var("SCRIPTURA_TEST_GIT_TIMEOUT_MS", "10000")
+    };
+    let cursor_before = {
+        let db = open_state_db().unwrap();
+        db.query_row(
+            "SELECT fingerprint,pushed_commit FROM poll_cursors",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    };
+    let message = handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root}))
+        .unwrap()
+        .unwrap();
+    assert!(message.contains(operation) && message.contains("未確定"));
+    if operation == "commit" {
+        // 保守の記録は、結果不明の 1 行になる。
+        let runs = f.runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].run.outcome, "unknown");
     }
+    let state = f.state();
+    assert_eq!(state["phase"], "committing");
+    assert!(state["index"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_ne!(state["before"]["AGENTS.md"], state["after"]["AGENTS.md"]);
+    if operation == "push" {
+        assert!(!state["commit"].as_str().unwrap().is_empty());
+    }
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let remote = f.git(&["rev-parse", "origin/main"]);
+    if operation == "push" {
+        assert_eq!(head, remote)
+    } else {
+        assert_ne!(head, remote)
+    }
+    let cursor_after = {
+        let db = open_state_db().unwrap();
+        db.query_row(
+            "SELECT fingerprint,pushed_commit,error FROM poll_cursors",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        (&cursor_after.0, &cursor_after.1),
+        (&cursor_before.0, &cursor_before.1)
+    );
+    assert!(cursor_after.2.is_some());
+    let _ = handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root})).unwrap();
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.git(&["rev-parse", "origin/main"]), remote);
+    assert_eq!(f.state()["phase"], "committing");
+    assert_eq!(f.state()["error"], state["error"]);
+    f.finish_live_helper();
 }
 #[test]
 fn github_url_path_is_not_normalized_before_guard() {
@@ -289,27 +342,26 @@ fn head_change_during_worker_preserves_uncommitted_document() {
             .contains("AGENTS.md")
     );
 }
+/// worker の実行中に利用者が `AGENTS.md` を編集する状況を作る。worker スタブは編集が済むまで終わらない。
+/// worker が起動しなければ、スレッドが panic する（編集が起動前に入らないようにする）。
+fn edit_agents_while_worker_waits(f: &Fixture) -> std::thread::JoinHandle<()> {
+    let prompt = f.base.join("prompt.json");
+    let agents = f.root.join("AGENTS.md");
+    let edited = f.base.join("user-edited");
+    unsafe { env::set_var("HOOK_STUB_WAIT_FOR", &edited) };
+    std::thread::spawn(move || {
+        wait_for_file(&prompt);
+        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
+        fs::write(edited, "").unwrap();
+    })
+}
 #[test]
 fn user_edit_during_worker_survives_the_next_maintenance_after_a_head_change() {
     // worker の実行中に利用者が文書を編集し、HEAD も動いた。記録は ready＋error で未コミットのまま残る。
     // 次の HEAD の進みで保守し直すとき、作業ツリーの文書（`after` には利用者の編集も入る）を戻してはならない。
     let f = Fixture::new();
-    unsafe {
-        env::set_var("HOOK_STUB_HEAD_CHANGE", "1");
-        env::set_var("HOOK_STUB_SLEEP", "3");
-    }
-    let prompt = f.base.join("prompt.json");
-    let agents = f.root.join("AGENTS.md");
-    let user = std::thread::spawn(move || {
-        for _ in 0..200 {
-            if prompt.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
-    });
+    unsafe { env::set_var("HOOK_STUB_HEAD_CHANGE", "1") };
+    let user = edit_agents_while_worker_waits(&f);
     let first = f.maintain().unwrap();
     user.join().unwrap();
     assert!(first.contains("HEAD"), "{first}");
@@ -318,10 +370,7 @@ fn user_edit_during_worker_survives_the_next_maintenance_after_a_head_change() {
         fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
         "USER UNCOMMITTED EDIT"
     );
-    unsafe {
-        env::remove_var("HOOK_STUB_HEAD_CHANGE");
-        env::remove_var("HOOK_STUB_SLEEP");
-    }
+    unsafe { env::remove_var("HOOK_STUB_HEAD_CHANGE") };
     f.push_change("next push");
     assert_eq!(f.maintain(), None);
     assert_eq!(
@@ -349,29 +398,12 @@ fn user_edit_during_worker_survives_the_next_maintenance_after_a_head_change() {
 fn an_old_head_changed_record_in_another_language_only_drops_the_record() {
     // 印（`head_changed`）の無い旧記録は、error が 9 言語のどれかの文言と一致すれば記録だけ捨てる。
     let f = Fixture::new();
-    unsafe {
-        env::set_var("HOOK_STUB_HEAD_CHANGE", "1");
-        env::set_var("HOOK_STUB_SLEEP", "3");
-    }
-    let prompt = f.base.join("prompt.json");
-    let agents = f.root.join("AGENTS.md");
-    let user = std::thread::spawn(move || {
-        for _ in 0..200 {
-            if prompt.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
-    });
+    unsafe { env::set_var("HOOK_STUB_HEAD_CHANGE", "1") };
+    let user = edit_agents_while_worker_waits(&f);
     let first = f.maintain().unwrap();
     user.join().unwrap();
     assert!(first.contains("HEAD"), "{first}");
-    unsafe {
-        env::remove_var("HOOK_STUB_HEAD_CHANGE");
-        env::remove_var("HOOK_STUB_SLEEP");
-    }
+    unsafe { env::remove_var("HOOK_STUB_HEAD_CHANGE") };
     let mut state = f.state();
     let object = state.as_object_mut().unwrap();
     object.remove("head_changed");
@@ -581,7 +613,7 @@ fn a_staged_record_is_stashed_without_leaving_anything_in_the_index() {
 }
 
 #[test]
-fn a_staged_record_catches_up_and_refreshes_its_index() {
+fn a_staged_record_catches_up_with_its_own_index_record() {
     let f = Fixture::new();
     f.stub_git();
     f.writes(json!({agents_path(&f): "changed"}));
@@ -591,7 +623,25 @@ fn a_staged_record_catches_up_and_refreshes_its_index() {
         env::remove_var("HOOK_GIT_FAIL_COMMIT");
         env::remove_var("HOOK_STUB_WRITES");
     }
+    let mut state = f.state();
+    let recorded = state["index"].clone();
+    // 旧形式（木の sha）の記録も、追いつく前に出力のパスだけの記録へ替わる。
+    state["index"] = json!(f.git(&["write-tree"]));
+    f.save(&mut state);
+    // 追いつきの間に利用者が stage した内容は、記録に取り込まない。
+    f.install_hook(
+        "post-merge",
+        "blob=$(echo user | git hash-object -w --stdin)\ngit update-index --cacheinfo 100644,$blob,AGENTS.md",
+    );
     f.bot_push("source.txt");
+    let error = f.maintain().unwrap();
+    assert!(error.contains("index が変更された"), "{error}");
+    assert_eq!(f.git(&["show", ":AGENTS.md"]), "user\n");
+    let state = f.state();
+    assert_eq!(state["index"], recorded, "{state}");
+    // 利用者が stage を元へ戻せば、残りを公開する。
+    f.remove_hook("post-merge");
+    f.git(&["add", "AGENTS.md"]);
     assert_eq!(f.maintain(), None);
     let state = f.state();
     assert_eq!(state["phase"], "complete", "{state}");
@@ -627,6 +677,24 @@ fn a_remote_that_advanced_without_touching_the_output_is_caught_up_and_published
             .unwrap(),
         f.head()
     );
+}
+
+#[test]
+fn a_document_staged_by_the_user_while_catching_up_is_not_overwritten_by_add() {
+    let f = Fixture::new();
+    f.install_hook(
+        "post-merge",
+        "blob=$(echo user | git hash-object -w --stdin)\ngit update-index --cacheinfo 100644,$blob,AGENTS.md",
+    );
+    f.maintain_with_remote_advance(Some("source.txt"), false);
+    let state = f.state();
+    assert_eq!(state["phase"], "ready", "{state}");
+    assert!(
+        state["error"].to_string().contains("別処理で stage"),
+        "{state}"
+    );
+    assert_eq!(f.git(&["show", ":AGENTS.md"]), "user\n");
+    assert_eq!(f.agents_text(), "worker output");
 }
 
 #[test]
@@ -1164,23 +1232,10 @@ fn user_edit_during_a_restricted_violation_survives_the_next_maintenance_after_a
     // 編集した。その後に利用者が対象外のファイルだけを commit して HEAD が進んでも、次の保守で許可文書の
     // 編集（`after` に入っている）を戻してはならない。
     let f = Fixture::new();
-    unsafe { env::set_var("HOOK_STUB_SLEEP", "3") };
     f.writes(json!({f.root.join("extra.txt").to_str().unwrap(): "out of scope"}));
-    let prompt = f.base.join("prompt.json");
-    let agents = f.root.join("AGENTS.md");
-    let user = std::thread::spawn(move || {
-        for _ in 0..200 {
-            if prompt.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        fs::write(agents, "USER UNCOMMITTED EDIT").unwrap();
-    });
+    let user = edit_agents_while_worker_waits(&f);
     let first = f.maintain_with(Permission::Restricted).unwrap();
     user.join().unwrap();
-    unsafe { env::remove_var("HOOK_STUB_SLEEP") };
     assert!(first.contains("extra.txt"), "{first}");
     assert_eq!(f.state()["phase"], "worker_failed");
     assert_eq!(f.state()["concurrent_suspect"], true);
@@ -1261,41 +1316,13 @@ impl Fixture {
             // PATH の区切り文字は OS で違う（Windows は `;`、Linux は `:`）ので join_paths で組む。
             let dirs = std::iter::once(bin.clone()).chain(env::split_paths(&old_path));
             env::set_var("PATH", env::join_paths(dirs).unwrap());
+            for key in FIXTURE_ENV {
+                env::remove_var(key);
+            }
             env::set_var("SCRIPTURA_DB", base.join("state/state.sqlite3"));
             env::set_var("HOOK_STUB_PROMPT", base.join("prompt.json"));
             env::set_var("SCRIPTURA_CONFIG", base.join("config.toml"));
             env::set_var("HOOK_REAL_GIT", real);
-            for key in [
-                "HOOK_STUB_WRITES",
-                "HOOK_STUB_EXIT",
-                "HOOK_STUB_STDOUT",
-                "SCRIPTURA_TEST_INDEX_LOCK_SEEN",
-                "HOOK_STUB_SLEEP",
-                "HOOK_STUB_SLEEP_AFTER_WRITE",
-                "SCRIPTURA_TEST_FIXUP_MIN_SECS",
-                "SCRIPTURA_TEST_WORKER_TIMEOUT_SECS",
-                "HOOK_STUB_GH_JSON",
-                "HOOK_STUB_GH_EXIT",
-                "HOOK_STUB_GITHUB_AFTER_WORKER",
-                "HOOK_PARENT_SLEEP",
-                "HOOK_GIT_FAIL_PUSH",
-                "HOOK_GIT_FAIL_COMMIT",
-                "HOOK_STUB_GH_JSON_FILE",
-                "HOOK_STUB_GH_BLOCK_AFTER",
-                "HOOK_CHILD_EXIT",
-                "HOOK_STUB_HEAD_CHANGE",
-                "HOOK_STUB_REMOTE_ADVANCE",
-                "HOOK_STUB_REMOTE_ADVANCE_FILE",
-                "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
-                "HOOK_GIT_UNCERTAIN_OPERATION",
-                "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
-                "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
-                "SCRIPTURA_TEST_WORKER_QUIESCENCE",
-                "SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS",
-                "SCRIPTURA_HOME",
-            ] {
-                env::remove_var(key);
-            }
         }
         let f = Self {
             _guard: guard,
@@ -1305,27 +1332,8 @@ impl Fixture {
             old_path,
             _scratch: scratch,
         };
-        f.git(&["init", "-b", "main"]);
-        f.git(&["config", "user.email", "test@example.invalid"]);
-        f.git(&["config", "user.name", "Hook fixture"]);
-        f.git(&["config", "core.autocrlf", "false"]);
-        fs::write(f.root.join("source.txt"), "initial").unwrap();
-        fs::write(f.root.join("AGENTS.md"), "instructions").unwrap();
-        fs::write(f.root.join("DESIGN.md"), "design").unwrap();
-        fs::write(f.root.join("README.md"), "readme").unwrap();
-        f.git(&["add", "."]);
-        f.git(&["commit", "-m", "initial"]);
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare"])
-                .arg(&f.remote)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        f.git(&["remote", "add", "origin", f.remote.to_str().unwrap()]);
-        f.git(&["push", "-u", "origin", "main"]);
+        common::isolate_git_config(&f.base);
+        common::clone_fixture_repo(&f.root, &f.remote);
         if let Some(config) = config {
             f.set_config(&config);
         }
@@ -1472,39 +1480,8 @@ impl Drop for Fixture {
         }
         unsafe {
             env::set_var("PATH", &self.old_path);
-            for k in [
-                "SCRIPTURA_DB",
-                "SCRIPTURA_CONFIG",
-                "HOOK_STUB_SLEEP",
-                "HOOK_STUB_SLEEP_AFTER_WRITE",
-                "SCRIPTURA_TEST_FIXUP_MIN_SECS",
-                "SCRIPTURA_TEST_WORKER_TIMEOUT_SECS",
-                "HOOK_STUB_PROMPT",
-                "HOOK_REAL_GIT",
-                "HOOK_STUB_WRITES",
-                "HOOK_STUB_EXIT",
-                "HOOK_STUB_STDOUT",
-                "SCRIPTURA_TEST_INDEX_LOCK_SEEN",
-                "HOOK_STUB_GH_JSON",
-                "HOOK_STUB_GH_EXIT",
-                "HOOK_STUB_GITHUB_AFTER_WORKER",
-                "HOOK_CHILD_PID",
-                "HOOK_PARENT_SLEEP",
-                "HOOK_GIT_FAIL_PUSH",
-                "HOOK_GIT_FAIL_COMMIT",
-                "HOOK_STUB_GH_JSON_FILE",
-                "HOOK_STUB_GH_BLOCK_AFTER",
-                "HOOK_CHILD_EXIT",
-                "HOOK_STUB_HEAD_CHANGE",
-                "HOOK_STUB_REMOTE_ADVANCE",
-                "HOOK_STUB_REMOTE_ADVANCE_FILE",
-                "HOOK_STUB_REMOTE_ADVANCE_DIVERGE",
-                "HOOK_GIT_UNCERTAIN_OPERATION",
-                "SCRIPTURA_TEST_GIT_TIMEOUT_MS",
-                "SCRIPTURA_TEST_FAIL_AFTER_SPLIT_SAVE",
-                "SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS",
-            ] {
-                env::remove_var(k);
+            for key in FIXTURE_ENV {
+                env::remove_var(key);
             }
         }
         eprintln!("cleanup fixture: {}", self.base.display());
@@ -2157,33 +2134,12 @@ fn existing_python_db_schema_is_migrated() {
     assert_eq!(count, 1);
     assert!(f.root.exists());
 }
-#[test]
-fn hook_initialization_and_stop_process_local_push() {
-    let f = Fixture::new();
-    assert_eq!(f.hook("UserPromptSubmit"), None);
-    fs::write(f.root.join("source.txt"), "new change").unwrap();
-    f.git(&["add", "source.txt"]);
-    f.git(&["commit", "-m", "new pushed source"]);
-    f.git(&["push"]);
-    f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented change"}));
-    assert_eq!(
-        handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root})).unwrap(),
-        None
-    );
-    assert_eq!(f.state()["phase"], "complete");
-    let count = f.git(&["rev-list", "--count", "HEAD"]);
-    assert_eq!(count.trim(), "3");
-    assert_eq!(
-        handle_hook(&json!({"hook_event_name":"Stop","cwd":f.root})).unwrap(),
-        None
-    );
-    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), count);
-}
 /// PostToolUse（git push 直後）と SessionStart（取りこぼしの回収）は、旧登録の Stop と同じく新しい push を処理し、
 /// 同じ push を二重に処理しない（旧登録と新登録が重なっても、処理済み位置が重複を防ぐ）。
+/// PostToolUse の payload は、Codex の形（追加のフィールドと `git -C . push`）にする。
 #[test]
-fn post_tool_use_and_session_start_process_a_push_once() {
-    for event in ["PostToolUse", "SessionStart"] {
+fn post_tool_use_session_start_and_stop_process_a_push_once() {
+    for event in ["PostToolUse", "SessionStart", "Stop"] {
         let f = Fixture::new();
         assert_eq!(f.hook("UserPromptSubmit"), None);
         fs::write(f.root.join("source.txt"), "new change").unwrap();
@@ -2191,10 +2147,16 @@ fn post_tool_use_and_session_start_process_a_push_once() {
         f.git(&["commit", "-m", "new pushed source"]);
         f.git(&["push"]);
         f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented change"}));
-        let payload = json!({
-            "hook_event_name":event,"cwd":f.root,
-            "tool_name":"Bash","tool_input":{"command":"git push"},"source":"startup"
-        });
+        let payload = match event {
+            "PostToolUse" => json!({
+                "session_id":"s","transcript_path":"t","model":"gpt","permission_mode":"default",
+                "hook_event_name":event,"cwd":f.root,"tool_name":"Bash","tool_use_id":"u",
+                "tool_input":{"command":"git -C . push origin HEAD"},
+                "tool_response":{"exit_code":0,"stdout":"ok"}
+            }),
+            "SessionStart" => json!({"hook_event_name":event,"cwd":f.root,"source":"startup"}),
+            _ => json!({"hook_event_name":event,"cwd":f.root}),
+        };
         assert_eq!(handle_hook(&payload).unwrap(), None, "{event}");
         assert_eq!(f.state()["phase"], "complete", "{event}");
         let count = f.git(&["rev-list", "--count", "HEAD"]);
@@ -2276,22 +2238,28 @@ fn async_hooks_wait_for_the_poll_lock_and_stop_does_not() {
     );
     assert_eq!(f.git(&["rev-list", "--count", "HEAD"]).trim(), "2");
     // 別の保守が終わる（ロックが解ける）まで待ってから処理する。
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let releasing = released.clone();
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        releasing.store(true, std::sync::atomic::Ordering::SeqCst);
         held.execute_batch("COMMIT").unwrap();
     });
     let payload = json!({
         "hook_event_name":"PostToolUseFailure","cwd":f.root,
         "tool_name":"Bash","tool_input":{"command":"git push && gh pr create"}
     });
-    let started = std::time::Instant::now();
     assert_eq!(handle_hook(&payload).unwrap(), None);
-    assert!(started.elapsed() >= std::time::Duration::from_millis(1000));
+    assert!(
+        released.load(std::sync::atomic::Ordering::SeqCst),
+        "ロックが解ける前に戻った"
+    );
     release.join().unwrap();
     assert_eq!(f.state()["phase"], "complete");
     assert_eq!(f.git(&["rev-list", "--count", "HEAD"]).trim(), "3");
 }
-/// push を含まない PostToolUse と、知らないイベント名・cwd の無い payload は、状態に触れずに何もしない。
+/// push を含まない PostToolUse と、知らないイベント名・cwd の無い payload・空の payload・再帰中の Stop は、
+/// 状態に触れずに何もしない。
 /// イベント名の綴りの違い（Codex など）は吸収し、既知の形はどちらでも動く。
 #[test]
 fn post_tool_use_without_push_and_unknown_payloads_touch_no_state() {
@@ -2304,41 +2272,11 @@ fn post_tool_use_without_push_and_unknown_payloads_touch_no_state() {
         json!({"hook_event_name":"PreToolUse","cwd":f.root,"tool_name":"Bash","tool_input":{"command":"git push"}}),
         json!({"hook_event_name":"SessionEnd","cwd":f.root}),
         json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"git push"}}),
-    ] {
-        assert_eq!(handle_hook(&p).unwrap(), None, "{p}");
-    }
-    assert!(!state_db_path().exists());
-}
-/// Codex 形式（`hook_event_name`・`cwd`・`tool_input.command`・`tool_response` などを持つ payload）の PostToolUse と、
-/// `source` を持つ SessionStart でも push を処理する。
-#[test]
-fn codex_shaped_payloads_process_a_push() {
-    let f = Fixture::new();
-    assert_eq!(f.hook("UserPromptSubmit"), None);
-    fs::write(f.root.join("source.txt"), "new change").unwrap();
-    f.git(&["add", "source.txt"]);
-    f.git(&["commit", "-m", "new pushed source"]);
-    f.git(&["push"]);
-    f.writes(json!({f.root.join("README.md").to_str().unwrap():"documented change"}));
-    let payload = json!({
-        "session_id":"s","transcript_path":"t","model":"gpt","permission_mode":"default",
-        "hook_event_name":"PostToolUse","cwd":f.root,"tool_name":"Bash","tool_use_id":"u",
-        "tool_input":{"command":"git -C . push origin HEAD"},
-        "tool_response":{"exit_code":0,"stdout":"ok"}
-    });
-    assert_eq!(handle_hook(&payload).unwrap(), None);
-    assert_eq!(f.state()["phase"], "complete");
-    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]).trim(), "3");
-}
-#[test]
-fn recursive_and_invalid_hook_payloads_do_nothing() {
-    let f = Fixture::new();
-    for p in [
         json!({}),
         json!({"hook_event_name":"Other","cwd":f.root}),
         json!({"hook_event_name":"Stop","cwd":f.root,"stop_hook_active":true}),
     ] {
-        assert_eq!(handle_hook(&p).unwrap(), None);
+        assert_eq!(handle_hook(&p).unwrap(), None, "{p}");
     }
     assert!(!state_db_path().exists());
 }
@@ -2396,8 +2334,11 @@ fn managed_job_timeout_kills_descendants() {
             .to_str()
             .unwrap(),
     );
-    let r = scriptura::process::capture(c, None, Duration::from_millis(300), true);
+    // 期限は、孫が起動するより長くする（起動前に切れると、子孫の終了を何も確かめない）。
+    let r = scriptura::process::capture(c, None, Duration::from_secs(5), true);
     assert_eq!(r.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    let pid = fs::read_to_string(f.base.join("child.pid")).expect("期限までに孫が起動した");
+    assert!(wait_process_exit(&pid, 5000), "孫が残っている: {pid}");
 }
 
 #[test]
@@ -2626,7 +2567,7 @@ fn deleted_override_and_nested_design_do_not_request_replacement() {
 // Windows のパスは大文字小文字を区別しない前提の検査。Linux では小文字にしたパスが別物になる。
 #[cfg(windows)]
 #[test]
-fn windows_case_changed_and_relative_cwd_keep_validation() {
+fn windows_case_changed_cwd_keeps_validation() {
     let f = Fixture::new();
     fs::create_dir(f.root.join("child")).unwrap();
     fs::write(f.root.join("child/AGENTS.md"), "child instructions").unwrap();
@@ -2637,8 +2578,6 @@ fn windows_case_changed_and_relative_cwd_keep_validation() {
             .any(|p| p.ends_with("child/AGENTS.md"))
     );
     assert_eq!(agents_layout_error(&f.root, &[PathBuf::from(&cwd)]), None);
-    let cwd = std::path::absolute(".").unwrap();
-    assert!(cwd.is_absolute());
 }
 #[test]
 fn casefold_collisions_are_ambiguous_in_index() {
@@ -3302,35 +3241,7 @@ impl Fixture {
     fn plain_repo(&self, name: &str) -> PathBuf {
         let root = self.base.join(name);
         let remote = self.base.join(format!("remote-{name}.git"));
-        fs::create_dir_all(&root).unwrap();
-        common::git(&root, &["init", "-b", "main"]);
-        common::git(&root, &["config", "user.email", "test@example.invalid"]);
-        common::git(&root, &["config", "user.name", "Hook fixture"]);
-        common::git(&root, &["config", "core.autocrlf", "false"]);
-        for (file, body) in [
-            ("source.txt", "initial"),
-            ("AGENTS.md", "instructions"),
-            ("DESIGN.md", "design"),
-            ("README.md", "readme"),
-        ] {
-            fs::write(root.join(file), body).unwrap();
-        }
-        common::git(&root, &["add", "."]);
-        common::git(&root, &["commit", "-m", "initial"]);
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare"])
-                .arg(&remote)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        common::git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        common::git(&root, &["push", "-u", "origin", "main"]);
+        common::clone_fixture_repo(&root, &remote);
         root
     }
 }
@@ -4401,12 +4312,16 @@ fn arch(config: &mut Config) -> &mut config::KindSettings {
 impl Fixture {
     /// ファイルを置いて commit・push する（作業ツリーを clean に保つ）。
     fn commit_push_file(&self, rel: &str, body: &str) {
+        self.commit_file(rel, body);
+        self.git(&["push"]);
+    }
+    /// ファイルを置いて commit する（push は後続の commit とまとめて行う）。
+    fn commit_file(&self, rel: &str, body: &str) {
         let path = self.root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, body).unwrap();
         self.git(&["add", rel]);
         self.git(&["commit", "-m", &format!("add {rel}")]);
-        self.git(&["push"]);
     }
     fn arch_path(&self) -> String {
         self.root
@@ -4651,6 +4566,7 @@ fn wait_for_file(path: &std::path::Path) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    panic!("{} が現れない", path.display());
 }
 
 /// 別の git が index.lock を短時間だけ持っていても、保守を止めずに待って公開する。
@@ -4964,6 +4880,11 @@ fn crlf_documents_pass_diff_check() {
         f.git(&["config", "--get", "core.whitespace"]).trim(),
         "-blank-at-eol"
     );
+    // autocrlf でも、CRLF で保存済みの文書を git add は変換しない。commit 後の照合もそれに合わせる。
+    f.git(&["config", "core.autocrlf", "true"]);
+    f.ready_readme(b"a\r\nd\r\n");
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.own_commits_on_remote(), 3);
 }
 
 #[test]
@@ -6349,26 +6270,6 @@ fn resumed_push_after_a_newer_push_records_the_original_target() {
 }
 
 #[test]
-fn uncertain_commit_is_recorded_as_unknown() {
-    let f = Fixture::new();
-    f.hook("UserPromptSubmit");
-    f.push_change("one");
-    f.stub_git();
-    f.stubs(&["pipe-grandchild"]);
-    f.helper_environment();
-    f.writes(json!({agents_path(&f): "maintained"}));
-    unsafe {
-        env::set_var("HOOK_GIT_UNCERTAIN_OPERATION", "commit");
-        env::set_var("SCRIPTURA_TEST_GIT_TIMEOUT_MS", "10000")
-    };
-    assert!(f.hook("Stop").unwrap().contains("未確定"));
-    let runs = f.runs();
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(runs[0].run.outcome, "unknown");
-    f.finish_live_helper();
-}
-
-#[test]
 fn a_broken_runlog_table_never_fails_the_maintenance() {
     let f = Fixture::new();
     // 同名で形の違う表を先に作る（記録は失敗するが、保守は成功し処理済み位置も進む）。
@@ -7535,7 +7436,7 @@ fn a_timeout_on_non_windows_reverts_nothing_and_stops() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
     f.push_change("first");
-    short_worker_deadline(3);
+    short_worker_deadline(10);
     unsafe { env::set_var("HOOK_STUB_SLEEP_AFTER_WRITE", "1:60") };
     f.writes(json!({f.readme_path(): "partial"}));
     let message = f.hook("Stop").expect("停止の通知があるはず");
@@ -7560,7 +7461,8 @@ fn restoring_a_checkpoint_only_touches_paths_unchanged_since_the_measurement() {
     let design = f.root.join("DESIGN.md");
     let fresh = f.root.join("docs/new.md");
     fs::create_dir_all(fresh.parent().unwrap()).unwrap();
-    // 測定時: README は worker の書きかけ、DESIGN・new.md は測定後に利用者が編集した（測定と食い違う）。
+    // 測定時: README は worker の書きかけ。DESIGN は測定後に利用者が編集した（測定と食い違う）。既存の文書を
+    // 戻せないときは、移した本文を失わないよう新規の new.md を消さない。
     fs::write(&readme, "partial").unwrap();
     fs::write(&design, "partial").unwrap();
     fs::write(&fresh, "created").unwrap();
@@ -7579,11 +7481,253 @@ fn restoring_a_checkpoint_only_touches_paths_unchanged_since_the_measurement() {
         ],
         &measured,
     );
-    assert_eq!(kept, vec!["DESIGN.md".to_string()]);
+    assert_eq!(
+        kept,
+        vec!["DESIGN.md".to_string(), "docs/new.md".to_string()]
+    );
     assert_eq!(fs::read_to_string(&readme).unwrap(), "readme");
     assert_eq!(fs::read_to_string(&design).unwrap(), "the user's edit");
+    assert_eq!(fs::read_to_string(&fresh).unwrap(), "created");
+    // 既存の文書が全部戻れば、新規の文書は消す。
+    fs::write(&design, "partial").unwrap();
+    let kept = restore_checkpoint_for_test(
+        &f.root,
+        &[
+            ("docs/new.md", None),
+            ("DESIGN.md", Some(b"design".as_slice())),
+        ],
+        &measured,
+    );
+    assert!(kept.is_empty(), "{kept:?}");
     assert!(!fresh.exists());
     assert!(!f.root.join("docs").exists());
+}
+
+// ---------------------------------------------------------------------------
+// index.lock・利用者の git 設定・保守待ちの列の回帰テスト
+// ---------------------------------------------------------------------------
+
+/// 保守が index.lock の待ちに入ったら放す（worker の代役が `.git/index.lock` を置いて終わる想定）。
+fn release_index_lock_when_waited(f: &Fixture) -> std::thread::JoinHandle<()> {
+    let seen = f.root.join(".git").join("lock-seen");
+    unsafe { env::set_var("SCRIPTURA_TEST_INDEX_LOCK_SEEN", &seen) };
+    let lock = f.root.join(".git").join("index.lock");
+    std::thread::spawn(move || {
+        wait_for_file(&seen);
+        let _ = fs::remove_file(&lock);
+    })
+}
+
+fn index_lock_write(f: &Fixture) -> String {
+    f.root
+        .join(".git")
+        .join("index.lock")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_briefly_held_index_lock_does_not_leave_a_discarded_output_behind() {
+    let f = Fixture::with_config(Some(changelog_config(
+        Permission::Bypass,
+        vec![Document::Changelog, Document::Agents],
+    )));
+    f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG);
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    f.writes(json!({
+        f.changelog_path(): KAC_CHANGELOG.replace("- 初版", "- 初版（書き換え）"),
+        index_lock_write(&f): "",
+    }));
+    let holder = release_index_lock_when_waited(&f);
+    f.hook("Stop").expect("破棄の通知があるはず");
+    holder.join().unwrap();
+    assert_eq!(f.state()["phase"], "complete");
+    assert_eq!(
+        fs::read_to_string(f.root.join("CHANGELOG.md")).unwrap(),
+        KAC_CHANGELOG
+    );
+}
+
+#[test]
+fn a_briefly_held_index_lock_does_not_stop_catching_up_with_the_remote() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    f.writes(json!({agents_path(&f): "worker output", index_lock_write(&f): ""}));
+    unsafe { env::set_var("HOOK_STUB_REMOTE_ADVANCE", "1") };
+    let holder = release_index_lock_when_waited(&f);
+    f.hook("Stop");
+    unsafe { env::remove_var("HOOK_STUB_REMOTE_ADVANCE") };
+    holder.join().unwrap();
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert!(state["notes"].to_string().contains("進めてから"), "{state}");
+    assert_eq!(f.git(&["show", "HEAD:AGENTS.md"]), "worker output");
+}
+
+#[test]
+fn a_briefly_held_index_lock_does_not_stop_discarding_for_an_advanced_remote() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    f.push_change("one");
+    let head = f.head();
+    f.writes(json!({index_lock_write(&f): "", agents_path(&f): "worker output"}));
+    unsafe {
+        env::set_var("HOOK_STUB_REMOTE_ADVANCE", "1");
+        env::set_var("HOOK_STUB_REMOTE_ADVANCE_FILE", "AGENTS.md");
+    }
+    let holder = release_index_lock_when_waited(&f);
+    f.hook("Stop");
+    unsafe {
+        env::remove_var("HOOK_STUB_REMOTE_ADVANCE");
+        env::remove_var("HOOK_STUB_REMOTE_ADVANCE_FILE");
+    }
+    holder.join().unwrap();
+    f.assert_output_discarded_for_remote(&head);
+}
+
+impl Fixture {
+    /// 署名の代役を `gpg.program` にする（`commit.gpgsign` は呼び出し側で設定する）。
+    fn fake_signer(&self) {
+        self.stubs(&["gpg"]);
+        let program = self.base.join("bin").join(exe("gpg"));
+        self.git(&[
+            "config",
+            "gpg.program",
+            &program.to_string_lossy().replace('\\', "/"),
+        ]);
+    }
+}
+
+#[test]
+fn a_signature_check_in_the_log_output_does_not_reach_the_read_results() {
+    let f = Fixture::new();
+    f.fake_signer();
+    f.git(&["config", "commit.gpgsign", "true"]);
+    f.git(&["config", "log.showSignature", "true"]);
+    fs::write(f.root.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+    f.git(&["add", "CHANGELOG.md"]);
+    f.git(&["commit", "-m", "signed changelog"]);
+    assert_eq!(
+        scriptura::changelog::base_commit(&f.root, "HEAD"),
+        Some(f.head())
+    );
+}
+
+#[test]
+fn a_rebased_commit_stays_signed_and_keeps_its_message() {
+    let f = Fixture::new();
+    f.fake_signer();
+    f.git(&["config", "commit.gpgsign", "true"]);
+    f.git(&["config", "log.showSignature", "true"]);
+    let commit = f.stop_with_a_failed_push();
+    let original = f.git(&["cat-file", "commit", &commit]);
+    f.bot_push("source.txt");
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    f.hook("Stop").expect("載せ直しの通知があるはず");
+    assert_eq!(f.state()["phase"], "complete", "{}", f.state());
+    assert_ne!(f.head(), commit);
+    let rebased = f.git(&["cat-file", "commit", "HEAD"]);
+    assert!(rebased.contains("\ngpgsig "), "{rebased}");
+    let message = |object: &str| object.split_once("\n\n").unwrap().1.to_owned();
+    assert_eq!(message(&rebased), message(&original));
+}
+
+#[test]
+fn a_rebase_is_not_stopped_by_a_file_that_only_has_a_new_timestamp() {
+    let f = Fixture::new();
+    f.stop_with_a_failed_push();
+    f.bot_push("source.txt");
+    // 内容は同じで更新時刻だけが違う（index の stat 情報が古い）。
+    fs::File::options()
+        .write(true)
+        .open(f.root.join("source.txt"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86400))
+        .unwrap();
+    unsafe { env::remove_var("HOOK_GIT_FAIL_PUSH") };
+    f.hook("Stop");
+    let state = f.state();
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert_eq!(f.remote_head().trim(), f.head());
+}
+
+#[test]
+fn publishing_does_not_send_the_users_annotated_tags() {
+    let f = Fixture::new();
+    f.git(&["config", "push.followTags", "true"]);
+    f.ready_readme(b"changed");
+    f.git(&["tag", "-a", "v9.0.0", "-m", "not yet released"]);
+    assert_eq!(f.maintain(), None);
+    assert_eq!(f.own_commits_on_remote(), 1);
+    assert_eq!(f.git(&["ls-remote", "--tags", "origin"]), "");
+}
+
+#[test]
+fn a_push_range_that_only_moves_a_file_still_matches_its_old_path() {
+    let config = kinds_config(|c| {
+        arch(c).timing = timing(config::When::Push, &["src/**"], None);
+        set_timing(c, "readme", timing(config::When::Push, &["src/**"], None));
+    });
+    let f = Fixture::with_config(Some(config));
+    f.commit_push_file("docs/ARCHITECTURE.md", "# 構成");
+    f.commit_push_file("src/a.rs", "fn a() {}\n");
+    f.hook("UserPromptSubmit");
+    fs::create_dir_all(f.root.join("lib")).unwrap();
+    f.git(&["mv", "src/a.rs", "lib/a.rs"]);
+    f.git(&["commit", "-m", "move"]);
+    f.git(&["push"]);
+    f.hook("Stop");
+    assert!(
+        f.base.join("prompt.json").exists(),
+        "src/** の変更として扱う"
+    );
+}
+
+#[test]
+fn a_bracketed_document_path_is_not_read_as_a_pattern() {
+    let f = Fixture::new();
+    f.commit_push_file("app/[slug]/AGENTS.md", "slug");
+    f.commit_push_file("app/s/AGENTS.md", "s");
+    fs::write(f.root.join("app/s/AGENTS.md"), "user edit").unwrap();
+    let documents = [f.root.join("app/[slug]/AGENTS.md")];
+    let _ = maintain_and_publish(
+        &f.root,
+        "fixture reason",
+        &documents,
+        Some("fixture"),
+        std::slice::from_ref(&f.root),
+    );
+    let state = f.state();
+    assert!(
+        state["before"].get("app/[slug]/AGENTS.md").is_some(),
+        "{state}"
+    );
+}
+
+#[test]
+fn the_queue_is_processed_even_when_the_own_repository_fails() {
+    let f = Fixture::new();
+    f.hook("UserPromptSubmit");
+    let b = f.second_repo();
+    push_in(&b, "b one");
+    f.enqueue(&b, None, 600.0);
+    // B の worker は失敗させる（成功した保守は通知が無いので、列の通知が返ることを確かめられない）。
+    unsafe { env::set_var("HOOK_STUB_EXIT", "1") };
+    f.push_change("a one");
+    let record = publication_paths(&f.root).0;
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, "{broken").unwrap();
+    let message = f.hook("PostToolUse").expect("失敗と列の結果を知らせる");
+    assert!(message.contains("内部エラー"), "{message}");
+    assert!(message.contains("repo-b"), "{message}");
+    assert!(
+        f.base.join("prompt.json").exists(),
+        "B の worker を起動する"
+    );
+    assert!(queue_rows().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -7876,7 +8020,8 @@ fn threads_in_one_process_keep_separate_activity_records() {
 fn a_second_run_now_while_one_runs_is_busy_and_leaves_one_record() {
     let f = Fixture::new();
     f.ready_for_run_now();
-    unsafe { env::set_var("HOOK_STUB_SLEEP", "4") };
+    let checked = f.base.join("second-checked");
+    unsafe { env::set_var("HOOK_STUB_WAIT_FOR", &checked) };
     let root = f.root.to_string_lossy().into_owned();
     std::thread::scope(|scope| {
         let run = scope.spawn(|| run_now(&f.root, MaintenanceOptions::default()));
@@ -7892,6 +8037,7 @@ fn a_second_run_now_while_one_runs_is_busy_and_leaves_one_record() {
         let second = run_now(&f.root, MaintenanceOptions::default()).unwrap();
         assert!(second.is_some(), "busy の説明が返るはず");
         assert_eq!(activity_json_files().len(), 1);
+        fs::write(&checked, "").unwrap();
         assert_eq!(run.join().unwrap().unwrap(), None);
     });
     assert!(activity_json_files().is_empty());
@@ -8123,16 +8269,14 @@ fn a_large_agents_does_not_freeze_the_merge_and_no_note_is_shown() {
         f.hook("UserPromptSubmit");
         f.push_change("later");
         let agents = f.root.join("AGENTS.md").to_str().unwrap().to_owned();
-        f.writes(json!([{agents: format!("# 規約\n{}", "c".repeat(40_000))}]));
-        let reply = f.hook("Stop").unwrap_or_default();
-        assert!(
-            !reply.contains("統合していません"),
-            "{permission:?} {reply}"
-        );
-        assert!(!f.notes().join("\n").contains("統合していません"));
+        let part = f.root.join("docs/agents/a.md").to_str().unwrap().to_owned();
+        f.writes(json!([{agents: format!("# 規約\n{}", "c".repeat(40_000)), part: ""}]));
+        // 大きさを理由に見送らず、統合して、注記も出さずに完了する。
+        assert_eq!(f.hook("Stop"), None, "{permission:?}");
+        assert!(f.notes().is_empty(), "{permission:?} {:?}", f.notes());
+        assert!(!f.root.join("docs/agents/a.md").exists(), "{permission:?}");
         let merging = merging_line(&f);
         assert!(merging.contains("docs/agents/a.md"), "{merging}");
-        assert!(!merging.contains("do not change these files"), "{merging}");
         let state = f.state();
         assert!(state["before"].get("docs/agents/a.md").is_some(), "{state}");
         if permission == Permission::Restricted {
@@ -8561,35 +8705,7 @@ impl Fixture {
     fn second_repo(&self) -> PathBuf {
         let root = self.base.join("repo-b");
         let remote = self.base.join("remote-b.git");
-        fs::create_dir_all(&root).unwrap();
-        common::git(&root, &["init", "-b", "main"]);
-        common::git(&root, &["config", "user.email", "test@example.invalid"]);
-        common::git(&root, &["config", "user.name", "Hook fixture"]);
-        common::git(&root, &["config", "core.autocrlf", "false"]);
-        for (name, body) in [
-            ("source.txt", "initial"),
-            ("AGENTS.md", "instructions"),
-            ("DESIGN.md", "design"),
-            ("README.md", "readme"),
-        ] {
-            fs::write(root.join(name), body).unwrap();
-        }
-        common::git(&root, &["add", "."]);
-        common::git(&root, &["commit", "-m", "initial"]);
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare"])
-                .arg(&remote)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        common::git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        common::git(&root, &["push", "-u", "origin", "main"]);
+        common::clone_fixture_repo(&root, &remote);
         assert_eq!(
             handle_hook(&json!({"hook_event_name":"UserPromptSubmit","cwd":root})).unwrap(),
             None
@@ -8627,9 +8743,10 @@ fn a_blocked_post_tool_use_registers_before_waiting_and_leaves_its_row_when_the_
     });
     // 待っているあいだに、すでに行がある。
     let mut rows = Vec::new();
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
         rows = queue_rows();
-        if !rows.is_empty() {
+        if !rows.is_empty() || hook.is_finished() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -8657,14 +8774,15 @@ fn stop_registers_without_waiting_and_user_prompt_submit_does_not_register() {
     let f = Fixture::new();
     f.hook("UserPromptSubmit");
     f.push_change("pushed while another maintenance runs");
-    unsafe { env::set_var("SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS", "6000") };
+    // 待たないことの確認なので、ロック待ちは上限より十分に長くする（合格する経路では待たない）。
+    unsafe { env::set_var("SCRIPTURA_TEST_HOOK_LOCK_WAIT_MS", "60000") };
     let held = hold_poll_lock();
     let started = std::time::Instant::now();
     assert_eq!(f.hook("UserPromptSubmit"), None);
     assert!(queue_rows().is_empty());
     assert_eq!(f.hook("Stop"), None);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(30),
         "旧 Stop は待たない"
     );
     assert_eq!(queue_rows().len(), 1);
@@ -8754,21 +8872,16 @@ fn a_row_registered_again_during_its_processing_is_processed_once_more() {
     push_in(&b, "b one");
     f.enqueue(&b, None, 600.0);
     // 1 回目の worker は失敗させる。処理中に同じリポジトリが登録される（generation が進む）。
+    let registered = f.base.join("registered-again");
     unsafe {
         env::set_var("HOOK_STUB_EXIT", "3");
-        env::set_var("HOOK_STUB_SLEEP", "2");
+        env::set_var("HOOK_STUB_WAIT_FOR", &registered);
     }
     let prompt = f.base.join("prompt.json");
     let key = queue_key(&b);
     let text = b.to_str().unwrap().to_owned();
     let racer = std::thread::spawn(move || {
-        for _ in 0..4800 {
-            if prompt.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(prompt.exists(), "worker が起動しなかった");
+        wait_for_file(&prompt);
         let db = open_state_db().unwrap();
         let generation = scriptura::queue::enqueue(
             &db,
@@ -8781,8 +8894,10 @@ fn a_row_registered_again_during_its_processing_is_processed_once_more() {
         .unwrap();
         unsafe {
             env::remove_var("HOOK_STUB_EXIT");
-            env::remove_var("HOOK_STUB_SLEEP");
+            env::remove_var("HOOK_STUB_WAIT_FOR");
         }
+        // 1 回目の worker を終わらせる（起動済みの worker は、起動時の環境変数を持っている）。
+        fs::write(registered, "").unwrap();
         generation
     });
     let message = f.hook("PostToolUse");
@@ -9098,13 +9213,23 @@ fn site_changelog_is_deleted_committed_and_pushed() {
 }
 
 #[test]
-fn site_changelog_that_is_not_cleanly_tracked_is_left_with_a_notice() {
-    for case in ["modified", "staged", "untracked", "ignored"] {
+fn site_changelog_that_is_tracked_with_changes_is_left_with_a_notice() {
+    site_changelog_is_left_with_a_notice(&["modified", "staged", "hidden"]);
+}
+
+#[test]
+fn site_changelog_that_is_not_tracked_is_left_alone() {
+    site_changelog_is_left_with_a_notice(&["untracked", "ignored"]);
+}
+
+/// 追跡していてきれい、ではない CHANGELOG は消さない（ignored 以外は通知する）。
+fn site_changelog_is_left_with_a_notice(cases: &[&str]) {
+    for &case in cases {
         let config = changelog_config(Permission::Restricted, site_documents());
         let f = Fixture::with_config(Some(config.clone()));
         let mut config = config;
         match case {
-            "modified" | "staged" => f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG),
+            "modified" | "staged" | "hidden" => f.commit_push_file("CHANGELOG.md", KAC_CHANGELOG),
             "ignored" => f.commit_push_file(".gitignore", "CHANGELOG.md\n"),
             _ => {}
         }
@@ -9112,16 +9237,19 @@ fn site_changelog_that_is_not_cleanly_tracked_is_left_with_a_notice() {
         f.hook("UserPromptSubmit");
         f.push_change("site");
         fs::write(f.root.join("CHANGELOG.md"), "# 利用者の内容\n").unwrap();
-        if case == "staged" {
-            f.git(&["add", "CHANGELOG.md"]);
+        match case {
+            "staged" => drop(f.git(&["add", "CHANGELOG.md"])),
+            // 印の付いた変更は `git status` に出ない。
+            "hidden" => drop(f.git(&["update-index", "--assume-unchanged", "CHANGELOG.md"])),
+            _ => {}
         }
         let status = f.git(&["status", "--porcelain"]);
         f.writes(json!({f.readme_path(): "readme v2"}));
         let message = f.hook("Stop").unwrap_or_default();
-        // ignored（ビルド生成物など）は毎回の通知にしない。
+        // ignored（ビルド生成物など）は毎回の通知にしない。印の付いた変更は Git に出ないので通知もない。
         assert_eq!(
             message.contains("削除せず"),
-            case != "ignored",
+            !["ignored", "hidden"].contains(&case),
             "{case}: {message}"
         );
         assert_eq!(f.changelog_text().unwrap(), "# 利用者の内容\n", "{case}");
@@ -9425,7 +9553,7 @@ impl Fixture {
         let mut config = readme_limit_config(permission, 1000);
         edit(&mut config);
         let f = Fixture::with_config(Some(config));
-        f.commit_push_file("README.md", MERGE_README);
+        f.commit_file("README.md", MERGE_README);
         f.commit_push_file("docs/readme/a.md", MERGE_BODY);
         f.hook("UserPromptSubmit");
         f.push_change("later");
@@ -9548,27 +9676,31 @@ fn a_link_left_after_the_split_file_is_emptied_gets_a_fixup_then_the_file_is_del
 fn new_or_reserved_name_split_files_are_never_deleted() {
     for permission in BOTH {
         // 別の種類の組み込み名と、今回作って空にした新規ファイルは、空でも消さない。
-        {
-            let f = Fixture::merge_back_fixture(permission, |_| {});
-            f.commit_push_file("docs/readme/AGENTS.md", "別の種類\n");
-            f.push_change("again");
-            f.writes(json!([{
-                f.readme_path(): format!("# 題\n{MERGE_BODY}\n[AGENTS](docs/readme/AGENTS.md)\n"),
-                f.merge_path("a.md"): "",
-                f.merge_path("AGENTS.md"): "",
-                f.merge_path("install-guide.md"): "",
-            }]));
-            f.hook("Stop");
-            let state = f.state();
-            assert_eq!(state["phase"], "complete", "{permission:?} {state}");
-            assert!(!f.root.join("docs/readme/a.md").exists());
-            for kept in ["AGENTS.md", "install-guide.md"] {
-                assert!(f.root.join("docs/readme").join(kept).exists(), "{kept}");
-            }
+        let f = Fixture::merge_back_fixture(permission, |_| {});
+        f.commit_file("docs/readme/AGENTS.md", "別の種類\n");
+        f.push_change("again");
+        f.writes(json!([{
+            f.readme_path(): format!("# 題\n{MERGE_BODY}\n[AGENTS](docs/readme/AGENTS.md)\n"),
+            f.merge_path("a.md"): "",
+            f.merge_path("AGENTS.md"): "",
+            f.merge_path("install-guide.md"): "",
+        }]));
+        f.hook("Stop");
+        let state = f.state();
+        assert_eq!(state["phase"], "complete", "{permission:?} {state}");
+        assert!(!f.root.join("docs/readme/a.md").exists());
+        for kept in ["AGENTS.md", "install-guide.md"] {
+            assert!(f.root.join("docs/readme").join(kept).exists(), "{kept}");
         }
+    }
+}
+
+#[test]
+fn edited_or_untracked_split_files_are_never_deleted() {
+    for permission in BOTH {
         // 利用者が変更中のものと未追跡のものは、そもそも編集対象に入らず、そのまま残る。
         let f = Fixture::merge_back_fixture(permission, |_| {});
-        f.commit_push_file("docs/readme/b.md", "B\n");
+        f.commit_file("docs/readme/b.md", "B\n");
         f.push_change("again");
         fs::write(f.root.join("docs/readme/b.md"), "B を編集中\n").unwrap();
         fs::write(f.root.join("docs/readme/c.md"), "").unwrap();

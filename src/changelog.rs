@@ -170,15 +170,38 @@ pub fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// 行がフェンス（```` ``` ```` / `~~~`）の開始・終了なら、その記号を返す。インデントは 3 文字まで。
-fn fence_marker(line: &str) -> Option<char> {
+/// 開いているコードフェンス（記号と長さ）。
+#[derive(Clone, Copy)]
+pub(crate) struct Fence {
+    marker: char,
+    len: usize,
+}
+
+/// 1 行ぶんフェンスの状態を進め、その行がフェンス（```` ``` ```` / `~~~`）の開始・終了なら true。
+/// インデントは空白 3 文字まで。閉じるのは、同じ記号が開始以上の長さで並び、後ろが空白だけの行。
+/// バッククォートの開始行は、後ろ（情報文字列）にバッククォートがあれば開始としない（行内コード）。
+pub(crate) fn step_fence(open: &mut Option<Fence>, line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
-        return None;
+        return false;
     }
-    ['`', '~']
-        .into_iter()
-        .find(|m| trimmed.starts_with(&m.to_string().repeat(3)))
+    let Some(marker) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let rest = trimmed.trim_start_matches(marker);
+    let len = trimmed.len() - rest.len();
+    if len < 3 {
+        return false;
+    }
+    match *open {
+        None if marker == '`' && rest.contains('`') => return false,
+        None => *open = Some(Fence { marker, len }),
+        Some(fence) if fence.marker == marker && len >= fence.len && rest.trim().is_empty() => {
+            *open = None;
+        }
+        Some(_) => return false,
+    }
+    true
 }
 
 /// 行が `## ` 見出しか（インデントは 3 文字まで。`###` 以下や `#` は違う）。
@@ -332,16 +355,10 @@ pub fn parse(text: &str) -> Parsed {
     // 先頭の UTF-8 BOM は 1 行目の見出しの認識を妨げるので除く。
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let mut parsed = Parsed::default();
-    let mut fence: Option<char> = None;
+    let mut fence: Option<Fence> = None;
     for line in text.split('\n') {
         let mut is_body = true;
-        if let Some(marker) = fence_marker(line) {
-            match fence {
-                None => fence = Some(marker),
-                Some(open) if open == marker => fence = None,
-                _ => {}
-            }
-        } else if fence.is_none() {
+        if !step_fence(&mut fence, line) && fence.is_none() {
             if is_h2(line) {
                 parsed.sections.push(Section {
                     heading: line.to_string(),
@@ -823,7 +840,11 @@ fn log_commits(root: &Path, range: &[&str], cap: usize) -> Option<(Vec<CommitInf
 
 /// 2 点間の変更パス（最大 `MAX_PATHS` 件）。戻り値の bool は省いたものがあるか。
 fn changed_paths(root: &Path, from: &str, to: &str) -> Option<(Vec<String>, bool)> {
-    let raw = run_git(root, &["diff", "--name-only", "-z", from, to])?;
+    // 名前変更の検出を切り、移動元のパスも出す。
+    let raw = run_git(
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", from, to],
+    )?;
     let all: Vec<String> = String::from_utf8_lossy(&raw)
         .split('\0')
         .filter(|p| !p.is_empty())

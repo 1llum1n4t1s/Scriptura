@@ -419,6 +419,21 @@ fn any_change_to_released_sections_is_detected() {
     assert!(e.contains("削除"), "{e}");
 }
 
+/// Unreleased の中の長いフェンスや行内コードで開閉がずれず、後ろのリリース済みの節を検査し続ける。
+#[test]
+fn fences_of_other_lengths_do_not_hide_released_sections() {
+    for body in ["````\n```\n````", "```let x``` を足した"] {
+        let before = format!("# C\n\n## [Unreleased]\n{body}\n\n## [1.0.0]\n- a\n");
+        assert_eq!(parse(&before).sections.len(), 2, "{body}");
+        assert!(has_version_section(&before, "v1.0.0"), "{body}");
+        let after = before.replace("- a", "- b");
+        assert!(
+            released_entries_error(Some(&before), Some(&after), &[]).is_some(),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn promote_into_an_in_range_tag_passes_but_out_of_range_versions_are_rejected() {
     // Keep a Changelog のフッター付き: Unreleased の内容を [1.1.0] へ移し、リンクも足す（promote の典型）。
@@ -741,6 +756,29 @@ fn update_material_uses_the_base_range_and_excludes_own_commits() {
     );
     assert!(!m.has_pending);
     assert_eq!(m.json["release_tags"][0]["tag"], "v1.0.0");
+}
+
+/// 名前変更は、移動元と移動先の両方を変更パスとして渡す。
+#[test]
+fn update_material_lists_both_sides_of_a_rename() {
+    let r = Repo::new("rename");
+    r.commit("src/a.rs", "1\n2\n3\n", "初期実装");
+    r.commit(CHANGELOG_PATH, "# Changelog\n", "CHANGELOG を作る");
+    fs::create_dir_all(r.root.join("lib")).unwrap();
+    r.git(&["mv", "src/a.rs", "lib/a.rs"]);
+    r.git(&["commit", "-q", "-m", "移動"]);
+    let m = collect_material(
+        &r.root,
+        &r.head(),
+        "",
+        &settings(|_| {}),
+        Some("# Changelog\n"),
+    );
+    let paths = m.json["changed_paths"].to_string();
+    assert!(
+        paths.contains("src/a.rs") && paths.contains("lib/a.rs"),
+        "{paths}"
+    );
 }
 
 #[test]

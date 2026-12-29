@@ -18,4 +18,5 @@
 ## 大文字小文字の整列
 
 - 保守の開始時（`poll_repository_reported`）に、git の `core.ignorecase` が true なら分割先・統合元を実在するフォルダーの大文字小文字へそろえる（`kinds::align_dir_cases`。正本は index のフォルダー名、index に無い階層は FS で補う。各階層で同名が無く大小違いがちょうど 1 つのときだけ置き換える）。既存の `Docs/` に `docs/<id>` で書くと git が `Docs/<id>` として登録し、`--literal-pathspecs` の commit が失敗するため。
+- カスタム種類の `paths` も同じ開始時に揃える（`core.ignorecase` が true の場合だけ）。index にあるファイル（作業ツリーに無いものを含む）は index の綴り、無いファイルはフォルダー部分を index 正本、ファイル名を FS の実在の名前にする。CHANGELOG・カスタムの既存の文書（`kinds::other_scope`）も、同じ条件では index の綴りを対象のパスにする。
 - 既定の名前（`README.md` など、CHANGELOG・カスタムの固定パス）で見つけた文書も実在の名前（`Readme.md` など）を対象のパスにする（`kinds::actual_file_path` / `align_path_case`）。同じ理由で status・add・commit が空振りするため。

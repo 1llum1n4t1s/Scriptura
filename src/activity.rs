@@ -70,6 +70,8 @@ struct Slot {
 
 thread_local! {
     static CURRENT: RefCell<Option<Slot>> = const { RefCell::new(None) };
+    /// このスレッドで最後に終わった保守の段階（[`take_last_phase`]）。
+    static LAST_PHASE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 記録の置き場。公開状態（publications）と同じく状態 DB の隣（`SCRIPTURA_DB` に従う。既定は状態フォルダー）。
@@ -132,8 +134,18 @@ impl Drop for Guard {
         let slot = CURRENT.try_with(|current| current.borrow_mut().take());
         if let Ok(Some(slot)) = slot {
             let _ = fs::remove_file(&slot.path);
+            let _ = LAST_PHASE.try_with(|last| *last.borrow_mut() = Some(slot.record.phase));
         }
     }
+}
+
+/// このスレッドで最後に終わった保守が、終わったときにいた段階。取り出すと空になる。
+/// 記録のファイルは終わると消えるので、保守を実行したスレッドが、止まった段階を知るために使う。
+pub fn take_last_phase() -> Option<String> {
+    LAST_PHASE
+        .try_with(|last| last.borrow_mut().take())
+        .ok()
+        .flatten()
 }
 
 fn update(change: impl FnOnce(&mut Activity)) {
@@ -170,6 +182,14 @@ pub fn worker(fixup: u32, timeout: Duration) {
 /// worker の子プロセスを起動した直後に呼ぶ（`process::capture` から）。
 pub(crate) fn worker_spawned(pid: u32) {
     update(|record| record.worker_pid = Some(pid));
+}
+
+/// worker が失敗・期限切れで終わったときに呼ぶ。段階は worker のまま残し、期限と worker の PID だけを消す。
+pub fn worker_ended() {
+    update(|record| {
+        record.deadline_at = None;
+        record.worker_pid = None;
+    });
 }
 
 /// 一時ファイルへ書いてから rename する（読み手が書きかけを見ない）。失敗は捨てる。
