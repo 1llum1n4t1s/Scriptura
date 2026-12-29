@@ -93,8 +93,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -s)-$(uname -m)" = 'Darwin-arm64'
-          rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
-          rustup default 1.100.0
+          rustup toolchain install 1.101.0 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.101.0
 
       - name: Install the latest stable Velopack CLI into the work folder
         run: |
@@ -154,8 +154,8 @@ jobs:
           export NO_PROXY=127.0.0.1,localhost,::1
           # cargo-nextest（テストごとに別プロセスで並列実行する。.config/nextest.toml）は、公式リリースの固定版バイナリを
           # SHA-256 と照合してから展開する（ソースビルドは数分かかる）。版を上げるときは版と SHA-256 を同時に変える。
-          nextest_version=0.9.152
-          nextest_sha256=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 # universal-apple-darwin.tar.gz
+          nextest_version=0.9.154
+          nextest_sha256=0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8 # universal-apple-darwin.tar.gz
           mkdir -p "$CI_ROOT/tools/nextest"
           curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-universal-apple-darwin.tar.gz" -o "$CI_ROOT/tools/nextest.tar.gz"
           printf '%s  %s\n' "$nextest_sha256" "$CI_ROOT/tools/nextest.tar.gz" | shasum -a 256 -c -

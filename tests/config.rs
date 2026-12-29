@@ -788,6 +788,99 @@ fn history_entries_in_the_old_format_are_converted_when_read() {
     assert!(c.watch.folders.is_empty());
 }
 
+/// 履歴の id の時刻は固定幅の UTC。受け付ける範囲（年 0000〜9999・うるう秒 :60）を固定する。
+#[test]
+fn history_ids_accept_only_the_fixed_utc_format() {
+    for time in [
+        "20260115T123456.123456Z",
+        "00000101T000000.000000Z",
+        "99991231T235959.999999Z",
+        "20240229T000000.000000Z",
+        "20260115T123460.000000Z",
+    ] {
+        assert!(
+            is_history_id(&format!("{time}-0123456789ab.toml")),
+            "{time}"
+        );
+    }
+    for time in [
+        "20260229T000000.000000Z",
+        "20261301T000000.000000Z",
+        "20260100T000000.000000Z",
+        "20260115T240000.000000Z",
+        "20260115T126000.000000Z",
+        "20260115T123461.000000Z",
+        "20260115t123456.123456Z",
+        "20260115T123456.123456z",
+        "20260115T123456,123456Z",
+        "+0260115T123456.123456Z",
+        "20260115T123456.12345 Z",
+    ] {
+        assert!(
+            !is_history_id(&format!("{time}-0123456789ab.toml")),
+            "{time}"
+        );
+    }
+}
+
+/// 時計が最後の退避より前なら、その 1 マイクロ秒後の id にする（うるう秒・年末の繰り上がりを含む）。
+/// 一覧の時刻は id と同じ値の RFC 3339（マイクロ秒 6 桁・Z）。
+#[test]
+fn history_ids_stay_after_the_last_entry() {
+    let cases = [
+        ("99981231T235959.999999Z", "99990101T000000.000000Z"),
+        ("99981231T235960.000001Z", "99981231T235960.000002Z"),
+        ("99981231T235960.999999Z", "99990101T000000.000000Z"),
+        ("99980228T101010.000009Z", "99980228T101010.000010Z"),
+    ];
+    for (i, (last, next)) in cases.into_iter().enumerate() {
+        let dir = tmp(&format!("history-next-{i}"));
+        let store = Store::new(dir.join("config.toml"), dir.join("state"));
+        std::fs::create_dir_all(store.history_dir()).unwrap();
+        std::fs::write(
+            store
+                .history_dir()
+                .join(format!("{last}-000000000000.toml")),
+            "",
+        )
+        .unwrap();
+        std::fs::write(&store.config_file, "schema = 3\n").unwrap();
+        update_in(&store, None, |_, _| Ok(())).unwrap();
+        let entries = history_in(&store).unwrap();
+        assert_eq!(entries.len(), 2, "{last}");
+        assert!(entries[0].id.starts_with(next), "{last}: {}", entries[0].id);
+        let t = &entries[0].id;
+        assert_eq!(
+            entries[0].saved_at,
+            format!(
+                "{}-{}-{}T{}:{}:{}Z",
+                &t[0..4],
+                &t[4..6],
+                &t[6..8],
+                &t[9..11],
+                &t[11..13],
+                &t[13..22]
+            )
+        );
+    }
+}
+
+/// 利用者が置いた年 9999 の末尾の id があっても、保存は失敗せず、その退避を上書きしない。
+#[test]
+fn history_id_after_the_last_representable_time_does_not_overwrite_it() {
+    let dir = tmp("history-max");
+    let store = Store::new(dir.join("config.toml"), dir.join("state"));
+    std::fs::create_dir_all(store.history_dir()).unwrap();
+    let last = store
+        .history_dir()
+        .join("99991231T235959.999999Z-000000000000.toml");
+    std::fs::write(&last, "keep").unwrap();
+    std::fs::write(&store.config_file, "schema = 3\n").unwrap();
+    update_in(&store, None, |_, _| Ok(())).unwrap();
+    assert_eq!(std::fs::read_to_string(&last).unwrap(), "keep");
+    assert_eq!(history_in(&store).unwrap().len(), 2);
+}
+
 #[test]
 fn timeout_boundaries() {
     for (secs, valid) in [(59, false), (60, true), (1500, true), (1501, false)] {

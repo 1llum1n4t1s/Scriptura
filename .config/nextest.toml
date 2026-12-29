@@ -5,7 +5,7 @@
 #   cargo nextest run --locked --features test-support
 #   cargo nextest run --locked --features test-support --profile quiescence
 # doctest は nextest で走らない（現状 0 件）。doctest を足したら `cargo test --doc --locked` を別に実行する。
-nextest-version = "0.9.152"
+nextest-version = "0.9.154"
 
 # `python_worker_running_and_legacy_missing_fields_recovers` は、製品の `worker_quiescence_error`（Windows では
 # マシン上の全プロセスから、`--no-session-persistence` と `--(dangerously-skip-permissions|safe-mode)` の

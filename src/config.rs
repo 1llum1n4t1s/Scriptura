@@ -1213,10 +1213,132 @@ pub struct HistoryEntry {
     pub size: u64,
 }
 
-/// 履歴のファイル名に使う時刻の書式（固定幅・`:` を含まない・名前順＝時系列）。
-const HISTORY_TIME_FORMAT: &str = "%Y%m%dT%H%M%S%.6fZ";
-/// 時刻部分の長さ（例 `20261115T123456.123456Z`）。
+/// 履歴のファイル名に使う時刻部分の長さ（例 `20261115T123456.123456Z`。固定幅・`:` を含まない・名前順＝時系列）。
 const HISTORY_TIME_LEN: usize = 23;
+
+/// ASCII 数字だけの並びを数にする（符号・空白は通さない）。
+fn number(digits: &[u8]) -> Option<i32> {
+    digits.iter().try_fold(0, |n, d| {
+        d.is_ascii_digit().then(|| n * 10 + i32::from(d - b'0'))
+    })
+}
+
+/// 年・月・日・時・分・秒の数字列を日時にする。うるう秒（:60）は :59 とし、第 2 要素を true にする。
+fn civil_time(fields: [&[u8]; 6], nanos: i32) -> Option<(jiff::civil::DateTime, bool)> {
+    let [year, month, day, hour, minute, second] = fields;
+    let second = number(second)?;
+    let leap = second == 60;
+    let at = jiff::civil::DateTime::new(
+        number(year)?.try_into().ok()?,
+        number(month)?.try_into().ok()?,
+        number(day)?.try_into().ok()?,
+        number(hour)?.try_into().ok()?,
+        number(minute)?.try_into().ok()?,
+        if leap { 59 } else { second.try_into().ok()? },
+        nanos,
+    )
+    .ok()?;
+    Some((at, leap))
+}
+
+/// RFC 3339 の日時を、秒までの時点（小数部は使わないので捨てる）とうるう秒の印にする。
+/// 受け付けるのは秒まで必須・区切りは `T` `t` 空白・オフセットは `Z` `z` か `±hh:mm`（23:59 まで）だけ。
+/// jiff の解析は秒の省略や注記なども通すので、形はここで確かめる。
+#[cfg(feature = "ui")]
+pub(crate) fn parse_rfc3339(raw: &str) -> Option<(jiff::Timestamp, bool)> {
+    let b = raw.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let (at, leap) = civil_time(
+        [
+            &b[..4],
+            &b[5..7],
+            &b[8..10],
+            &b[11..13],
+            &b[14..16],
+            &b[17..19],
+        ],
+        0,
+    )?;
+    // 先頭 19 バイトの区切りと数字を確かめたので、ここは文字の境界。
+    let mut rest = &raw[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == fraction.len() {
+            return None;
+        }
+    }
+    let offset = if rest == "Z" || rest == "z" {
+        0
+    } else {
+        let (sign, hm) = match rest.strip_prefix('+') {
+            Some(hm) => (1, hm),
+            None => (-1, rest.strip_prefix(['-', '\u{2212}'])?),
+        };
+        let hm = hm.as_bytes();
+        if hm.len() != 5 || hm[2] != b':' {
+            return None;
+        }
+        let (hours, minutes) = (number(&hm[..2])?, number(&hm[3..])?);
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        sign * (hours * 3600 + minutes * 60)
+    };
+    let time = jiff::tz::Offset::from_seconds(offset)
+        .ok()?
+        .to_timestamp(at)
+        .ok()?;
+    Some((time, leap))
+}
+
+/// 履歴の時刻部分（`parse_history_id` が長さと区切りを確かめた 23 バイト）を日時にする。
+fn history_civil(time: &str) -> Option<(jiff::civil::DateTime, bool)> {
+    let b = time.as_bytes();
+    let micros = number(&b[16..22])?;
+    civil_time(
+        [
+            &b[..4],
+            &b[4..6],
+            &b[6..8],
+            &b[9..11],
+            &b[11..13],
+            &b[13..15],
+        ],
+        micros * 1000,
+    )
+}
+
+fn history_time(at: jiff::civil::DateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:06}Z",
+        at.year(),
+        at.month(),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        at.subsec_nanosecond() / 1000
+    )
+}
+
+/// `last` の 1 マイクロ秒後の時刻部分。年 9999 の末尾より後は表せないので None。
+fn next_history_time(last: &str) -> Option<String> {
+    let (at, leap) = history_civil(last)?;
+    let micros = at.subsec_nanosecond() / 1000;
+    if leap && micros < 999_999 {
+        return Some(format!("{}{:06}Z", &last[..16], micros + 1));
+    }
+    let next = at.checked_add(jiff::Span::new().microseconds(1)).ok()?;
+    Some(history_time(next))
+}
 
 /// 変更履歴の id（ファイル名）として正しいか。形式に厳密一致したものだけを受け付ける。
 /// 画面は URL から id を受け取るので、区切り文字や `..` を含むものは必ずここで弾く（パストラバーサル対策）。
@@ -1224,26 +1346,17 @@ pub fn is_history_id(id: &str) -> bool {
     parse_history_id(id).is_some()
 }
 
-/// id を（時刻, 版の先頭 12 桁）に分ける。形式外は None。
-fn parse_history_id(id: &str) -> Option<(chrono::NaiveDateTime, &str)> {
+/// id を（時刻部分, 版の先頭 12 桁）に分ける。形式外は None。
+fn parse_history_id(id: &str) -> Option<(&str, &str)> {
     let stem = id.strip_suffix(".toml")?;
     if !stem.is_ascii() || stem.len() != HISTORY_TIME_LEN + 1 + 12 {
         return None;
     }
     let (time, rest) = stem.split_at(HISTORY_TIME_LEN);
     let rev = rest.strip_prefix('-')?;
-    let digits_ok = |s: &str, at: &[usize]| {
-        s.bytes().enumerate().all(|(i, b)| {
-            if at.contains(&i) {
-                true
-            } else {
-                b.is_ascii_digit()
-            }
-        })
-    };
-    // 書式の固定位置（T・.・Z）以外は数字だけ。chrono の解釈より先に字種を絞る。
+    // 書式の固定位置（T・.・Z）以外が数字だけであることは `history_civil` が確かめる。
     let tb = time.as_bytes();
-    if tb[8] != b'T' || tb[15] != b'.' || tb[22] != b'Z' || !digits_ok(time, &[8, 15, 22]) {
+    if tb[8] != b'T' || tb[15] != b'.' || tb[22] != b'Z' {
         return None;
     }
     if !rev
@@ -1252,8 +1365,8 @@ fn parse_history_id(id: &str) -> Option<(chrono::NaiveDateTime, &str)> {
     {
         return None;
     }
-    let at = chrono::NaiveDateTime::parse_from_str(time, HISTORY_TIME_FORMAT).ok()?;
-    Some((at, rev))
+    history_civil(time)?;
+    Some((time, rev))
 }
 
 /// 履歴フォルダー内の、命名規則に合うファイル名（古い順）。フォルダーが無ければ空。
@@ -1279,17 +1392,15 @@ fn backup_history(store: &Store, revision: &Revision, bytes: &[u8]) -> io::Resul
     fs::create_dir_all(&dir)?;
     let existing = history_names(&dir)?;
     // 名前順＝時系列を保つため、時計が戻った・同じマイクロ秒に重なった場合は最後の退避の直後の時刻にする。
-    let mut at = chrono::Utc::now().naive_utc();
+    let mut at = history_time(jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()));
     if let Some((last, _)) = existing.last().and_then(|n| parse_history_id(n))
-        && at <= last
+        && at.as_str() <= last
+        // 年 9999 の末尾より後は表せないので、そのときは現在時刻のまま退避する（上書きしない）。
+        && let Some(next) = next_history_time(last)
     {
-        at = last + chrono::Duration::microseconds(1);
+        at = next;
     }
-    let id = format!(
-        "{}-{}.toml",
-        at.format(HISTORY_TIME_FORMAT),
-        revision.short()
-    );
+    let id = format!("{}-{}.toml", at, revision.short());
     debug_assert!(is_history_id(&id), "{id}");
     let path = dir.join(&id);
     write_atomic(&path, bytes)?;
@@ -1316,9 +1427,15 @@ pub fn history_in(store: &Store) -> io::Result<Vec<HistoryEntry>> {
         let path = dir.join(&id);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         out.push(HistoryEntry {
-            saved_at: at
-                .and_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            saved_at: format!(
+                "{}-{}-{}T{}:{}:{}Z",
+                &at[..4],
+                &at[4..6],
+                &at[6..8],
+                &at[9..11],
+                &at[11..13],
+                &at[13..22]
+            ),
             revision_prefix: rev.to_string(),
             id: id.clone(),
             path,
@@ -1536,5 +1653,50 @@ mod atomic_write_tests {
             .collect();
         assert_eq!(names, vec!["target".to_string()]);
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(all(test, feature = "ui"))]
+mod rfc3339_tests {
+    use super::parse_rfc3339;
+
+    fn seconds(raw: &str) -> Option<(i64, bool)> {
+        parse_rfc3339(raw).map(|(t, leap)| (t.as_second(), leap))
+    }
+
+    #[test]
+    fn accepts_the_rfc3339_forms() {
+        for raw in [
+            "2026-01-15T12:34:56Z",
+            "2026-01-15t12:34:56z",
+            "2026-01-15 12:34:56+00:00",
+            "2026-01-15T12:34:56.1234567890123-00:00",
+            "2026-01-15T21:34:56.5+09:00",
+            "2026-01-15T07:04:56\u{2212}05:30",
+        ] {
+            assert_eq!(seconds(raw), Some((1_768_480_496, false)), "{raw}");
+        }
+        assert_eq!(seconds("2026-01-15T12:34:60Z"), Some((1_768_480_499, true)));
+    }
+
+    #[test]
+    fn rejects_other_forms() {
+        for raw in [
+            "2026-01-15T12:34Z",
+            "2026-01-15T12:34:56",
+            "2026-01-15T12:34:56.Z",
+            "2026-01-15T12:34:56Z ",
+            "2026-01-15_12:34:56Z",
+            "2026-01-15T12:34:56+09",
+            "2026-01-15T12:34:56+0900",
+            "2026-01-15T12:34:56+24:00",
+            "2026-01-15T12:34:56+09:60",
+            "2026-01-15T12:34:56Z[Asia/Tokyo]",
+            "20260115T123456Z",
+            "2026-02-29T12:34:56Z",
+            "2026-01-15T24:00:00Z",
+        ] {
+            assert_eq!(seconds(raw), None, "{raw}");
+        }
     }
 }
