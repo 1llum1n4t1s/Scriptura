@@ -4,3 +4,5 @@ plugins/scriptura/bin/scriptura text eol=lf
 scripts/velopack/*.sh text eol=lf
 # golden ファイルはバイト単位で比較するため、改行変換をしない。
 tests/golden/* -text
+# 同梱する書体のライセンス文は原文のまま置くため、行末の空白を検査しない。
+assets/ui/fonts/LICENSE.txt -whitespace
