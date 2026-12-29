@@ -71,6 +71,16 @@ pub fn others_in(root: &Path, own_pid: u32) -> std::io::Result<Vec<u32>> {
         .collect())
 }
 
+/// 短い名前（`RUNNER~1` など）を含むパスを、実体の長い名前にする。短い名前で起動されたプロセスは
+/// QueryFullProcessImageNameW も短い名前のまま返し、導入先のパスと一致しないため。解決できなければそのまま返す。
+#[cfg(windows)]
+fn long_path(image: PathBuf) -> PathBuf {
+    if !image.as_os_str().as_encoded_bytes().contains(&b'~') {
+        return image;
+    }
+    std::fs::canonicalize(&image).unwrap_or(image)
+}
+
 #[cfg(windows)]
 fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
     use std::{
@@ -120,10 +130,8 @@ fn list_processes() -> std::io::Result<Vec<(u32, PathBuf)>> {
                 )
             } != 0;
             if queried {
-                found.push((
-                    pid,
-                    PathBuf::from(OsString::from_wide(&buffer[..length as usize])),
-                ));
+                let image = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+                found.push((pid, long_path(image)));
             }
         }
         // SAFETY: snapshot は有効で、entry は初期化済み。
@@ -535,10 +543,40 @@ mod tests {
         assert!(!is_under(root, root));
     }
 
+    /// 短い名前（8.3 形式）のパス。短い名前を作らないボリュームでは、元のパスが返る。
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 32 * 1024];
+        // SAFETY: wide は NUL 終端で、buffer は渡した長さだけ書き込める領域。
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                wide.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        };
+        assert!(length > 0, "GetShortPathNameW failed");
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]))
+    }
+
     /// 導入先がジャンクション経由でも、そこから起動した別プロセスを見つけられる。
     #[cfg(windows)]
     #[test]
     fn a_running_process_behind_a_junction_is_detected() {
+        assert_detected_behind_a_junction(|real| real.to_path_buf());
+    }
+
+    /// ジャンクションの先が短い名前（CI の TEMP の `RUNNER~1` など）でも見つけられる。
+    #[cfg(windows)]
+    #[test]
+    fn a_running_process_behind_a_junction_to_a_short_path_is_detected() {
+        assert_detected_behind_a_junction(short_path);
+    }
+
+    #[cfg(windows)]
+    fn assert_detected_behind_a_junction(target: impl Fn(&Path) -> PathBuf) {
         use std::process::{Command, Stdio};
         let base = std::env::temp_dir().join(format!("scriptura-procs-{}", uuid::Uuid::new_v4()));
         let real = base.join("real");
@@ -553,7 +591,7 @@ mod tests {
         let made = Command::new("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
-            .arg(&real)
+            .arg(target(&real))
             .stdout(Stdio::null())
             .status()
             .unwrap();
