@@ -1,10 +1,5 @@
 #requires -Version 7.2
-# publish-r2.ps1 が配信の成功後に呼ぶ旧版清掃。バケット直下の版付き成果物を、最新の 2 版（現行版と直前の 1 版）
-# だけ残して削除する。固定名（Setup・AppImage・manifest）と、いずれかの manifest が参照するファイルは
-# 版にかかわらず消さない。manifest を取得できない・形式が不正・参照先が欠けているときは何も消さない（安全側）。
-# 一覧は署名に query を要さない `GET /<bucket>`（1000 件まで）を使い、切り詰められたら清掃しない。
 
-# 純粋関数: manifest 1 件が参照するファイル名の一覧を返す。形式が不正なら throw する。
 function Get-R2ManifestReferences {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $names = [Collections.Generic.List[string]]::new()
@@ -31,7 +26,6 @@ function Get-R2ManifestReferences {
     return , $names.ToArray()
 }
 
-# 純粋関数: 削除する鍵と残す版を決める。Keys はバケット直下の全鍵、Referenced は manifest が参照する全ファイル名。
 function Get-R2PrunePlan {
     param([Parameter(Mandatory)][string]$PackId, [Parameter(Mandatory)][string[]]$Keys,
         [Parameter(Mandatory)][string[]]$Referenced, [int]$KeepVersions = 2)
@@ -98,7 +92,6 @@ function Invoke-R2Prune {
             $referenced.AddRange([string[]]$names)
             $manifestCount++
         }
-        # 今回置いた manifest が今回のファイルを指し、manifest が指す全ファイルが存在しなければ清掃しない。
         foreach ($name in $PublishedFileNames) { if ($ownReferences -notcontains $name) { Stop-R2Distribution 'prune' 'manifest-mismatch' } }
         foreach ($name in $referenced) { if ($keys -notcontains $name) { Stop-R2Distribution 'prune' 'referenced-missing' } }
 

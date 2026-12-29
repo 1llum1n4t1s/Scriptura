@@ -1,6 +1,5 @@
 version: 2
 updates:
-  # ルートの Cargo.toml（本体）。
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -9,8 +8,6 @@ updates:
       time: "09:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
-    # velopack crate は vpk（梱包時に NuGet の最新安定版を解決）と版を揃える契約のため、自動で上げない（auto-merge させない）。
-    # vpk の最新安定版と crate の版がずれると梱包が止まるので、その時に手動で上げる。
     ignore:
       - dependency-name: "velopack"
     groups:
@@ -18,7 +15,6 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # xtask（プラグイン配布物の梱包ツール）は空の [workspace] で切り離してあり、自前の Cargo.toml / Cargo.lock を持つ。
   - package-ecosystem: "cargo"
     directory: "/xtask"
     schedule:
@@ -27,7 +23,6 @@ updates:
       time: "09:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
-    # velopack は crate と vpk の版を揃える契約のため、xtask 側でも自動で上げない。
     ignore:
       - dependency-name: "velopack"
     groups:
@@ -35,7 +30,6 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # ワークフローが commit SHA で固定している Actions（checkout・github-script）。
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

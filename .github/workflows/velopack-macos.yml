@@ -1,17 +1,5 @@
 name: Velopack macOS
 
-# macOS（Apple Silicon）の Setup（Velopack の .pkg）版を、GitHub 提供のランナー（macos-15）でビルドして検証する。
-# R2 へは書かない。Environment も Secrets も使わない（checkout は自動発行の読み取り専用トークンだけを使う）。
-# 署名・公証・配信は release-velopack.yml の macos-installer が行う（ここでは未署名の検証用の一式を作るだけ）。
-#
-# 中身:
-#   1. cargo nextest run --locked --features test-support（macOS で走るもの。cargo-nextest は固定版の公式バイナリを SHA-256 照合して入れる）と
-#      cargo check --locked --no-default-features --bin scriptura。
-#   2. scripts/velopack/pack-macos.sh で、未署名・テスト用 packId（ScripturaVelopackTest）の 9.0.0 を梱包する
-#      （既定の機能でビルドし、.pkg・nupkg の構成と、nupkg の展開検査まで通す。署名・公証の検査は --sign のときだけ）。
-#   3. 配信の job が使う pwsh（7.2 以上）と R2 の転送コード（Add-Type）が動くこと、Gatekeeper の状態を確かめる。
-# 実行可能な Actions は使わず git で checkout する。Node.js は使わない。
-# macOS 上での Setup 版の導入・更新の E2E（Linux の e2e-linux.sh 相当）は無く、更新の適用は未検証。
 on:
   workflow_dispatch:
   push:
@@ -20,14 +8,11 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
-      # askama がコンパイル時に読むテンプレート、include_str! で埋め込む資材、tests/plugin_layout.rs が読む
-      # プラグイン、テストの言語を固定する .cargo/config.toml も、変えたらテストを走らせる。
       - 'templates/**'
       - 'assets/**'
       - 'plugins/**'
       - '.claude-plugin/**'
       - '.cargo/**'
-      # テストのグループ分けと quiescence プロファイルを決める nextest の設定。
       - '.config/nextest.toml'
       - 'Cargo.toml'
       - 'build.rs'
@@ -51,9 +36,7 @@ jobs:
       run:
         shell: bash
     env:
-      # 動作要件（macOS 11 以降）に合わせる。release-velopack.yml の macos-installer と同じ。
       MACOSX_DEPLOYMENT_TARGET: '11.0'
-      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -97,33 +80,7 @@ jobs:
           rustup default 1.101.0
 
       - name: Install the latest stable Velopack CLI into the work folder
-        run: |
-          set -euo pipefail
-          # dotnet が無いランナーでは、作業フォルダーへ入れる（ランナーの全体には入れない）。
-          if ! command -v dotnet >/dev/null; then
-            curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$CI_ROOT/tools/dotnet-install.sh"
-            bash "$CI_ROOT/tools/dotnet-install.sh" --channel 8.0 --install-dir "$CI_ROOT/tools/dotnet"
-            printf '%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_PATH"
-            printf 'DOTNET_ROOT=%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_ENV"
-            export PATH="$CI_ROOT/tools/dotnet:$PATH" DOTNET_ROOT="$CI_ROOT/tools/dotnet"
-          fi
-          dotnet --version
-          # tool-path で入れた vpk（apphost）は、DOTNET_ROOT が無いと既定の場所だけで runtime を探す。macOS のランナーの
-          # dotnet は既定の場所の外にあり、hostfxr を見つけられずに終了コード 131（0x80008083）で落ちたため、実体の場所を渡す。
-          if [[ -z "${DOTNET_ROOT:-}" ]]; then
-            DOTNET_ROOT="$(dirname "$(python3 -c 'import os, shutil; print(os.path.realpath(shutil.which("dotnet")))')")"
-            export DOTNET_ROOT
-            printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
-          fi
-          echo "DOTNET_ROOT=$DOTNET_ROOT"
-          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
-          vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
-          echo "vpk latest stable: $vpk_version"
-          dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
-          printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
-          # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
-          help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-          grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
+        run: bash scripts/velopack/install-vpk.sh
 
       - name: Check whitespace and script syntax
         run: |
@@ -152,14 +109,7 @@ jobs:
           # テストが利用者の設定・状態へ書かないよう、保存場所を作業フォルダーへ隔離する。
           export SCRIPTURA_HOME="$CI_ROOT/validation/scriptura-home"
           export NO_PROXY=127.0.0.1,localhost,::1
-          # cargo-nextest（テストごとに別プロセスで並列実行する。.config/nextest.toml）は、公式リリースの固定版バイナリを
-          # SHA-256 と照合してから展開する（ソースビルドは数分かかる）。版を上げるときは版と SHA-256 を同時に変える。
-          nextest_version=0.9.154
-          nextest_sha256=0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8 # universal-apple-darwin.tar.gz
-          mkdir -p "$CI_ROOT/tools/nextest"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-universal-apple-darwin.tar.gz" -o "$CI_ROOT/tools/nextest.tar.gz"
-          printf '%s  %s\n' "$nextest_sha256" "$CI_ROOT/tools/nextest.tar.gz" | shasum -a 256 -c -
-          tar -xzf "$CI_ROOT/tools/nextest.tar.gz" -C "$CI_ROOT/tools/nextest"
+          bash scripts/velopack/install-nextest.sh "$CI_ROOT/tools"
           export PATH="$CI_ROOT/tools/nextest:$PATH"
           cargo nextest --version
           cargo nextest run --locked --features test-support
@@ -167,11 +117,9 @@ jobs:
           cargo nextest run --locked --features test-support --profile quiescence
 
       - name: Check the build without the management screen
-        # AGENTS.md の検証にある --no-default-features（管理画面 = feature "ui" を含まないビルド）。
         run: cargo check --locked --no-default-features --bin scriptura
 
       - name: Pack an unsigned test package (9.0.0)
-        # 本番と同じ構成（既定の機能。update-feed-test なし）でビルドして梱包する。未署名なので配信しない。
         run: |
           set -euo pipefail
           work="$CI_ROOT/pack-9.0.0"

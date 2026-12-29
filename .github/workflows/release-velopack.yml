@@ -1,47 +1,5 @@
 name: Release Velopack
 
-# Scriptura の Setup（Velopack、ユーザー単位）を OS ごとに梱包・署名し、Cloudflare R2 のバケット scriptura-updates
-# （直下。公開 URL https://scriptura-updates.kagayoi.com/）へ配信する。Setup は GitHub Release に添付しない。
-#
-# job は 4 つで、互いに独立している（needs を付けない。ある OS の失敗は他の OS の配信に影響しない）:
-#   windows-installer  windows-latest      チャネル win         Certum（Sigilune）で署名
-#   macos-installer    macos-15            チャネル osx         Developer ID で署名・公証（一時キーチェーン + App Store Connect API キー）
-#   linux-installer    ubuntu-24.04        チャネル linux-x64   署名なし（HTTPS とフィードのハッシュで信頼する）
-#                      ubuntu-24.04-arm    チャネル linux-arm64 同上
-# Linux は glibc 2.39（ubuntu-24.04）以下にそろえるため、ubuntu-latest ではなく ubuntu-24.04 に固定する
-# （梱包した実行ファイルが glibc 2.39 を超える記号を使えば失敗させる）。macOS は MACOSX_DEPLOYMENT_TARGET=11.0。
-#
-# 方針:
-# - 実行可能な Actions を使わない。checkout は git のコマンドで行い、Sigilune も移動タグ v1 を git で取得して導入する。
-#   成果物の受け渡しに upload-artifact が要らないよう、梱包・署名と配信は同じ job で行う。
-# - 署名の Secrets（Sigilune・Apple）と R2 の Secrets は、それぞれ使う step だけへ渡す（テスト・ビルド・梱包の step には
-#   渡さない。macOS の梱包 step へは identity 名・プロファイル名・キーチェーンのパスだけを渡す）。
-# - 起動: main のコミットに付けた軽量タグ v<x.y.z> の push（タグ名が数字 3 つの版のときだけ）と workflow_dispatch。
-#   dispatch は、配信のやり直し（gh workflow run release-velopack.yml --ref v<x.y.z>）と試走（dryrun/<任意> ブランチ）にだけ使う
-#   （Environment の deployment policy も、タグ v<x.y.z> と dryrun/* に限る）。main など他のブランチの push では動かない。
-#   dryrun/* の push では起動しないので、試走は dryrun/<任意> ブランチを作って workflow_dispatch で起動する。
-# - 各 job の mode は入力値ではなく ref で決める: タグ v<Cargo.toml の版> なら publish（軽量タグ・main の祖先も確かめる）、
-#   dryrun/ で始まるブランチからの workflow_dispatch なら dryrun、それ以外は失敗。R2 への配信は publish のときだけ。dryrun は署名・公証まで本番どおりに梱包し（macOS は
-#   テスト用の packId ScripturaVelopackTest・版 9.0.0）、publish-r2.ps1 -DryRun で置く予定の一覧を表示するだけで R2 へは書かない。
-# - 部分配信と再実行: publish では、各 job が公開 URL の releases.<channel>.json（Secrets なしで取得。404 は未配信）に
-#   その版が載っているかを先に調べ、載っていれば梱包と配信を飛ばす（notice を出す）。そのため、dispatch や失敗した job の
-#   「Re-run failed jobs」は、配信済みのチャネルに衝突しない。ある OS だけが失敗したときは、その job だけ再実行すればよい。
-#   ただし、そのチャネルにより新しい版が既に載っている場合は失敗にする（古い版の配信でフィードが巻き戻るのを防ぐ）。
-#   新しい版を出した後に古い版の失敗 job を再実行することはできないので、その OS は新しい版で出し直す。
-#   ただし版付きの nupkg を R2 へ置いた後（releases.<channel>.json の前）で落ちた場合は、再実行しても署名・梱包のやり直しで
-#   内容が変わり、既存の nupkg と一致せず失敗する（版付きの成果物は上書きしない）。その場合は patch を上げて出し直す。
-# - Scriptura には ci.yml が無いため、配信の前に各 job 内でテスト（cargo nextest run --locked --features test-support。
-#   cargo-nextest は固定版の公式バイナリを SHA-256 照合して入れ、テストごとに別プロセスで並列実行する。.config/nextest.toml）も通す。
-# - 本人が事前に用意するもの（リポジトリの設定。値はここに書かない）:
-#     Environment `r2-release`（deployment は タグ v<x.y.z> と dryrun/* のみ）に
-#       Secrets:   R2_RELEASE_ACCESS_KEY_ID / R2_RELEASE_SECRET_ACCESS_KEY（R2）
-#                  SIGILUNE_EMAIL / SIGILUNE_TOTP_URI（Windows の署名）
-#                  APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64 / APPLE_DEVELOPER_ID_INSTALLER_P12_BASE64 / APPLE_P12_PASSWORD
-#                  APPLE_NOTARY_API_KEY_P8_BASE64 / APPLE_NOTARY_API_KEY_ID / APPLE_NOTARY_API_ISSUER_ID（macOS の署名・公証）
-#       Variables: CLOUDFLARE_ACCOUNT_ID / MACOS_SIGN_APP_IDENTITY / MACOS_SIGN_INSTALL_IDENTITY
-#     R2 バケット `scriptura-updates`（公開ドメイン scriptura-updates.kagayoi.com を割り当て済み）。
-#     署名の Secrets を配信の Secrets から分けたい場合は、署名用の Environment を別に作り、job を分けて
-#     成果物を受け渡す形に変える（その場合は upload-artifact 相当の受け渡し方法を決める必要がある）。
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
@@ -62,7 +20,6 @@ jobs:
     environment: r2-release
     timeout-minutes: 60
     env:
-      # vpk は新しい .NET ランタイムでも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
     defaults:
       run:
@@ -98,9 +55,6 @@ jobs:
           # Velopack CLI (vpk) は scripts/velopack/pack-windows.ps1 が NuGet の最新安定版を解決して導入・照合する。
 
       - name: Decide the mode (publish or dryrun) from the ref
-        # 入力値ではなく ref で決める。タグ v<Cargo.toml の版> は publish、dryrun/<任意> ブランチからの workflow_dispatch は dryrun、
-        # それ以外は失敗。publish は、タグの形（厳密な v<x.y.z>）・Cargo.toml の版との一致・軽量タグがこの commit を指すこと・
-        # 既定ブランチの祖先であることを無条件に確かめる（Secrets を使う step より前。checkout は depth=1 なので祖先は compare API で調べる）。
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -133,7 +87,6 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Skip when this version is already published on the win channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。dryrun は配信済みでも走らせる。
         run: |
           $ErrorActionPreference = 'Stop'
           $published = $false
@@ -161,8 +114,6 @@ jobs:
 
       - name: Test
         if: env.PUBLISHED != 'true'
-        # 依存 crate の build script・テストが動くため、この step には署名用・R2 用の Secrets を渡さない。
-        # 利用者の設定・状態へ書かないよう、保存場所を RUNNER_TEMP へ隔離する。
         run: |
           $ErrorActionPreference = 'Stop'
           $env:SCRIPTURA_HOME = Join-Path $env:RUNNER_TEMP 'scriptura-test-home'
@@ -187,13 +138,10 @@ jobs:
 
       - name: Check the build without the management screen
         if: env.PUBLISHED != 'true'
-        # AGENTS.md の検証にある --no-default-features（管理画面 = feature "ui" を含まないビルド）。
         run: cargo check --locked --no-default-features --bin scriptura
 
       - name: Build the executable
         if: env.PUBLISHED != 'true'
-        # 依存 crate の build script も動くため、この step には署名用 Secrets を渡さない。
-        # 梱包スクリプトの cargo build と同じ条件（既定の機能のみ。update-feed-test を含めない）でビルドする。
         run: |
           $ErrorActionPreference = 'Stop'
           $target = Join-Path $env:RUNNER_TEMP 'scriptura-target'
@@ -235,7 +183,6 @@ jobs:
           & ./scripts/velopack/pack-windows.ps1 -WorkDirectory $work -Sign -CargoTargetDirectory $env:CARGO_TARGET_FOR_PACK
 
       - name: Sign out of Sigilune
-        # ランナー上の Certum セッションを残さない。
         if: always()
         run: |
           if ($env:SIGILUNE_EXE -and (Test-Path -LiteralPath $env:SIGILUNE_EXE)) { & $env:SIGILUNE_EXE logout | Out-Null }
@@ -273,9 +220,7 @@ jobs:
     environment: r2-release
     timeout-minutes: 90
     env:
-      # 動作要件（macOS 11 以降）を満たすよう、リンクと最低 OS の版を固定する。
       MACOSX_DEPLOYMENT_TARGET: '11.0'
-      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -311,9 +256,6 @@ jobs:
           rustup default 1.101.0
 
       - name: Decide the mode (publish or dryrun) from the ref
-        # 入力値ではなく ref で決める。タグ v<Cargo.toml の版> は publish、dryrun/<任意> ブランチからの workflow_dispatch は dryrun、
-        # それ以外は失敗。publish は、タグの形（厳密な v<x.y.z>）・Cargo.toml の版との一致・軽量タグがこの commit を指すこと・
-        # 既定ブランチの祖先であることを無条件に確かめる（Secrets を使う step より前。checkout は depth=1 なので祖先は compare API で調べる）。
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -343,7 +285,6 @@ jobs:
           { printf 'MODE=%s\n' "$mode"; printf 'VERSION=%s\n' "$version"; } >> "$GITHUB_ENV"
 
       - name: Skip when this version is already published on the osx channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。dryrun は配信済みでも走らせる。
         run: |
           set -euo pipefail
           published=false
@@ -396,33 +337,7 @@ jobs:
 
       - name: Install the latest stable Velopack CLI into the work folder
         if: env.PUBLISHED != 'true'
-        run: |
-          set -euo pipefail
-          # dotnet が無いランナーでは、作業フォルダーへ入れる（ランナーの全体には入れない）。
-          if ! command -v dotnet >/dev/null; then
-            curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$CI_ROOT/tools/dotnet-install.sh"
-            bash "$CI_ROOT/tools/dotnet-install.sh" --channel 8.0 --install-dir "$CI_ROOT/tools/dotnet"
-            printf '%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_PATH"
-            printf 'DOTNET_ROOT=%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_ENV"
-            export PATH="$CI_ROOT/tools/dotnet:$PATH" DOTNET_ROOT="$CI_ROOT/tools/dotnet"
-          fi
-          dotnet --version
-          # tool-path で入れた vpk（apphost）は、DOTNET_ROOT が無いと既定の場所だけで runtime を探す。macOS のランナーの
-          # dotnet は既定の場所の外にあり、hostfxr を見つけられずに終了コード 131（0x80008083）で落ちたため、実体の場所を渡す。
-          if [[ -z "${DOTNET_ROOT:-}" ]]; then
-            DOTNET_ROOT="$(dirname "$(python3 -c 'import os, shutil; print(os.path.realpath(shutil.which("dotnet")))')")"
-            export DOTNET_ROOT
-            printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
-          fi
-          echo "DOTNET_ROOT=$DOTNET_ROOT"
-          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
-          vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
-          echo "vpk latest stable: $vpk_version"
-          dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
-          printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
-          # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
-          help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-          grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
+        run: bash scripts/velopack/install-vpk.sh
 
       - name: Check PowerShell, the R2 transfer code, and Gatekeeper
         if: env.PUBLISHED != 'true'
@@ -446,20 +361,12 @@ jobs:
 
       - name: Test
         if: env.PUBLISHED != 'true'
-        # 依存 crate の build script・テストが動くため、この step には署名用・R2 用の Secrets を渡さない。
         run: |
           set -euo pipefail
           # テストが利用者の設定・状態へ書かないよう、保存場所を作業フォルダーへ隔離する。
           export SCRIPTURA_HOME="$CI_ROOT/validation/scriptura-home"
           export NO_PROXY=127.0.0.1,localhost,::1
-          # cargo-nextest（テストごとに別プロセスで並列実行する。.config/nextest.toml）は、公式リリースの固定版バイナリを
-          # SHA-256 と照合してから展開する（ソースビルドは数分かかる）。版を上げるときは版と SHA-256 を同時に変える。
-          nextest_version=0.9.154
-          nextest_sha256=0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8 # universal-apple-darwin.tar.gz
-          mkdir -p "$CI_ROOT/tools/nextest"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-universal-apple-darwin.tar.gz" -o "$CI_ROOT/tools/nextest.tar.gz"
-          printf '%s  %s\n' "$nextest_sha256" "$CI_ROOT/tools/nextest.tar.gz" | shasum -a 256 -c -
-          tar -xzf "$CI_ROOT/tools/nextest.tar.gz" -C "$CI_ROOT/tools/nextest"
+          bash scripts/velopack/install-nextest.sh "$CI_ROOT/tools"
           export PATH="$CI_ROOT/tools/nextest:$PATH"
           cargo nextest --version
           cargo nextest run --locked --features test-support
@@ -470,13 +377,11 @@ jobs:
 
       - name: Build the executable
         if: env.PUBLISHED != 'true'
-        # 署名用 Secrets を渡さない。梱包スクリプトの cargo build と同じコマンド・同じ target なので、梱包では再コンパイルされない。
         run: |
           set -euo pipefail
           cargo build --locked --release --target aarch64-apple-darwin --target-dir "$RUNNER_TEMP/scriptura-target" --bin scriptura
 
       - name: Prepare the signing keychain
-        # Apple の Secrets はこの step にだけ渡す。証明書と公証の鍵は一時キーチェーンへ入れ、ファイルはすぐ消す。
         if: env.PUBLISHED != 'true'
         env:
           APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64 }}
@@ -520,7 +425,6 @@ jobs:
           echo 'The signing keychain is ready.'
 
       - name: Pack, sign, and notarize the installer
-        # Secrets の値は渡さない（identity 名・プロファイル名・キーチェーンのパスだけ）。dryrun はテスト用の packId・版で作る。
         if: env.PUBLISHED != 'true'
         env:
           SCRIPTURA_MAC_SIGN_APP_IDENTITY: ${{ vars.MACOS_SIGN_APP_IDENTITY }}
@@ -569,7 +473,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # glibc の下限が黙って上がらないよう、ubuntu-latest ではなく ubuntu-24.04（glibc 2.39）に固定する。
           - os: ubuntu-24.04
             channel: linux-x64
             machine: x86_64
@@ -583,7 +486,6 @@ jobs:
       run:
         shell: bash
     env:
-      # vpk を、ランナーにある新しい .NET でも動かす（ランナーに合う版が無い場合に備える）。
       DOTNET_ROLL_FORWARD: Major
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
@@ -612,9 +514,6 @@ jobs:
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
 
       - name: Decide the mode (publish or dryrun) from the ref
-        # 入力値ではなく ref で決める。タグ v<Cargo.toml の版> は publish、dryrun/<任意> ブランチからの workflow_dispatch は dryrun、
-        # それ以外は失敗。publish は、タグの形（厳密な v<x.y.z>）・Cargo.toml の版との一致・軽量タグがこの commit を指すこと・
-        # 既定ブランチの祖先であることを無条件に確かめる（Secrets を使う step より前。checkout は depth=1 なので祖先は compare API で調べる）。
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -646,7 +545,6 @@ jobs:
           { printf 'MODE=%s\n' "$mode"; printf 'VERSION=%s\n' "$version"; } >> "$GITHUB_ENV"
 
       - name: Skip when this version is already published on the channel
-        # 公開 URL のフィードを Secrets なしで取得する（404 は未配信）。dryrun は配信済みでも走らせる。
         run: |
           set -euo pipefail
           published=false
@@ -703,32 +601,7 @@ jobs:
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
-          # dotnet が無いランナーでは、作業フォルダーへ入れる（ランナーの全体には入れない）。
-          if ! command -v dotnet >/dev/null; then
-            curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$CI_ROOT/tools/dotnet-install.sh"
-            bash "$CI_ROOT/tools/dotnet-install.sh" --channel 8.0 --install-dir "$CI_ROOT/tools/dotnet"
-            printf '%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_PATH"
-            # --tool-path で入れた vpk が、この dotnet を見つけられるようにする。
-            printf 'DOTNET_ROOT=%s\n' "$CI_ROOT/tools/dotnet" >> "$GITHUB_ENV"
-            export PATH="$CI_ROOT/tools/dotnet:$PATH" DOTNET_ROOT="$CI_ROOT/tools/dotnet"
-          fi
-          dotnet --version
-          # tool-path で入れた vpk（apphost）は、DOTNET_ROOT が無いと既定の場所だけで runtime を探す。macOS のランナーの
-          # dotnet は既定の場所の外にあり、hostfxr を見つけられずに終了コード 131（0x80008083）で落ちたため、実体の場所を渡す。
-          if [[ -z "${DOTNET_ROOT:-}" ]]; then
-            DOTNET_ROOT="$(dirname "$(python3 -c 'import os, shutil; print(os.path.realpath(shutil.which("dotnet")))')")"
-            export DOTNET_ROOT
-            printf 'DOTNET_ROOT=%s\n' "$DOTNET_ROOT" >> "$GITHUB_ENV"
-          fi
-          echo "DOTNET_ROOT=$DOTNET_ROOT"
-          # vpk は NuGet の最新安定版（プレリリース除く）を解決して入れる。velopack crate との版の一致は pack スクリプトが照合する。
-          vpk_version="$(curl -fsSL https://api.nuget.org/v3-flatcontainer/vpk/index.json | python3 -c 'import json, sys; print([v for v in json.load(sys.stdin)["versions"] if "-" not in v][-1])')"
-          echo "vpk latest stable: $vpk_version"
-          dotnet tool install vpk --version "$vpk_version" --tool-path "$CI_ROOT/tools/vpk"
-          printf '%s\n' "$CI_ROOT/tools/vpk" >> "$GITHUB_PATH"
-          # 出力を変数に取ってから照合する（パイプで grep -q が先に終わると、pipefail で誤って失敗になるため）。
-          help="$("$CI_ROOT/tools/vpk/vpk" --skip-updates --help 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g')"
-          grep -qF "Velopack CLI $vpk_version" <<<"$help" || { printf '%s\n' "$help"; exit 1; }
+          bash scripts/velopack/install-vpk.sh
           # vpk は Linux 上では外部の mksquashfs で squashfs を作る。
           if ! command -v mksquashfs >/dev/null; then
             sudo apt-get update -qq
@@ -748,7 +621,6 @@ jobs:
       - name: Test on Linux
         if: env.PUBLISHED != 'true'
         env:
-          # デバッグ情報を作らず、増分ビルドの中間物も残さない（ディスク不足の回避。テストの判定には不要）。
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
@@ -757,18 +629,7 @@ jobs:
           export SCRIPTURA_HOME="$CI_ROOT/validation/scriptura-home"
           export NO_PROXY=127.0.0.1,localhost,::1
           df -h / "$CI_ROOT" || true
-          # cargo-nextest（テストごとに別プロセスで並列実行する。.config/nextest.toml）は、公式リリースの固定版バイナリを
-          # SHA-256 と照合してから展開する（ソースビルドは数分かかる）。版を上げるときは版と SHA-256 を同時に変える。
-          nextest_version=0.9.154
-          case "$(uname -m)" in
-            x86_64) nextest_asset=x86_64-unknown-linux-gnu; nextest_sha256=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
-            aarch64) nextest_asset=aarch64-unknown-linux-gnu; nextest_sha256=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
-            *) echo "Unsupported CPU for cargo-nextest: $(uname -m)" >&2; exit 1 ;;
-          esac
-          mkdir -p "$CI_ROOT/tools/nextest"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-$nextest_asset.tar.gz" -o "$CI_ROOT/tools/nextest.tar.gz"
-          printf '%s  %s\n' "$nextest_sha256" "$CI_ROOT/tools/nextest.tar.gz" | sha256sum -c -
-          tar -xzf "$CI_ROOT/tools/nextest.tar.gz" -C "$CI_ROOT/tools/nextest"
+          bash scripts/velopack/install-nextest.sh "$CI_ROOT/tools"
           export PATH="$CI_ROOT/tools/nextest:$PATH"
           cargo nextest --version
           cargo nextest run --locked --features test-support
@@ -779,7 +640,6 @@ jobs:
           df -h / "$CI_ROOT" || true
 
       - name: Pack the installer
-        # テストの target を消してから、本番の構成（既定の機能のみ。pack-linux.sh が自分でビルドする）で梱包する。
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail
@@ -791,7 +651,6 @@ jobs:
           df -h / "$CI_ROOT" || true
 
       - name: Check the glibc requirement of the packed executable
-        # 動作要件（glibc 2.39 以降）を超える記号を使っていれば失敗させる。
         if: env.PUBLISHED != 'true'
         run: |
           set -euo pipefail

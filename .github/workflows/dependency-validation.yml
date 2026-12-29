@@ -1,8 +1,5 @@
 name: Dependency validation
 
-# Dependabot の PR（Cargo の依存更新）をビルド・テストで検証する。dependabot-auto-merge.yml が、この workflow の成功を
-# マージの必須条件にする。テストは Linux、cfg(windows) の依存とコードのコンパイル確認は Windows の GitHub 提供
-# ランナーで動かし、Secrets・Environment は使わない。
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -24,7 +21,6 @@ jobs:
       run:
         shell: bash
     env:
-      # テストの判定にデバッグ情報と増分ビルドの中間物は不要（ディスクの節約）。
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -42,13 +38,8 @@ jobs:
           # テストが利用者の設定・状態へ書かないよう、保存場所を作業フォルダーへ隔離する。
           export SCRIPTURA_HOME="$RUNNER_TEMP/scriptura-home"
           export NO_PROXY=127.0.0.1,localhost,::1
-          # cargo-nextest は公式リリースの固定版バイナリを SHA-256 と照合してから展開する。版を上げるときは版と SHA-256 を同時に変える。
-          nextest_version=0.9.154
-          nextest_sha256=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
-          mkdir -p "$RUNNER_TEMP/nextest"
-          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/nextest.tar.gz"
-          printf '%s  %s\n' "$nextest_sha256" "$RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+          # 固定版を SHA-256 と照合してから展開する。
+          bash scripts/velopack/install-nextest.sh "$RUNNER_TEMP"
           export PATH="$RUNNER_TEMP/nextest:$PATH"
           cargo nextest --version
           cargo nextest run --locked --features test-support
@@ -63,7 +54,6 @@ jobs:
 
   windows:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
-    # windows-sys などの cfg(windows) の依存は Linux ではコンパイルされないため、マージの前にここで確かめる。
     runs-on: windows-latest
     timeout-minutes: 60
     env:
