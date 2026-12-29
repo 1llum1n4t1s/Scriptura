@@ -108,7 +108,7 @@ claude_path = ""                                # 空なら PATH から探す（
 
 保守する文書は「種類」で管理します。
 
-管理画面では、同じ設定を「設定」の「文書」タブで編集できます（既定の対象の文書 `defaults.documents` もここで決めます）。種類の一覧の表では、上限（`max_chars` / `max_bytes`）・タイミング（`timing.when`）・分割（`allow_split`・`split_hint_percent`）をその場でまとめて変えられ、そのほかの項目も、各行の「詳細設定」を開けば一覧からまとめて保存できます（種類名のリンクは `?tab=kinds&open=<id>` で、その行の詳細設定を開きます。テンプレートの中身の編集と、カスタム種類の削除も詳細設定にあり、新しい種類は表の末尾の行から追加します）。
+管理画面では、同じ設定を「設定」の「文書」タブで編集できます（既定の対象の文書 `defaults.documents` もここで決めます）。種類の一覧の表では、上限（`max_chars` / `max_bytes`）・タイミング（`timing.when`）・分割（`allow_split`・`split_hint_percent`）をその場でまとめて変えられ、そのほかの項目も、各行の「詳細設定」を開けば一覧からまとめて保存できます（リポジトリの画面の種類名のリンクは `?tab=kinds&open=<id>` で、その行の詳細設定を開きます。テンプレートの中身の編集と、カスタム種類の削除も詳細設定にあり、新しい種類は表の末尾の行から追加します）。
 
 | 種類 | 対象 | 既定 |
 | --- | --- | --- |
@@ -254,7 +254,7 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 管理画面を起動する（前述。`--tray` で常駐）/ Setup 版のログオン時の常駐を切り替える。`--json` は使えない。 |
 | `connect claude-code [--apply] [--executable <絶対パス>]` / `--remove [--apply]` | settings.json の hook を登録（Scriptura の古い hook は hook 単位で置換）/ Scriptura の hook だけ解除する。`--apply` を付けるまでプレビュー。 |
 | `update [--check] [--auto on\|off]` | Setup 版の自動更新の状態を表示する / 今すぐ確認・取得する（適用はしない）/ 自動更新を切り替える。 |
-| `update-apply` | 取得済みの更新を、Scriptura の他のプロセスが動いていないときだけ署名者を確かめて適用する（ログオン時に自動で起動。結果は JSON 1 行で `status` は `unmanaged` / `disabled` / `nothingPending` / `busy` / `untrusted`（終了コード 2）/ `applied`）。 |
+| `update-apply` | 取得済みの更新を、Scriptura の他のプロセスが動いていないときだけ署名者を確かめて適用する（ログオン時に自動で起動。結果は JSON 1 行で `status` は `unmanaged` / `disabled` / `nothingPending` / `busy` / `untrusted`（終了コード 2）/ `applied` / `error`（終了コード 1））。 |
 | `uninstall-setup [--apply]` | Setup 版の登録（自分を指す hook とログオン時の適用）を外す。`--apply` を付けるまでプレビュー。 |
 | `install` / `hook` | 導入先へ置く（上級者向けの従来経路。記録は状態フォルダーの `install.json`）/ hook として動く（通常は直接呼ばない）。 |
 
@@ -296,7 +296,7 @@ CLI・hook・インストーラー案内の出力は 9 言語（ja・en・zh-CN�
 
 ## 未対応・未検証
 
-- 実機では何も検証していません（Windows で開発・検証しています）。GitHub 提供のランナー上の CI で、Linux（x64 / arm64）は Setup 版の隔離 E2E、macOS はビルド・テスト・署名・公証を確かめる構成にしています。macOS での更新の適用は未検証です。macOS Intel は対象外です。Setup 版の macOS・Linux 向けのコード（LaunchAgent・XDG autostart・プロセス検出・署名と置き場の検査）は Remnifold の実装を移植したもので、Windows 上ではコンパイルも確かめていません（CI でだけ確かめます）。
+- macOS・Linux の実機では、下記の一部しか検証していません（Windows で開発・検証しています）。GitHub 提供のランナー上の CI で、Linux（x64 / arm64）は Setup 版の隔離 E2E、macOS はビルド・テスト・署名・公証を確かめる構成にしています。macOS での更新の適用は未検証です。macOS Intel は対象外です。Setup 版の macOS・Linux 向けのコード（LaunchAgent・XDG autostart・プロセス検出・署名と置き場の検査）は Remnifold の実装を移植したもので、Windows 上ではコンパイルも確かめていません（CI でだけ確かめます）。
 - Windows のログオン時の Run 値は `SCRIPTURA_HOME` を引き継ぎません（macOS の LaunchAgent と Linux の autostart は引き継ぎます）。
 - worker 実行中に中断した保守は、worker の終了を確かめてから再開します（Windows は PowerShell 7、無ければ Windows PowerShell 5.1。非 Windows は `ps`）。確かめられないとき（`ps` が無い・失敗など）だけ見送ります。非 Windows の経路は実機では未確認です。
 - branch + PR での公開は後続です。カスタム種類は固定パスのみ（glob・サブディレクトリの走査は後続）で、種類ごとのモデル・effort の上書き、監視フォルダーごとの種類設定、テンプレートの強制適用、CLI からの設定編集（`set`）も後続です。
@@ -321,4 +321,4 @@ Setup 版（Velopack）の検証は、本物の導入・`~/.claude/settings.json
 - 終わったらテスト用の Run 値（`<テスト用 packId> Update`）・アンインストール情報・導入先を外す。
 - レジストリの単体テストは実際の Run キーではなく、ファイルに閉じた専用のハイブ（`RegLoadAppKeyW`）を使います。
 
-テストはローカルの隔離 Git リポジトリとネイティブスタブを使い、実際の Claude CLI や外部リポジトリを呼びません。各テストは作業フォルダーを `validation` フォルダー（または `SCRIPTURA_TEST_BASE` で指定した場所）の下に作り、テストの終わりに（失敗しても）消します。失敗の調査用に残すときは、環境変数 `SCRIPTURA_KEEP_TEST_DIRS` に何か値を設定してください（削除も掃除も行いません）。実行のたびに、取り残しのフォルダー（中断した実行のものや、`SCRIPTURA_KEEP_TEST_DIRS` で残したもので 1 時間を過ぎ、次に付けずに流した場合）も掃除します。掃除するのは、テストが置く印のファイル `.scriptura-scratch` があり、名前がテストの使う名前（例: `maintenance-`）で始まり、実体のディレクトリ（リンク・ジャンクションでない）で、更新から 1 時間より古いものだけです。1 時間より新しいもの（並行する別の実行のもの）と、印の無いフォルダーは消しません。`ops` テストの作業フォルダーは、既定では `validation` ではなく cargo の `target/tmp` に作り、同じ規則に従います。`compat-golden` は固定名で使い回すので増えません。`hook-test-stub` は `test-support` feature 専用で、配置しません。
+テストはローカルの隔離 Git リポジトリとネイティブスタブを使い、実際の Claude CLI や外部リポジトリを呼びません。例外として、claude が見つかるときだけ、隔離した設定フォルダーで `claude plugin validate` を実行します（`tests/plugin_layout.rs`）。各テストは作業フォルダーを `validation` フォルダー（または `SCRIPTURA_TEST_BASE` で指定した場所）の下に作り、テストの終わりに（失敗しても）消します。失敗の調査用に残すときは、環境変数 `SCRIPTURA_KEEP_TEST_DIRS` に何か値を設定してください（削除も掃除も行いません）。実行のたびに、取り残しのフォルダー（中断した実行のものや、`SCRIPTURA_KEEP_TEST_DIRS` で残したもので 1 時間を過ぎ、次に付けずに流した場合）も掃除します。掃除するのは、テストが置く印のファイル `.scriptura-scratch` があり、名前がテストの使う名前（例: `maintenance-`）で始まり、実体のディレクトリ（リンク・ジャンクションでない）で、更新から 1 時間より古いものだけです。1 時間より新しいもの（並行する別の実行のもの）と、印の無いフォルダーは消しません。`ops` テストの作業フォルダーは、既定では `validation` ではなく cargo の `target/tmp` に作り、同じ規則に従います。`compat-golden` は固定名で使い回すので増えません。`hook-test-stub` は `test-support` feature 専用で、配置しません。

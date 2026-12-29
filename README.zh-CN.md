@@ -108,7 +108,7 @@ claude_path = ""                                # 留空表示在 PATH 中查找
 
 要维护的文档按“种类”管理。
 
-在管理界面中，同样的设置可以在“设置”的“文档”标签页中编辑（默认的对象文档 `defaults.documents` 也在这里设置）。在种类表中可一并更改上限（`max_chars` / `max_bytes`）、时机（`timing.when`）和拆分（`allow_split`、`split_hint_percent`）；其他项目也可展开每行的“详细设置”，在列表中一并保存（从种类名称打开的页面同样可以更改这些项目，模板内容的编辑只在该页面）。
+在管理界面中，同样的设置可以在“设置”的“文档”标签页中编辑（默认的对象文档 `defaults.documents` 也在这里设置）。在种类表中可一并更改上限（`max_chars` / `max_bytes`）、时机（`timing.when`）和拆分（`allow_split`、`split_hint_percent`）；其他项目也可展开每行的“详细设置”，在列表中一并保存（仓库页面上的种类名称链接指向 `?tab=kinds&open=<id>`，会打开该行的详细设置。模板内容的编辑和自定义种类的删除也在详细设置中，新种类从表格最后一行添加）。
 
 | 种类 | 对象 | 默认 |
 | --- | --- | --- |
@@ -129,17 +129,17 @@ claude_path = ""                                # 留空表示在 PATH 中查找
 | `guidance` | 该文档的用途（自定义种类必填，最长 1000 个字符）。内置种类不可写。 |
 | `create_if_missing` | 对象不存在时是否允许创建（内置种类为 true，自定义种类为 false）。为 false 时，对象在不存在期间既不会出现在允许路径中，也不会出现在提示词中。 |
 | `template` | `"builtin"` / `"none"` / `"templates/<name>.md"`。见下文。 |
-| `max_chars` / `max_bytes` | 对文档的限制（字符数和字节数）。两者都指定时两者都生效。没有该键即不设上限，AGENTS 也一样。新建的 `config.toml` 会在 `[kinds.agents]` 和 `[kinds.design]` 中写入 `max_chars = 3000`，管理界面中新建的自定义类型初始值也是 3000（已有配置保持其写明的值）。 上限只能按类型设置（`[defaults]` 中的 `max_chars` / `max_bytes` 已废止，残留时不使用，并在下次保存时删除）。管理界面的类型编辑页中，除 CHANGELOG 外的类型有最大字符数和最大字节数输入框，留空保存会删除该键，即不设上限。 |
+| `max_chars` / `max_bytes` | 对文档的限制（字符数和字节数）。两者都指定时两者都生效。没有该键即不设上限，AGENTS 也一样。新建的 `config.toml` 会在 `[kinds.agents]` 和 `[kinds.design]` 中写入 `max_chars = 3000`，管理界面中新建的自定义类型初始值也是 3000（已有配置保持其写明的值）。 上限只能按类型设置（`[defaults]` 中的 `max_chars` / `max_bytes` 已废止，残留时不使用，并在下次保存时删除）。管理界面的种类表中，除 CHANGELOG 外的类型有最大字符数和最大字节数输入框，留空保存会删除该键，即不设上限。 |
 | `allow_split` | 是否允许把父文档中的细节移入拆分目录。默认仅 `readme` 为关，`agents`、`design` 和自定义类型为开；不能用于 `changelog`。写了此键的设置无法被 1.0.21 及更早版本读取。 |
 | `split_dir` | 可将超出上限的细节移入的目录（默认 `docs/<id>`；仅对 `allow_split` 为开且设置了 `max_chars` / `max_bytes` 的类型有效；不能用于 `changelog`）。每个文件一个主题，最多 20 个。 |
-| `split_hint_percent` | 对超过上限（`max_chars` / `max_bytes` 之一）的这一比例、但仍未达到上限的文档，在达到上限之前就建议拆分（不属于违规）。取值为 50、60、70、80、90 和 0（不建议）；没有该键时为 80，其他值视为设置错误。与没有上限的类型、`allow_split` 为关的类型以及 `changelog` 无关。管理界面的类型编辑页（CHANGELOG 除外）有下拉菜单。写了此键的设置无法被 1.0.22 及更早版本读取。 对启用拆分的类型，它也是把拆分文件内容并回父文档的依据：父文档比该比例低 30 个百分点以上时（0 按 80 计），可以把拆分文件的内容并回文档。 |
+| `split_hint_percent` | 对超过上限（`max_chars` / `max_bytes` 之一）的这一比例、但仍未达到上限的文档，在达到上限之前就建议拆分（不属于违规）。取值为 50、60、70、80、90 和 0（不建议）；没有该键时为 80，其他值视为设置错误。与没有上限的类型、`allow_split` 为关的类型以及 `changelog` 无关。管理界面的种类表（CHANGELOG 除外）有下拉菜单。写了此键的设置无法被 1.0.22 及更早版本读取。 对启用拆分的类型，它也是把拆分文件内容并回父文档的依据：父文档比该比例低 30 个百分点以上时（0 按 80 计），可以把拆分文件的内容并回文档。 |
 | `instructions` | 追加的编辑指示（最长 2000 个字符）。与 `[defaults] instructions`（所有种类共用）分为两级，仅放入提示词末尾的“来自用户设置”部分。它们不能改变对象路径、安全规则，以及 commit 和 push 的处理方式。 |
-| `language` | 文档的语言（`ja` / `en-US` 等）。省略时沿用现有文档的语言。这是生成文档的语言，与界面和输出的语言无关（worker 的提示词为英文，但 `language` 的行为不变）。 设置 `[defaults]` 中的 `language`（“常规”界面的下拉框）后，所有文档使用同一种语言，并优先于此处按类型设置的值；按类型的值可在各类型的页面和类型列表的“详细设置”中选择。 |
+| `language` | 文档的语言（`ja` / `en-US` 等）。省略时沿用现有文档的语言。这是生成文档的语言，与界面和输出的语言无关（worker 的提示词为英文，但 `language` 的行为不变）。 设置 `[defaults]` 中的 `language`（“文档”界面中“所有文档共用的设置”的下拉框）后，所有文档使用同一种语言，并优先于此处按类型设置的值；按类型的值可在类型列表的“详细设置”中选择。 |
 | `required_headings` | 维护之后要检查是否存在的标题（最多 20 个）。 |
 | `timing` | 运行时机。见下文。 |
 | `changelog` | CHANGELOG 的设置（仅限 `changelog` 种类）。见下文。 |
 
-对于 `allow_split` 为关的类型，如果已经存在拆分文件（所设的 `split_dir`，否则为 `docs/<id>` 正下方已跟踪的 `*.md`），下次维护会把它们合并回父文档并删除拆分文件。AGENTS 即使合并后很大也会合并。README 默认不再拆分；已拆分到 `docs/readme` 的 README 会在下次维护时合并。要继续拆分，请在 `[kinds.readme]` 中写 `allow_split = true`。管理界面的类型编辑页有“允许拆分”复选框，`docs list --json` / `docs show --json` 会输出 `allowSplit`。 对启用拆分且有上限（`max_chars` / `max_bytes`）的类型，如果父文档还有余量（比 `split_hint_percent` 低 30 个百分点以上；0 按 80 计），会提示 worker 把拆分文件的内容并回父文档（并回后以低 10 个百分点为限）。被清空的拆分文件会在下一次 commit 中删除。若不改变父文档就清空或删除拆分文件，该次维护的输出会被丢弃。
+对于 `allow_split` 为关的类型，如果已经存在拆分文件（所设的 `split_dir`，否则为 `docs/<id>` 正下方已跟踪的 `*.md`），下次维护会把它们合并回父文档并删除拆分文件。AGENTS 即使合并后很大也会合并。README 默认不再拆分；已拆分到 `docs/readme` 的 README 会在下次维护时合并。要继续拆分，请在 `[kinds.readme]` 中写 `allow_split = true`。管理界面的种类表中有“允许拆分”复选框，`docs list --json` / `docs show --json` 会输出 `allowSplit`。 对启用拆分且有上限（`max_chars` / `max_bytes`）的类型，如果父文档还有余量（比 `split_hint_percent` 低 30 个百分点以上；0 按 80 计），会提示 worker 把拆分文件的内容并回父文档（并回后以低 10 个百分点为限）。被清空的拆分文件会在下一次 commit 中删除。若不改变父文档就清空或删除拆分文件，该次维护的输出会被丢弃。
 
 **模板**只能指定设置文件夹下的 `templates/<name>.md`（不允许使用仓库内的文件和任意绝对路径；对于 CHANGELOG，`builtin` 是内置的 Keep a Changelog 模板）。运行时会检查该文件：必须是普通文件（不是链接）、不超过 16 KiB、为 UTF-8、不含换行和制表符以外的控制字符、不含 `<<<`，并且位于仓库之外；只要有一项检查不通过，就不会启动 worker，也不会推进已处理位置，并跳过本次运行（修复文件后，下次会进行处理）。模板在新建文档时用作结构；对于已有文档，以现有结构为准。
 
@@ -254,7 +254,7 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 | `ui [--port <n>] [--no-open] [--tray]` / `ui --autostart on\|off` | 启动管理界面（见上文；`--tray` 使其常驻）/ 切换 Setup 版的登录时常驻设置。不能使用 `--json`。 |
 | `connect claude-code [--apply] [--executable <absolute path>]` / `--remove [--apply]` | 注册 settings.json 的 hook（逐个 hook 地替换Scriptura 的旧 hook）/ 只移除 Scriptura 的 hook。在传入 `--apply` 之前仅为预览。 |
 | `update [--check] [--auto on\|off]` | 显示 Setup 版的自动更新状态 / 立即检查并下载（不应用）/ 切换自动更新。 |
-| `update-apply` | 仅在没有其他 Scriptura 进程运行时，校验签名者后应用已下载的更新（登录时自动启动。结果是一行 JSON，其 `status` 为 `unmanaged` / `disabled` / `nothingPending` / `busy` / `untrusted`（退出码 2）/ `applied`）。 |
+| `update-apply` | 仅在没有其他 Scriptura 进程运行时，校验签名者后应用已下载的更新（登录时自动启动。结果是一行 JSON，其 `status` 为 `unmanaged` / `disabled` / `nothingPending` / `busy` / `untrusted`（退出码 2）/ `applied` / `error`（退出码 1））。 |
 | `uninstall-setup [--apply]` | 移除 Setup 版的注册（指向自身的 hook 和登录时的应用）。在传入 `--apply` 之前仅为预览。 |
 | `install` / `hook` | 放置到安装位置（传统的高级方式；记录在状态文件夹的 `install.json` 中）/ 作为 hook 运行（通常不会直接调用）。 |
 
@@ -296,7 +296,7 @@ CLI、hook 和安装程序的提示输出支持 9 种语言（ja、en、zh-CN、
 
 ## 不支持 / 未验证
 
-- 尚未在真机上验证任何内容（开发和验证都在 Windows 上进行）。已配置在 GitHub 提供的运行器上用 CI 检查：Linux（x64 / arm64）运行 Setup 版的隔离 E2E，macOS 进行构建、测试、签名和公证；macOS 上应用更新尚未验证。macOS Intel 不在范围内。Setup 版面向 macOS 和 Linux 的代码（LaunchAgent、XDG 自动启动、进程检测，以及签名和位置检查）移植自 Remnifold 的实现，甚至尚未确认能否在 Windows 上编译（仅在 CI 中确认）。
+- 在 macOS 和 Linux 的真机上，仅验证了下述内容的一部分（开发和验证都在 Windows 上进行）。已配置在 GitHub 提供的运行器上用 CI 检查：Linux（x64 / arm64）运行 Setup 版的隔离 E2E，macOS 进行构建、测试、签名和公证；macOS 上应用更新尚未验证。macOS Intel 不在范围内。Setup 版面向 macOS 和 Linux 的代码（LaunchAgent、XDG 自动启动、进程检测，以及签名和位置检查）移植自 Remnifold 的实现，甚至尚未确认能否在 Windows 上编译（仅在 CI 中确认）。
 - 在 Windows 上，登录时的 Run 值不会继承 `SCRIPTURA_HOME`（macOS 的 LaunchAgent 和 Linux 的自动启动项会继承）。
 - 在 worker 运行期间被中断的维护，会在确认 worker 已结束后才恢复（Windows 用 PowerShell 7，没有则用 Windows PowerShell 5.1；其他平台用 `ps`）。只有无法确认时（例如没有 `ps` 或执行失败）才会跳过。非 Windows 的路径尚未在真机上验证。
 - 通过分支 + PR 发布计划在之后实现。自定义种类仅限固定路径（glob 和子目录扫描将在之后实现），按种类覆盖 model 和 effort、按监视文件夹的种类设置、强制应用模板，以及从 CLI 编辑设置（`set`），也计划在之后实现。
@@ -321,4 +321,4 @@ Setup 版（Velopack）的验证按如下方式隔离，以确保绝不会触及
 - 结束后，移除测试用的 Run 值（`<test packId> Update`）、卸载信息和安装位置。
 - 注册表的单元测试使用限定在文件中的专用 hive（`RegLoadAppKeyW`），而不是真实的 Run 键。
 
-测试使用本地隔离的 Git 仓库和原生桩，不会调用真实的 Claude CLI 或任何外部仓库。每个测试都会在 `validation` 文件夹（或 `SCRIPTURA_TEST_BASE` 指定的位置）下创建自己的工作文件夹，并在测试结束时（即使失败）将其删除。若要为排查失败而保留这些文件夹，请将环境变量 `SCRIPTURA_KEEP_TEST_DIRS` 设为任意值（此时不会删除，也不会清理）。每次运行还会清理遗留的文件夹（例如中断的运行留下的，或用 `SCRIPTURA_KEEP_TEST_DIRS` 保留的、已超过 1 小时且下一次运行未设置该变量的）。只有同时满足以下条件的文件夹才会被清理：含有测试放置的标记文件 `.scriptura-scratch`，名称以测试使用的名称（例如 `maintenance-`）开头，是真实目录（不是链接或联接点），且最后修改时间超过 1 小时。不足 1 小时的（可能属于并行的另一次运行）以及没有标记的文件夹不会被删除。`ops` 测试的工作文件夹默认创建在 cargo 的 `target/tmp` 而不是 `validation` 下，并遵循相同规则。`compat-golden` 使用固定名称并重复使用，因此不会增加。`hook-test-stub` 仅限 `test-support` feature 使用，不会被部署。
+测试使用本地隔离的 Git 仓库和原生桩，不会调用真实的 Claude CLI 或任何外部仓库。例外：仅当找到 claude 时，会使用隔离的配置文件夹运行 `claude plugin validate`（`tests/plugin_layout.rs`）。每个测试都会在 `validation` 文件夹（或 `SCRIPTURA_TEST_BASE` 指定的位置）下创建自己的工作文件夹，并在测试结束时（即使失败）将其删除。若要为排查失败而保留这些文件夹，请将环境变量 `SCRIPTURA_KEEP_TEST_DIRS` 设为任意值（此时不会删除，也不会清理）。每次运行还会清理遗留的文件夹（例如中断的运行留下的，或用 `SCRIPTURA_KEEP_TEST_DIRS` 保留的、已超过 1 小时且下一次运行未设置该变量的）。只有同时满足以下条件的文件夹才会被清理：含有测试放置的标记文件 `.scriptura-scratch`，名称以测试使用的名称（例如 `maintenance-`）开头，是真实目录（不是链接或联接点），且最后修改时间超过 1 小时。不足 1 小时的（可能属于并行的另一次运行）以及没有标记的文件夹不会被删除。`ops` 测试的工作文件夹默认创建在 cargo 的 `target/tmp` 而不是 `validation` 下，并遵循相同规则。`compat-golden` 使用固定名称并重复使用，因此不会增加。`hook-test-stub` 仅限 `test-support` feature 使用，不会被部署。
