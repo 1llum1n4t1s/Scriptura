@@ -49,7 +49,6 @@ pub fn isolate_git_config(dir: &Path) {
 fn repo_template() -> &'static Path {
     static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     TEMPLATE.get_or_init(|| {
-        // `NEXTEST_RUN_ID` が無い（`cargo test`）ときは、プロセスごと（PID の再利用に備えて時刻も足す）。
         let run = std::env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| {
             let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
             format!("{}-{now}", std::process::id())
@@ -66,19 +65,16 @@ fn repo_template() -> &'static Path {
         std::fs::create_dir_all(&building).expect("ひな形のフォルダーを作れません");
         std::fs::write(building.join(MARKER), "").expect("印を書けません");
         build_template(&building);
-        // 書いた直後はウイルス対策の検査で rename に失敗することがある。
         for _ in 0..20 {
             if std::fs::rename(&building, &done).is_ok() {
                 return done;
             }
             if done.is_dir() {
-                // 先に作り終えた側を使う。
                 let _ = std::fs::remove_dir_all(&building);
                 return done;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        // rename できなくても、自分のひな形は作り終えている。
         building
     })
 }
@@ -130,7 +126,6 @@ pub fn clone_fixture_repo(root: &Path, remote: &Path) {
         root,
         &["remote", "set-url", "origin", remote.to_str().unwrap()],
     );
-    // コピーで変わったファイルの stat 情報を index に取り込む（`git init` で作った場合と判定をそろえる）。
     git(root, &["update-index", "-q", "--refresh"]);
 }
 
@@ -179,7 +174,6 @@ fn is_real_dir(entry: &std::fs::DirEntry) -> bool {
     #[cfg(windows)]
     let reparse = {
         use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT（ジャンクションも含む）
         entry
             .metadata()
             .map_or(true, |m| m.file_attributes() & 0x400 != 0)
@@ -235,7 +229,6 @@ impl Drop for Scratch {
         if keep_requested() {
             return;
         }
-        // 起動したプロセスの終了やウイルス対策の検査で、消せるまで少しかかることがある
         for _ in 0..10 {
             if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
                 return;

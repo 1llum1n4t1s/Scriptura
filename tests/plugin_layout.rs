@@ -49,11 +49,8 @@ fn fm_value<'a>(fm: &'a [String], key: &str) -> Option<&'a str> {
 #[test]
 fn hooks_json_uses_async_exec_form() {
     let v = read_json(&plugin_dir().join("hooks/hooks.json"));
-    // 毎ターン発火する Stop は使わない（git push 直後の PostToolUse とセッション開始時の SessionStart だけ）。
     assert!(v["hooks"].get("Stop").is_none());
     let mut all: Vec<&Value> = Vec::new();
-    // PostToolUse・PostToolUseFailure（push のあとに後段が失敗したコマンド）: ツールごとの項目に、`if` を持つ hook を 1 つ。
-    // 条件は settings.json へ登録するものと同じ。
     for event in ["PostToolUse", "PostToolUseFailure"] {
         let post = v["hooks"][event].as_array().unwrap();
         assert_eq!(post.len(), scriptura::connect::PUSH_RULES.len(), "{event}");
@@ -84,7 +81,6 @@ fn hooks_json_uses_async_exec_form() {
             Some(scriptura::maintenance::HOOK_TIMEOUT_SECS)
         );
     }
-    // フックが参照するランチャーが実在する。
     assert!(plugin_dir().join("bin/scriptura").is_file());
 }
 
@@ -110,7 +106,6 @@ fn settings_registration_matches_hooks_json() {
                 for key in ["type", "if", "timeout", "async"] {
                     assert_eq!(a.get(key), b.get(key), "{event} {key}");
                 }
-                // `args` は OS で分かれる。Windows は exec form（プラグインと同じ）、それ以外は shell form。
                 if cfg!(windows) {
                     assert_eq!(a.get("args"), b.get("args"), "{event} args");
                 } else {
@@ -151,7 +146,6 @@ fn plugin_version_matches_cargo() {
 
 #[test]
 fn skills_have_frontmatter_and_invocation_policy() {
-    // ui は設定を変えられる画面を開くため、自動起動させない側に入れる。
     const SIDE_EFFECT: [&str; 5] = ["setup", "run-now", "pause", "resume", "ui"];
     const READ_ONLY: [&str; 3] = ["status", "doctor", "docs"];
     for name in SIDE_EFFECT.iter().chain(READ_ONLY.iter()) {
@@ -220,7 +214,6 @@ fn claude_plugin_validate_passes_when_claude_exists() {
         eprintln!("claude が見つからないため validate をスキップ");
         return;
     };
-    // 実 ~/.claude を触らないよう設定ディレクトリを一時フォルダーへ向ける。
     let cfg = root().join("target").join("plugin-validate-config");
     std::fs::create_dir_all(&cfg).unwrap();
     for target in [plugin_dir(), root()] {
@@ -240,14 +233,8 @@ fn claude_plugin_validate_passes_when_claude_exists() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// スキルの事前承認（allowed-tools）は、そのスキルが使うサブコマンドだけに限る。
-// `Bash(scriptura *)` のように全サブコマンドを事前承認すると、確認が要る操作（watch / run-now など）や
-// 設定を変える操作が、スキル経由で確認なしに実行できてしまうため。
-// ---------------------------------------------------------------------------
 #[test]
 fn skills_preapprove_only_their_own_subcommands() {
-    // スキル名 → 事前承認してよいサブコマンドの集合。
     let expected: [(&str, &[&str]); 8] = [
         ("ui", &["ui"]),
         ("setup", &["watch"]),
@@ -258,7 +245,6 @@ fn skills_preapprove_only_their_own_subcommands() {
         ("doctor", &["doctor"]),
         ("docs", &["docs"]),
     ];
-    // 廃止した更新案のスキルが残っていないこと。
     for gone in ["review", "apply"] {
         assert!(
             !plugin_dir().join("skills").join(gone).exists(),
@@ -269,7 +255,6 @@ fn skills_preapprove_only_their_own_subcommands() {
         let fm = frontmatter(&plugin_dir().join("skills").join(name).join("SKILL.md"));
         let value =
             fm_value(&fm, "allowed-tools").unwrap_or_else(|| panic!("{name}: allowed-tools"));
-        // 規則は `Bash(scriptura <sub> *)` の形で、規則内に空白を含むため `)` で区切る。
         let rules: Vec<&str> = value
             .split_inclusive(')')
             .map(str::trim)
@@ -295,7 +280,6 @@ fn skills_preapprove_only_their_own_subcommands() {
     }
 }
 
-// リポジトリの登録は廃止した。スキルは廃止した enable・登録の語で案内せず、監視フォルダーの CLI へ案内する。
 #[test]
 fn skills_guide_to_watch_folders_instead_of_registration() {
     let read = |name: &str| {
@@ -319,10 +303,6 @@ fn skills_guide_to_watch_folders_instead_of_registration() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// sh ランチャー（bin/scriptura）: OS 名から同梱先を選んで exec する。
-// ---------------------------------------------------------------------------
-
 /// PATH 上の sh（Windows では Git for Windows のもの）。無ければ None（試験をスキップする）。
 fn find_sh() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "sh.exe" } else { "sh" };
@@ -330,10 +310,6 @@ fn find_sh() -> Option<PathBuf> {
     let found = std::env::split_paths(&paths)
         .map(|d| d.join(exe))
         .find(|p| p.is_file())?;
-    // Git for Windows の `<Git>\bin\sh.exe` は起動用の入口で、`/usr/bin` を PATH の先頭へ足してから
-    // 本物の `<Git>\usr\bin\sh.exe` を呼ぶ。そのままだと、テストが PATH の先頭に置いた偽の `uname` より
-    // 本物の `/usr/bin/uname` が先に見つかり、OS の判定を差し替えられない（GitHub の Windows ランナーは
-    // PATH の並びでこちらが先に見つかる）。同じ Git の `usr\bin\sh.exe` があれば、そちらを直接使う。
     if cfg!(windows)
         && let Some(git_root) = found.parent().and_then(|bin| bin.parent())
     {
@@ -378,7 +354,6 @@ fn make_executable(path: &Path) {
 
 #[test]
 fn launcher_script_selects_a_bundle_for_every_supported_os() {
-    // 静的な確認: 対応する OS 名ごとの分岐が書かれていること（Windows の Git Bash を含む）。
     let text = std::fs::read_to_string(plugin_dir().join("bin/scriptura")).unwrap();
     for needle in [
         "MINGW*",
@@ -405,7 +380,6 @@ fn launcher_reaches_the_windows_binary_under_git_bash() {
         return;
     };
     let dir = temp_plugin_root("win");
-    // 擬似の scriptura.exe として、本物のビルド済み本体を置く（--version を返す）。
     std::fs::copy(
         env!("CARGO_BIN_EXE_scriptura"),
         dir.join("bin/scriptura.exe"),
@@ -429,7 +403,6 @@ fn launcher_reaches_the_windows_binary_under_git_bash() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 本体が無いときは hook を壊さず、標準エラーに短く出して exit 0。
     std::fs::remove_file(dir.join("bin/scriptura.exe")).unwrap();
     let out = Command::new(&sh)
         .arg(dir.join("bin/scriptura"))
@@ -447,13 +420,11 @@ fn launcher_picks_the_bundle_by_uname_and_skips_unsupported_platforms() {
         eprintln!("sh が見つからないためスキップ");
         return;
     };
-    // PATH の先頭へ偽の uname を置き、OS 名・CPU ごとの選択を確かめる。
-    // 同梱先 libexec/scriptura-<target> も、自分の名前を標準出力へ出す sh スクリプトで代用する。
     let cases = [
         ("Darwin", "arm64", Some("aarch64-apple-darwin")),
         ("Linux", "x86_64", Some("x86_64-unknown-linux-musl")),
         ("Linux", "aarch64", Some("aarch64-unknown-linux-musl")),
-        ("Darwin", "x86_64", None), // macOS Intel は対象外
+        ("Darwin", "x86_64", None),
         ("FreeBSD", "amd64", None),
     ];
     for (os, cpu, target) in cases {

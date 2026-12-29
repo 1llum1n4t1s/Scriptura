@@ -1,17 +1,3 @@
-// 単独アプリとしての導入（install）と状態表示（status）。
-//
-// Scriptura は Claude Code プラグインとして配布できる（本体は plugins/scriptura/ に同梱し、xtask が梱包する）。
-// 単独でも使え、その場合は `cargo build --release` で作った実行ファイルを `install` で置く。
-// install は実行中の自分自身を、利用者ごとの導入先（crate::paths::app_dir）の固定パスへ置く。
-// hook の登録は常にこの固定パスを指すため、更新しても登録をやり直す必要はない。
-//
-// Windows では起動中の実行ファイルを上書きできないが、名前の変更はできる。そのため旧ファイルを退避名へ
-// 移してから新しいファイルを置き、退避名は削除できるときに片付ける。置き換えたときは、動いている hook
-// プロセスが旧版のまま終わるだけなので再起動は不要だが、結果の `replaced` で知らせる。
-//
-// 一般の利用者向けの導入は Setup（Velopack。crate::app_update）が既定で、この `install` は上級者向けの従来経路として
-// 残す。導入の記録は状態フォルダーの `install.json` に書く。以前の版が導入先に書いた `current.json` は、
-// status の読み取りのフォールバックとしてだけ使う（書かない・消さない）。
 use crate::paths;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
@@ -64,7 +50,6 @@ pub fn place_executable(target: &Path, bytes: &[u8]) -> Result<Placement, String
     }
     let existed = target.exists();
     if existed {
-        // 起動中でも名前の変更はできる。退避名へ移してから新しいファイルを置く。
         let retired = directory.join(format!(".scriptura-{suffix}.old"));
         fs::rename(target, &retired).map_err(err)?;
         if let Err(e) = fs::rename(&incoming, target) {
@@ -100,7 +85,6 @@ pub fn install() -> Result<Value, String> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let bytes = fs::read(&current).map_err(|e| e.to_string())?;
     let target = paths::app_executable(&app);
-    // 導入先の実行ファイル自身から呼ばれた場合は、同じ内容なので何も変わらない。
     let placement = place_executable(&target, &bytes)?;
     let record =
         json!({"version":VERSION,"sha256":crate::maintenance::hash(&bytes),"executable":target});
@@ -145,9 +129,7 @@ pub fn status() -> Value {
         "version": VERSION,
         "installRoot": app,
         "executable": exe,
-        // 単独 `install` の固定導入先に実行ファイルがあるか（Setup 版・プラグイン・開発ビルドでは偽）。
         "installed": standalone,
-        // 実行中の「導入の形」: setup（Velopack 管理下）/ standalone（実行中の exe が単独 install の exe と一致）/ other（プラグイン・開発ビルド）。
         "installForm": install_form(setup["managed"].as_bool() == Some(true), runs_from(&exe)),
         "installedVersion": installed,
         "stateDir": paths::state_dir(),
@@ -190,13 +172,10 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&app).unwrap();
         assert_eq!(installed_version(&state, &app), None);
-        // 以前の版の記録だけがある（従来の利用者）。
         fs::write(app.join(LEGACY_INSTALL_RECORD), br#"{"version":"0.0.9"}"#).unwrap();
         assert_eq!(installed_version(&state, &app), Some(json!("0.0.9")));
-        // 新しい記録があればそちらを使う。
         fs::write(state.join(INSTALL_RECORD), br#"{"version":"0.1.0"}"#).unwrap();
         assert_eq!(installed_version(&state, &app), Some(json!("0.1.0")));
-        // 新しい記録が壊れていれば、以前の記録へ戻る。
         fs::write(state.join(INSTALL_RECORD), b"{ broken").unwrap();
         assert_eq!(installed_version(&state, &app), Some(json!("0.0.9")));
         let _ = fs::remove_dir_all(root);
@@ -214,7 +193,6 @@ mod tests {
             place_executable(&target, b"one").unwrap(),
             Placement::Unchanged
         );
-        // 開いたままのファイル（Windows の起動中の実行ファイルと同じ状態）でも置き換えられる。
         let held = fs::File::open(&target).unwrap();
         assert_eq!(
             place_executable(&target, b"two").unwrap(),

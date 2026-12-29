@@ -1,6 +1,3 @@
-# Scriptura プラグインの配布用梱包ツール。
-# 空の [workspace] でルートのワークスペースから切り離している。
-# 本体（ルートの Cargo.toml）を別作業でビルドしている間も、独立して build / test できるようにするため。
 [package]
 name = "xtask"
 version = "0.1.0"
@@ -12,5 +9,4 @@ publish = false
 [dependencies]
 sha2 = "0.11"
 serde_json = "1"
-# zip は圧縮に deflate のみを使う（既定機能の暗号化・時刻取得などは不要）。
 zip = { version = "9.7", default-features = false, features = ["deflate"] }

@@ -78,18 +78,15 @@ fn legacy_prompts_are_byte_identical() {
         "prompt_all_present.txt",
         &prompt(&root, &present, &[], &Document::ALL),
     );
-    // 3 種とも欠落（新規作成の指示）。
     check(
         "prompt_all_missing.txt",
         &prompt(&root, &Scope::default(), &[], &Document::ALL),
     );
-    // 削除された対象がある（「前回存在した」の指示と削除の注記）。
     let deleted = vec![root.join("AGENTS.md"), root.join("DESIGN.md")];
     check(
         "prompt_all_deleted.txt",
         &prompt(&root, &Scope::default(), &deleted, &Document::ALL),
     );
-    // 対象を絞ったときの文面（README のみは AGENTS・DESIGN が出ない契約）。
     check(
         "prompt_readme_only.txt",
         &prompt(&root, &present, &[], &[Document::Readme]),

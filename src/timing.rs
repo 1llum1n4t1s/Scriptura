@@ -197,10 +197,6 @@ pub fn narrow_options(run: &MaintenanceOptions, due: &[ResolvedKind]) -> Mainten
     }
 }
 
-// ---------------------------------------------------------------------------
-// I/O: タグの収集・CHANGELOG の読み取り（release 判定）
-// ---------------------------------------------------------------------------
-
 /// `pushed` 時点の `CHANGELOG.md` の本文（作業ツリーではなくコミットの内容）。
 /// 綴りは `pushed` のツリーから大文字小文字を区別せずに決める（`Changelog.md` でも読む。
 /// 起点・不変検査と同じ `changelog::changelog_name_at`）。存在しない・UTF-8 でない場合は None。
@@ -226,8 +222,6 @@ fn changelog_named_at(root: &Path, pushed: &str, name: &str) -> Option<String> {
 /// タグを取得できないときは「期限が来た」側に倒す（判定不能で文書保守を止めない。より早く実行される側）。
 pub fn release_due_in_repo(root: &Path, pushed: &str, prior: &str, kind: &ResolvedKind) -> bool {
     let glob = release_tag_glob(kind);
-    // 綴りの決定（ツリーの列挙）は、この関数の中の読み取りだけが続く間に 1 回だけ行い、本文と起点で共有する。
-    // 綴りを判定できなかった（Unknown。git の失敗を含む）ときは共有せず、起点側で引き直す。
     let lookup = crate::changelog::lookup_in_rev(root, pushed, crate::changelog::CHANGELOG_PATH);
     let shared_name = match &lookup {
         crate::changelog::RevPath::Found(name) => Some(name.clone()),
@@ -239,8 +233,6 @@ pub fn release_due_in_repo(root: &Path, pushed: &str, prior: &str, kind: &Resolv
         .unwrap_or_else(|| crate::changelog::CHANGELOG_PATH.to_string());
     let changelog = changelog_named_at(root, pushed, &name);
     let tags = match &changelog {
-        // 起点が取れない（git の失敗など）ときは全タグではなく今回の push 範囲のタグだけを見る
-        // （古いタグで毎 push 期限到来にならないように。資料の収集と同じ方針）。
         Some(_) => match match shared_name {
             Some(name) => crate::changelog::base_commit_of(root, pushed, &name),
             None => crate::changelog::base_commit(root, pushed),
@@ -264,14 +256,8 @@ pub fn release_due_in_repo(root: &Path, pushed: &str, prior: &str, kind: &Resolv
     if names.is_empty() {
         return false;
     }
-    // 節とタグの対応はタグ glob の固定接頭辞（`release-*` など）も考慮する（不変検査・資料と同じ照合）。
-    // 資料の生成（`changelog::pending_releases_for`）と同じ関数を通す。
     !crate::changelog::pending_releases_for(changelog.as_deref(), &names, glob).is_empty()
 }
-
-// ---------------------------------------------------------------------------
-// 状態 DB: kind_runs（種類ごとの最終完了時刻）
-// ---------------------------------------------------------------------------
 
 /// `kind_runs` 表の定義。`open_state_db` が `CREATE TABLE IF NOT EXISTS` で作る。
 /// 表を足すだけで `STATE_SCHEMA_VERSION`（`PRAGMA user_version`）は 1 のまま

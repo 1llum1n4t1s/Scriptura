@@ -167,8 +167,6 @@ pub fn stage(root: &Path, target: Option<&str>, binary: Option<&Path>) -> Result
         )
     })?;
     set_executable(&dest)?;
-    // コピー後に元と先をバイト比較して、途中切れや書き込み失敗を検出する。
-    // 全体を読み込まず、ストリーミングで SHA-256 を比べる（バイト列が同じなら同じ値になる）。
     if sha256_file(&src)? != sha256_file(&dest)? {
         return Err(format!(
             "コピー後の検証に失敗しました（内容不一致）: {}",
@@ -187,7 +185,6 @@ fn set_executable(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) -> Result<()> {
-    // Windows には実行ビットが無い。zip 作成時に規則で 755 を付与する（zip_mode 参照）。
     Ok(())
 }
 
@@ -289,7 +286,6 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u32)>
 /// 圧縮方式とレベルを固定。ディレクトリエントリは書かない（展開側が親を自動作成する）。
 pub fn package(root: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
     let dir = plugin_dir(root);
-    // SHA256SUMS が無い、または同梱本体と食い違う（stage 後に checksums を忘れた）状態は配布事故なので拒否。
     let on_disk = fs::read_to_string(dir.join(SUMS_FILE))
         .map_err(|_| "SHA256SUMS がありません。先に checksums を実行してください".to_string())?;
     if on_disk != checksums_text(root)? {
@@ -303,7 +299,6 @@ pub fn package(root: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
     collect_files(&dir, "", &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // 中途半端な zip を残さないよう、一時名に書いてから置き換える。
     let tmp_path = out_dir.join(format!("scriptura-{version}.zip.tmp"));
     {
         let file = fs::File::create(&tmp_path)
@@ -314,8 +309,6 @@ pub fn package(root: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
                 .compression_method(zip::CompressionMethod::Deflated)
                 .compression_level(Some(9))
                 .last_modified_time(zip::DateTime::default())
-                // 配布物の mode（実行ビットを含む）を読み手へ確実に伝えるため、作った環境に関係なく Unix として記録する。
-                // zip 9 は未指定だと Windows で DOS 扱いにし、unix_mode が読めなくなる（実行ビットが失われる）。
                 .system(zip::System::Unix)
                 .unix_permissions(*mode);
             zw.start_file(rel.as_str(), opts)
@@ -328,7 +321,6 @@ pub fn package(root: &Path, out_dir: &Path) -> Result<(PathBuf, String)> {
         zw.finish()
             .map_err(|e| format!("zip を完了できません: {e}"))?;
     }
-    // 既存の zip は rename が置き換える（Windows の std も既存ファイルを置き換える）。
     fs::rename(&tmp_path, &zip_path)
         .map_err(|e| format!("{} へ改名できません: {e}", zip_path.display()))?;
     let digest = sha256_file(&zip_path)?;

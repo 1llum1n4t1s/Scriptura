@@ -130,7 +130,6 @@ pub fn begin(origin: &str, repo_root: &Path) -> Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // thread-local の破棄中は取り出せないことがある。そのときはファイルが残るが、読み手が検証で除く。
         let slot = CURRENT.try_with(|current| current.borrow_mut().take());
         if let Ok(Some(slot)) = slot {
             let _ = fs::remove_file(&slot.path);

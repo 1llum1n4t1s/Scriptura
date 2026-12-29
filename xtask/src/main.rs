@@ -34,7 +34,6 @@ fn opt<'a>(opts: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn run(args: &[String]) -> Result<()> {
-    // xtask/ の親（= リポジトリのルート）。コンパイル時に固定される。
     let root: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("リポジトリのルートを特定できません")?
@@ -69,7 +68,6 @@ fn run(args: &[String]) -> Result<()> {
             };
             let (zip, sha) = package(&root, &out)?;
             eprintln!("作成しました: {}", zip.display());
-            // 標準出力は SHA-256 のみ（後続の marketplace-entry --sha256 へ渡しやすくする）。
             println!("{sha}");
         }
         "marketplace-entry" => {
@@ -77,7 +75,6 @@ fn run(args: &[String]) -> Result<()> {
             let url = opt(&o, "--url").ok_or("--url が必要です")?;
             let sha = opt(&o, "--sha256").ok_or("--sha256 が必要です")?;
             println!("{}", marketplace_entry(&root, url, sha)?);
-            // JSON にコメントは書けないため、未確認事項は標準エラーへ出す。
             eprintln!(
                 "注意: 形式は公式ドキュメントで確認済み。未確認: 展開後の実行ビット保持、ダウンロード上限の具体値。"
             );

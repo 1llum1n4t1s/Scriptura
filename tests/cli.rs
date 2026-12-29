@@ -3,7 +3,8 @@
 //! 隔離: すべてのコマンドは子プロセスとして実行し、環境変数 `SCRIPTURA_HOME` / `SCRIPTURA_CONFIG` /
 //! `SCRIPTURA_DB` / `CLAUDE_CONFIG_DIR` / `LOCALAPPDATA` を一時フォルダーへ向ける。実環境の設定・状態・
 //! `~/.claude` は読み書きしない。`claude` / `gh` は既存のスタブ（本物の Claude は呼ばない）。
-//! 環境変数は各子プロセスにだけ渡すので、テスト同士は干渉しない（プロセス全体の環境は変えない）。
+//! 環境変数は各子プロセスにだけ渡すので、テスト同士は干渉しない。例外は `GIT_CONFIG_GLOBAL`
+//! （`Fx::new` が利用者のグローバル git 設定を隔離する。nextest はテストごとに別プロセス）。
 //! fixture の置き場は `SCRIPTURA_TEST_BASE`（未指定なら既存テストと同じ `validation/`）。
 //! 作業フォルダーはテストの終わりに消す（残すときは `SCRIPTURA_KEEP_TEST_DIRS`。`tests/common/mod.rs`）。
 #![cfg(feature = "test-support")]
@@ -69,6 +70,7 @@ impl Fx {
             ),
         );
         let base = scratch.to_path_buf();
+        common::isolate_git_config(&base);
         for dir in ["bin", "home", "claude", "localappdata", "state"] {
             fs::create_dir_all(base.join(dir)).unwrap();
         }
@@ -175,7 +177,6 @@ impl Fx {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // 実行環境（Claude セッション内など）の値がテストへ混ざらないよう、関係する変数を外す。
         for key in [
             "CLAUDECODE",
             "CLAUDE_CODE_ENTRYPOINT",
@@ -278,15 +279,10 @@ fn item<'a>(report: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("診断項目 {id} がありません: {report}"))
 }
 
-// ---------------------------------------------------------------------------
-// 廃止したコマンド（enable / disable / review / apply / discard）
-// ---------------------------------------------------------------------------
-
 #[test]
 fn removed_registration_commands_are_refused_with_a_dedicated_error() {
     let fx = Fx::new();
     let repo = fx.repo.to_str().unwrap();
-    // enable / disable は引数の有無・廃止済みのオプションの有無に関わらず専用のエラーで拒否し、何も書かない。
     for command in ["enable", "disable"] {
         for extra in [
             vec![],
@@ -309,11 +305,9 @@ fn removed_registration_commands_are_refused_with_a_dedicated_error() {
             assert!(!message.contains("不明なオプション"), "{message}");
         }
     }
-    // --json なしは標準エラーへ出す。
     let out = fx.run(&["enable", "--repo", repo]);
     assert_eq!(out.code, 1);
     assert!(out.stdout.is_empty() && out.stderr.contains("廃止"));
-    // review / apply / discard は専用のエラー（引数があっても同じ）。残ったパッチは git apply へ案内する。
     for command in ["review", "apply", "discard"] {
         for extra in [vec![], vec!["--repo", repo], vec!["latest", "x"]] {
             let mut args = vec![command, "--json"];
@@ -331,7 +325,6 @@ fn removed_registration_commands_are_refused_with_a_dedicated_error() {
     }
     assert!(!fx.config_path().exists());
     assert!(!fx.state_db().exists());
-    // 通常の未知のオプションは従来どおりのエラー。
     let out = fx.run(&["watch", "add", "--bogus", "x", "--json"]);
     assert!(
         out.json()["error"]
@@ -340,10 +333,6 @@ fn removed_registration_commands_are_refused_with_a_dedicated_error() {
             .contains("不明なオプション")
     );
 }
-
-// ---------------------------------------------------------------------------
-// watch
-// ---------------------------------------------------------------------------
 
 /// 状態 DB に記録された「監視の範囲が広がった時刻」。記録が無ければ None（状態 DB は作らない）。
 fn expanded_at(fx: &Fx) -> Option<f64> {
@@ -374,7 +363,6 @@ fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
         v["configPath"].as_str().unwrap(),
         fx.config_path()
     ));
-    // 既定のブランチは main・master（設定の値は空のまま）。
     assert_eq!(v["watch"]["folders"].as_array().unwrap().len(), 1);
     assert!(same_path(
         v["watch"]["folders"][0].as_str().unwrap(),
@@ -391,10 +379,8 @@ fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
             .contains("schema = 4")
     );
     assert_eq!(config.watch.folders.len(), 1);
-    // 範囲が広がったので、状態 DB に時刻が記録される。
     let first = expanded_at(&fx).expect("範囲の拡大が記録されていません");
     assert!(first > 0.0);
-    // 同じフォルダーの再追加は変更なし（保存も記録もしない）。人が読む形式にも「変更なし」が出る。
     let again = fx.watch_repo().json();
     assert_eq!(again["changed"], false);
     assert_eq!(fx.config().watch.folders.len(), 1);
@@ -409,7 +395,6 @@ fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
         "{}",
         human.stdout
     );
-    // 相対パスは cwd からの絶対パスとして扱い、同じフォルダーなら重複しない。
     let out = fx.exec(
         &["watch", "add", "--path", ".", "--json"],
         &[],
@@ -418,7 +403,6 @@ fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.json()["changed"], false);
-    // 別のフォルダー（Git リポジトリでなくてもよい）は足される。一時ファイルは残らない。
     let other = fx.base.join("other-folder");
     fs::create_dir_all(&other).unwrap();
     let v = fx.watch_add(&other).json();
@@ -436,7 +420,6 @@ fn watch_add_creates_a_schema_4_config_and_records_the_expansion() {
 #[test]
 fn invalid_watch_requests_are_refused_without_creating_anything() {
     let fx = Fx::new();
-    // 存在しないフォルダー・ファイルは追加できない。
     let missing = fx.base.join("nowhere");
     let out = fx.watch_add(&missing);
     assert_eq!(out.code, 1);
@@ -448,7 +431,6 @@ fn invalid_watch_requests_are_refused_without_creating_anything() {
     );
     let out = fx.watch_add(&fx.repo.join("source.txt"));
     assert_eq!(out.code, 1);
-    // --path が無い・未知の操作は使い方を示す。
     let out = fx.run(&["watch", "add", "--json"]);
     assert_eq!(out.code, 1);
     assert!(out.json()["error"].as_str().unwrap().contains("--path"));
@@ -459,7 +441,6 @@ fn invalid_watch_requests_are_refused_without_creating_anything() {
     }
     let out = fx.run(&["watch", "branches", "set", ",", "--json"]);
     assert_eq!(out.code, 1);
-    // 設定が無いとき、変化のない編集は設定も状態も作らない。
     let repo = fx.repo.to_str().unwrap();
     for words in [
         vec!["watch", "remove", "--path", repo, "--json"],
@@ -489,7 +470,6 @@ fn watch_list_remove_and_exclude_update_the_scope() {
         "{}",
         human.stdout
     );
-    // 対象外の追加は範囲を狭めるだけなので、記録は更新しない。重複は足さない。
     let before = expanded_at(&fx).unwrap();
     let v = fx
         .run(&["watch", "exclude", "add", "--path", repo, "--json"])
@@ -503,7 +483,6 @@ fn watch_list_remove_and_exclude_update_the_scope() {
         false
     );
     assert_eq!(expanded_at(&fx), Some(before));
-    // 対象外の解除は範囲が広がるので、記録を更新する。
     let v = fx
         .run(&["watch", "exclude", "remove", "--path", repo, "--json"])
         .json();
@@ -511,7 +490,6 @@ fn watch_list_remove_and_exclude_update_the_scope() {
     assert_eq!(v["changed"], true);
     assert_eq!(v["watch"]["exclude"], json!([]));
     assert!(expanded_at(&fx).unwrap() > before);
-    // フォルダーを外す。外しても設定は schema 4 のまま残り、再度外すと変更なし。
     let kept = expanded_at(&fx);
     let v = fx
         .run(&["watch", "remove", "--path", repo, "--json"])
@@ -534,7 +512,6 @@ fn watch_branches_set_and_reset_change_the_target_branches() {
     let fx = Fx::new();
     assert_eq!(fx.watch_repo().code, 0);
     let first = expanded_at(&fx).unwrap();
-    // 空白区切りもカンマ区切りも受け付け、重複は除く。ブランチが増えるので範囲拡大を記録する。
     let v = fx
         .run(&[
             "watch",
@@ -556,7 +533,6 @@ fn watch_branches_set_and_reset_change_the_target_branches() {
     assert_eq!(fx.config().watch.branches, ["main", "release/1"]);
     let second = expanded_at(&fx).unwrap();
     assert!(second > first);
-    // 同じ値は変更なし。ブランチを減らすだけなら記録を更新しない。
     let same = fx.run(&["watch", "branches", "set", "main", "release/1", "--json"]);
     assert_eq!(same.json()["changed"], false);
     let v = fx
@@ -564,7 +540,6 @@ fn watch_branches_set_and_reset_change_the_target_branches() {
         .json();
     assert_eq!(v["changed"], true);
     assert_eq!(expanded_at(&fx), Some(second));
-    // reset は既定（main・master）へ戻す。master が増えるので記録を更新する。
     let v = fx.run(&["watch", "branches", "reset", "--json"]).json();
     assert_eq!(v["watch"]["branches"], json!([]));
     assert_eq!(v["watch"]["effectiveBranches"], json!(["main", "master"]));
@@ -579,7 +554,6 @@ fn watch_branches_set_and_reset_change_the_target_branches() {
 
 #[test]
 fn legacy_config_is_read_without_rewriting_and_saved_as_schema_4_on_change() {
-    // 旧形式の設定は読み込み時に変換して扱う（リポジトリの登録は引き継がない）。読むだけの操作は書き換えない。
     let fx = Fx::new();
     let repo = fx.repo.to_string_lossy().replace('\\', "/");
     let old = format!("[defaults]\nmode = \"propose\"\n[[repository]]\nroot = \"{repo}\"\n");
@@ -594,10 +568,8 @@ fn legacy_config_is_read_without_rewriting_and_saved_as_schema_4_on_change() {
     let listed = fx.run(&["watch", "list", "--json"]).json();
     assert_eq!(listed["watch"]["folders"], json!([]));
     assert_eq!(fs::read(fx.config_path()).unwrap(), before);
-    // 設定を変える操作で schema 4 として保存される。直前の内容は変更履歴へ退避される。
     let first = fx.watch_repo();
     assert_eq!(first.code, 0);
-    // 登録を捨てたことは、この最初の書き込みの出力で 1 回だけ知らせる。
     assert_eq!(
         first.json()["legacyMigrated"]["stopped"],
         1,
@@ -652,7 +624,6 @@ fn resume_is_refused_when_a_parent_folder_is_excluded() {
     let fx = Fx::new();
     let repo = fx.repo.to_str().unwrap();
     assert_eq!(fx.watch_add(&fx.base).code, 0);
-    // 親フォルダー（base）を対象外にすると、配下のリポジトリも対象外になる。
     let parent = fx.base.to_str().unwrap();
     assert_eq!(
         fx.run(&["watch", "exclude", "add", "--path", parent, "--json"])
@@ -674,7 +645,6 @@ fn resume_is_refused_when_a_parent_folder_is_excluded() {
         before,
         "断るときは書かない"
     );
-    // 親の除外を外せば、リポジトリは対象に戻る。
     assert_eq!(
         fx.run(&["watch", "exclude", "remove", "--path", parent, "--json"])
             .code,
@@ -735,7 +705,6 @@ fn watch_commands_refuse_to_rewrite_a_broken_config() {
             out.stdout
         );
     }
-    // 一覧は読むだけだが、壊れた設定は空の範囲として見せず、失敗にする。
     let out = fx.run(&["watch", "list", "--json"]);
     assert_eq!(out.code, 1);
     assert!(out.json()["error"].as_str().unwrap().contains("読めません"));
@@ -749,15 +718,12 @@ fn watch_commands_refuse_to_rewrite_a_broken_config() {
 #[test]
 fn watch_add_skips_earlier_pushes_but_processes_later_ones() {
     let fx = Fx::new();
-    // 監視を始める前に push 済みの変更がある。
     fx.push_change("before watch");
     assert_eq!(fx.watch_repo().code, 0);
-    // 以前の push は処理されない（worker が呼ばれない）。
     let prompt = fx.base.join("prompt.json");
     let out = fx.hook(&[]);
     assert_eq!(out.code, 0);
     assert!(!prompt.exists(), "監視前の push を処理してはいけない");
-    // 範囲の拡大の記録は秒単位の push 時刻と比べられるので、次の push は記録より後の秒にする。
     std::thread::sleep(std::time::Duration::from_millis(1500));
     fx.push_change("after watch");
     let out = fx.hook(&[]);
@@ -768,10 +734,6 @@ fn watch_add_skips_earlier_pushes_but_processes_later_ones() {
         out.stdout
     );
 }
-
-// ---------------------------------------------------------------------------
-// pause / resume（対象外の追加・解除）
-// ---------------------------------------------------------------------------
 
 #[test]
 fn pause_and_resume_exclude_and_include_the_repository() {
@@ -790,11 +752,9 @@ fn pause_and_resume_exclude_and_include_the_repository() {
         false
     );
     assert_eq!(expanded_at(&fx), Some(before));
-    // 対象外にしたリポジトリは run-now でも拒否される（worker は起動しない）。
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
     assert!(out.json()["error"].as_str().unwrap().contains("対象外"));
-    // --repo 省略時は cwd のリポジトリ。再開は範囲が広がるので記録を更新する。
     let out = fx.exec(&["resume", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.json()["paused"], false);
@@ -805,7 +765,6 @@ fn pause_and_resume_exclude_and_include_the_repository() {
         fx.run(&["resume", "--repo", repo, "--json"]).json()["changed"],
         false
     );
-    // 人が読む形式。
     let human = fx.run(&["pause", "--repo", repo]);
     assert!(
         human.stdout.contains("一時停止しました"),
@@ -813,10 +772,6 @@ fn pause_and_resume_exclude_and_include_the_repository() {
         human.stdout
     );
 }
-
-// ---------------------------------------------------------------------------
-// status
-// ---------------------------------------------------------------------------
 
 #[test]
 fn status_json_reports_config_watch_and_worker_without_secrets() {
@@ -835,8 +790,6 @@ fn status_json_reports_config_watch_and_worker_without_secrets() {
     );
     assert_eq!(v["legacy"], Value::Null);
     assert!(v["version"].is_string() && v["installed"].is_boolean());
-    // 導入の形（既存の installed は単独 install の有無のまま。新しいキー installForm が実行中の形を表す）。
-    // テストのビルドは Velopack 管理下でも単独導入でもないので other。
     assert_eq!(v["installForm"], "other");
     assert_eq!(v["installed"], false);
     let human = fx.run(&["status"]);
@@ -874,21 +827,15 @@ fn status_json_reports_config_watch_and_worker_without_secrets() {
         "{human}"
     );
 
-    // 壊れた設定も状態として報告し、失敗しない。
     fs::write(fx.config_path(), "broken = = =").unwrap();
     let out = fx.run(&["status", "--json"]);
     assert_eq!(out.code, 0);
     let v = out.json();
     assert_eq!(v["config"]["state"], "invalid");
     assert!(v["config"]["error"].is_string());
-    // 人が読む形式は JSON ではない。
     let text = fx.run(&["status"]).stdout;
     assert!(text.contains("Scriptura") && !text.trim_start().starts_with('{'));
 }
-
-// ---------------------------------------------------------------------------
-// doctor
-// ---------------------------------------------------------------------------
 
 #[test]
 fn doctor_never_prints_secret_values_and_scrubs_host_env_for_auth_status() {
@@ -930,14 +877,12 @@ fn doctor_never_prints_secret_values_and_scrubs_host_env_for_auth_status() {
     let auth = item(&v, "claudeAuth");
     assert_eq!(auth["status"], "ok", "{v}");
     assert!(auth["detail"].as_str().unwrap().contains("claude.ai"));
-    // worker と同じ環境変数除去がかかっている。
     let seen: Value = serde_json::from_str(&fs::read_to_string(&log).unwrap()).unwrap();
     assert_eq!(
         seen["inherited_host_env"],
         json!([]),
         "ホスト由来の環境変数が claude へ漏れています"
     );
-    // 全項目の形。
     for i in v["items"].as_array().unwrap() {
         assert!(i["id"].is_string() && i["detail"].is_string());
         assert!(["ok", "warn", "fail", "info"].contains(&i["status"].as_str().unwrap()));
@@ -968,7 +913,6 @@ fn doctor_detects_not_logged_in_and_missing_claude() {
             .unwrap()
             .contains("claude auth login")
     );
-    // ログイン済みなら ok・終了コード 0（git などが無い環境では他項目で落ちうるので claudeAuth だけ見る）。
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "claudeAuth")["status"], "ok");
     assert_eq!(item(&v, "claude")["status"], "ok");
@@ -989,7 +933,6 @@ fn doctor_detects_not_logged_in_and_missing_claude() {
     );
     assert_eq!(item(&v, "stateDir")["status"], "ok");
 
-    // claude が見つからない（設定の claude_path が存在しない）。認証確認は行わない。
     let mut config = fx.config();
     config.worker.claude_path = fx
         .base
@@ -1014,7 +957,6 @@ fn doctor_detects_not_logged_in_and_missing_claude() {
 #[test]
 fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
     let fx = Fx::new();
-    // 設定なし。状態フォルダーは作らない。
     fs::remove_dir(fx.base.join("state")).unwrap();
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "config")["status"], "warn");
@@ -1026,13 +968,10 @@ fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
             .contains("未作成")
     );
     assert!(!fx.base.join("state").exists());
-    // 壊れた設定。
     fs::write(fx.config_path(), "broken = = =").unwrap();
     let out = fx.run(&["doctor", "--json"]);
     assert_eq!(out.code, 1);
     assert_eq!(item(&out.json(), "config")["status"], "fail");
-    // 旧形式の設定: 変換して読めるので config は ok、旧形式の警告と、監視フォルダーが無い警告が出る。
-    // doctor は設定を書き換えない。
     let root = fx.repo.to_string_lossy().replace('\\', "/");
     let old = format!("[defaults]\nmode = \"propose\"\n[[repository]]\nroot = \"{root}\"\n");
     fs::write(fx.config_path(), &old).unwrap();
@@ -1047,7 +986,6 @@ fn doctor_reports_config_problems_and_does_not_create_the_state_dir() {
             .contains("scriptura watch add")
     );
     assert_eq!(fs::read_to_string(fx.config_path()).unwrap(), old);
-    // 監視フォルダーを足すと新形式で保存され、旧形式と空の警告は消える。
     assert_eq!(fx.watch_repo().code, 0);
     let v = fx.run(&["doctor", "--json"]).json();
     for id in ["configLegacy", "watch"] {
@@ -1079,7 +1017,6 @@ fn doctor_warns_about_watch_folders_that_do_not_exist() {
             .iter()
             .all(|i| i["id"] != "watch")
     );
-    // フォルダーが消えると警告する（走査はせず、設定の値を見るだけ）。
     fs::remove_dir(&gone).unwrap();
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "watch")["status"], "warn");
@@ -1094,7 +1031,6 @@ fn doctor_warns_about_watch_folders_that_do_not_exist() {
 #[test]
 fn doctor_reports_leftover_proposal_patches_without_touching_them() {
     let fx = Fx::new();
-    // 廃止した更新案が残した <state>/proposals/<リポジトリ>/*.patch。読みも消しもせず、件数だけを知らせる。
     let v = fx.run(&["doctor", "--json"]).json();
     assert!(
         v["items"]
@@ -1122,11 +1058,9 @@ fn doctor_reports_leftover_proposal_patches_without_touching_them() {
 #[test]
 fn doctor_warns_about_duplicate_registration_policy_and_old_stop_hooks() {
     let fx = Fx::new();
-    // 単独登録だけ・プラグインだけでは警告しない。
     fx.write_settings(&json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "\"C:/x/Scriptura/bin/scriptura.exe\" hook"}]}]}}));
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "hookDuplicate")["status"], "ok");
-    // 旧登録の Stop hook が残っていれば、再 connect を案内する（新しい登録では出ない）。
     let old = item(&v, "oldStopHook");
     assert_eq!(old["status"], "warn");
     assert!(
@@ -1147,7 +1081,6 @@ fn doctor_warns_about_duplicate_registration_policy_and_old_stop_hooks() {
     fx.write_settings(&json!({"enabledPlugins": {"scriptura@scriptura": true}}));
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "hookDuplicate")["status"], "ok");
-    // 両方あれば警告し、解除コマンドを案内する。
     fx.write_settings(&json!({
         "enabledPlugins": {"scriptura@scriptura": true},
         "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "\"C:/x/Scriptura/bin/scriptura.exe\" hook"}]}]}
@@ -1161,7 +1094,6 @@ fn doctor_warns_about_duplicate_registration_policy_and_old_stop_hooks() {
             .unwrap()
             .contains("connect claude-code --remove --apply")
     );
-    // 無効化されたプラグインは数えない。
     fx.write_settings(&json!({
         "enabledPlugins": {"scriptura@scriptura": false},
         "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "\"C:/x/Scriptura/bin/scriptura.exe\" hook"}]}]}
@@ -1170,7 +1102,6 @@ fn doctor_warns_about_duplicate_registration_policy_and_old_stop_hooks() {
         item(&fx.run(&["doctor", "--json"]).json(), "hookDuplicate")["status"],
         "ok"
     );
-    // 組織ポリシー・旧登録。
     fx.write_settings(&json!({
         "disableAllHooks": true,
         "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bun C:/h/other-tool.ts"}]}]}
@@ -1188,10 +1119,8 @@ fn doctor_warns_about_duplicate_registration_policy_and_old_stop_hooks() {
 #[test]
 fn doctor_verify_checks_the_plugin_bundle_hashes() {
     let fx = Fx::new();
-    // プラグイン外の実行ファイルは対象外（info）。
     let v = fx.run(&["doctor", "--json", "--verify"]).json();
     assert_eq!(item(&v, "verify")["status"], "info");
-    // --verify なしでは項目自体が出ない。
     assert!(
         fx.run(&["doctor", "--json"]).json()["items"]
             .as_array()
@@ -1200,7 +1129,6 @@ fn doctor_verify_checks_the_plugin_bundle_hashes() {
             .all(|i| i["id"] != "verify")
     );
 
-    // <plugin>/bin/ へ置いた本体と SHA256SUMS を照合する。
     let plugin = fx.base.join("plugin");
     fs::create_dir_all(plugin.join("bin")).unwrap();
     fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
@@ -1216,29 +1144,23 @@ fn doctor_verify_checks_the_plugin_bundle_hashes() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    // 実環境の claude を呼ばないよう、通常の実行と同じ隔離環境（スタブの claude だけが見える）で動かす。
     let run_bundled = |fx: &Fx| -> Value {
         fx.exec_program(&bundled, &["doctor", "--json", "--verify"], &[], None, None)
             .json()
     };
-    // SHA256SUMS が無いプラグインは配布事故（fail）。
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail");
     fs::write(plugin.join("SHA256SUMS"), format!("{hex}  bin/{name}\n")).unwrap();
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "ok");
-    // ハッシュが違えば fail。
     fs::write(
         plugin.join("SHA256SUMS"),
         format!("{}  bin/{name}\n", "0".repeat(64)),
     )
     .unwrap();
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail");
-    // 本体が一覧に載っていなければ fail。
     fs::write(plugin.join("SHA256SUMS"), format!("{hex}  bin/other\n")).unwrap();
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail");
-    // 親ディレクトリへ出るパスは拒否する。
     fs::write(plugin.join("SHA256SUMS"), format!("{hex}  ../{name}\n")).unwrap();
     assert_eq!(item(&run_bundled(&fx), "verify")["status"], "fail");
-    // 正しい行があっても、書式の違う行（短い hex、空白 1 つ）があれば fail。
     for bad in [format!("short  bin/{name}"), format!("{hex} bin/{name}")] {
         fs::write(
             plugin.join("SHA256SUMS"),
@@ -1278,10 +1200,6 @@ fn doctor_keeps_the_callers_language_on_every_item() {
     assert!(out.stdout.contains("1 passed"), "{}", out.stdout);
 }
 
-// ---------------------------------------------------------------------------
-// connect --remove
-// ---------------------------------------------------------------------------
-
 /// 登録した hook（または `connect --json` の出力）が、その OS の形になっている。
 /// Windows は exec form（`command` は `/` 区切りの実行ファイル、`args` は `["hook"]`）、
 /// それ以外は shell form（`"<パス>" hook` の 1 文字列で `args` は無い）。
@@ -1317,7 +1235,6 @@ fn connect_apply_migrates_a_stop_registration_and_reports_events() {
         (v["applied"].clone(), v["changed"].clone()),
         (json!(false), json!(true))
     );
-    // Windows は exec form（`args` が出る）、それ以外は shell form（`args` は出ない）。
     assert_registered(&v, EXE);
     let out = fx.run(&["connect", "claude-code", "--executable", EXE, "--apply"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
@@ -1333,7 +1250,6 @@ fn connect_apply_migrates_a_stop_registration_and_reports_events() {
         assert_eq!(entries[0]["matcher"], "Bash");
         assert_eq!(entries[0]["hooks"][0]["if"], "Bash(* push*)");
         assert_eq!(entries[1]["hooks"][0]["if"], "PowerShell(* push*)");
-        // 書かれた hook はその OS の登録の形。
         assert_registered(&entries[0]["hooks"][0], EXE);
     }
     assert_eq!(
@@ -1341,12 +1257,10 @@ fn connect_apply_migrates_a_stop_registration_and_reports_events() {
         "startup|resume"
     );
     assert_registered(&after["hooks"]["SessionStart"][0]["hooks"][0], EXE);
-    // 冪等。
     let again = fx
         .run(&["connect", "claude-code", "--executable", EXE, "--json"])
         .json();
     assert_eq!(again["changed"], false);
-    // --remove は新旧すべてのイベントから外し、events に新旧を返す。
     let removed = fx
         .run(&["connect", "claude-code", "--remove", "--apply"])
         .json();
@@ -1412,15 +1326,12 @@ fn stop_hook_migrates_the_old_registration_once_without_creating_state() {
         serde_json::from_slice::<Value>(&fs::read(backup).unwrap()).unwrap(),
         original
     );
-    // 設定も旧状態も無い新規利用者: 状態フォルダー・DB を作らない。
     assert!(!fx.state_db().exists());
     assert_eq!(fs::read_dir(fx.base.join("state")).unwrap().count(), 0);
-    // 2 回目は何も書かず、何も出さない。
     let written = fs::read(fx.settings_path()).unwrap();
     let again = fx.hook(&[]);
     assert_eq!(again.stdout.trim(), "");
     assert_eq!(fs::read(fx.settings_path()).unwrap(), written);
-    // Stop 以外のイベントでは移行しない。
     fx.write_settings(&original);
     let payload = json!({"hook_event_name": "SessionStart", "cwd": fx.repo}).to_string();
     let other = fx.exec(&["hook"], &[], Some(&payload), None);
@@ -1453,7 +1364,6 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
     });
     fx.write_settings(&original);
     let before = fs::read(fx.settings_path()).unwrap();
-    // 既定はプレビュー（書き込まない）。
     let out = fx.run(&["connect", "claude-code", "--remove", "--json"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let v = out.json();
@@ -1467,7 +1377,6 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
         (json!(false), json!(true), json!(3))
     );
     assert_eq!(fs::read(fx.settings_path()).unwrap(), before);
-    // --apply で Scriptura の項目だけ消え、退避が作られる。
     let out = fx.run(&["connect", "claude-code", "--remove", "--apply"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let backup = fx
@@ -1489,7 +1398,6 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
             .contains("other-tool")
     );
     assert_eq!(stop[1]["hooks"][0]["command"], "other-tool stop");
-    // 新しい登録（PostToolUse・SessionStart）の Scriptura の hook も外れ、他ツールの項目と空のイベントの整理は保たれる。
     assert_eq!(after["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(
         after["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
@@ -1502,7 +1410,6 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
         after["hooks"]["Notification"],
         original["hooks"]["Notification"]
     );
-    // 冪等: 2 回目は何も変えず、退避も上書きしない。
     let written = fs::read(fx.settings_path()).unwrap();
     let v = fx
         .run(&["connect", "claude-code", "--remove", "--apply"])
@@ -1518,12 +1425,10 @@ fn connect_remove_drops_only_scriptura_entries_and_is_safe_and_idempotent() {
 #[test]
 fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent() {
     let fx = Fx::new();
-    // settings.json が無い: 何も作らない。
     let out = fx.run(&["connect", "claude-code", "--remove", "--apply"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.json()["changed"], false);
     assert!(!fx.settings_path().exists());
-    // 壊れた JSON: 書き換えず、退避も作らず、終了コード 1。
     fs::write(fx.settings_path(), "{ not json").unwrap();
     let out = fx.run(&["connect", "claude-code", "--remove", "--apply"]);
     assert_eq!(out.code, 1);
@@ -1537,7 +1442,6 @@ fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent()
             .join("settings.json.scriptura-backup")
             .exists()
     );
-    // 失敗の文言は表示言語に従う（辞書の訳。英語の直書きではない）。
     for (language, expected) in [
         (
             "ja",
@@ -1557,11 +1461,9 @@ fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent()
         assert_eq!(out.code, 1);
         assert!(out.stderr.contains(expected), "{language}: {}", out.stderr);
     }
-    // --json では失敗も JSON で返る。
     let out = fx.run(&["connect", "claude-code", "--remove", "--json"]);
     assert_eq!(out.code, 1);
     assert_eq!(out.json()["ok"], false);
-    // --executable とは併用できない。
     let out = fx.run(&[
         "connect",
         "claude-code",
@@ -1571,10 +1473,6 @@ fn connect_remove_does_not_rewrite_broken_settings_or_create_files_when_absent()
     ]);
     assert_eq!(out.code, 1);
 }
-
-// ---------------------------------------------------------------------------
-// run-now
-// ---------------------------------------------------------------------------
 
 /// 止まった publication の記録を、`fx` の隔離した状態フォルダーへ書く（このテストのプロセスの
 /// `SCRIPTURA_DB` を一時的に合わせて、記録の場所を製品と同じ関数で求める）。
@@ -1627,7 +1525,6 @@ fn recover_previews_then_clears_the_record_and_never_touches_settings() {
         human.stdout
     );
 
-    // --repo を省くと、cwd のリポジトリがあっても拒否し、記録は変えない（preview も同じ）。
     let bytes = fs::read(&record).unwrap();
     for args in [
         &["recover", "--json"][..],
@@ -1653,7 +1550,6 @@ fn recover_previews_then_clears_the_record_and_never_touches_settings() {
 #[test]
 fn run_now_refuses_unwatched_repositories_and_missing_config() {
     let fx = Fx::new();
-    // 設定なし。
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
     assert_eq!(out.json()["ok"], false);
@@ -1663,7 +1559,6 @@ fn run_now_refuses_unwatched_repositories_and_missing_config() {
             .unwrap()
             .contains("scriptura watch add")
     );
-    // 別のフォルダーだけ監視 → こちらは監視フォルダーの配下にないので拒否（worker は呼ばれない）。
     let other = fx.base.join("other");
     fx.make_pushed_repo(&other);
     assert_eq!(fx.watch_add(&other).code, 0);
@@ -1676,10 +1571,8 @@ fn run_now_refuses_unwatched_repositories_and_missing_config() {
             .contains("監視フォルダーの配下にない")
     );
     assert!(!fx.base.join("prompt.json").exists());
-    // 監視フォルダーの親を指定すると、配下のリポジトリも対象になる（拒否の理由が変わる）。
     assert_eq!(fx.watch_add(&fx.base).code, 0);
     assert_eq!(fx.config().watch.folders.len(), 2);
-    // 対象外にすると拒否。
     assert_eq!(
         fx.run(&["pause", "--repo", fx.repo.to_str().unwrap()]).code,
         0
@@ -1687,7 +1580,6 @@ fn run_now_refuses_unwatched_repositories_and_missing_config() {
     let out = fx.exec(&["run-now", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
     assert!(out.json()["error"].as_str().unwrap().contains("対象外"));
-    // 現在のブランチが対象ブランチでなくても拒否し、変更の方法を案内する（worker は呼ばれない）。
     assert_eq!(
         fx.run(&["resume", "--repo", fx.repo.to_str().unwrap()])
             .code,
@@ -1725,7 +1617,6 @@ fn run_now_commits_and_pushes_the_documents() {
         v.get("mode").is_none() && v.get("sha").is_none() && v.get("patchPath").is_none(),
         "{v}"
     );
-    // 文書は commit され、remote へ push 済み（更新案は作られない）。
     assert_eq!(
         fs::read_to_string(fx.repo.join("README.md"))
             .unwrap()
@@ -1736,7 +1627,6 @@ fn run_now_commits_and_pushes_the_documents() {
     assert_eq!(fx.git(&["rev-parse", "origin/main"]).trim(), head);
     assert!(fx.git(&["status", "--porcelain"]).trim().is_empty());
     assert!(!fx.base.join("state").join("proposals").exists());
-    // 保守履歴: run-now は契機 run_now の committed として 1 行残る。
     {
         let db = rusqlite::Connection::open(fx.state_db()).unwrap();
         let rows = scriptura::runlog::load_from(&db, None, None, 10)
@@ -1747,7 +1637,6 @@ fn run_now_commits_and_pushes_the_documents() {
         assert_eq!(rows[0].run.outcome, "committed");
         assert_eq!(rows[0].run.result_commit, head);
     }
-    // 人が読む形式。
     fx.push_change("one more change");
     let writes = json!({"README.md": "updated readme again\n"}).to_string();
     let out = fx.exec(
@@ -1759,10 +1648,6 @@ fn run_now_commits_and_pushes_the_documents() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("push"), "{}", out.stdout);
 }
-
-// ---------------------------------------------------------------------------
-// docs list / docs show・run-now --documents・Rejected・doctor の kinds（P5）
-// ---------------------------------------------------------------------------
 
 /// 設定（無ければ既定）へ種類の定義を書き足して保存する（保存は schema 2 になる）。
 fn define_kinds(fx: &Fx, edit: impl FnOnce(&mut Config)) {
@@ -1857,7 +1742,6 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(readme["builtin"], true);
     assert_eq!(readme["maxChars"], 8000);
     assert_eq!(readme["maxBytes"], Value::Null);
-    // README は既定で分割を許さない（上限があっても分割先を持たない）。上限の無い種類・CHANGELOG も持たない。
     assert_eq!(readme["allowSplit"], false);
     assert_eq!(readme["splitDir"], Value::Null);
     assert_eq!(kind_of(&v, "agents")["allowSplit"], true);
@@ -1889,10 +1773,8 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
         json!({"when": "push", "paths": ["src/**"], "minIntervalHours": 24})
     );
     assert_eq!(arch["hasInstructions"], true);
-    // list には追加指示の本文や指針を出さない（show だけ）。
     assert!(arch.get("instructions").is_none() && arch.get("guidance").is_none());
 
-    // show: 詳細（指針・追加指示・必須見出し・言語）。組み込みは文書名でも大文字小文字違いでも引ける。
     let v = fx
         .exec(
             &["docs", "show", "architecture", "--json"],
@@ -1916,7 +1798,7 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(v["kind"]["id"], "readme");
     assert_eq!(v["kind"]["language"], "ja");
     assert_eq!(v["kind"]["requiredHeadings"], json!(["## 概要"]));
-    assert_eq!(v["kind"]["paths"][0]["chars"], 6); // "readme"
+    assert_eq!(v["kind"]["paths"][0]["chars"], 6);
     assert_eq!(v["kind"]["paths"][0]["bytes"], 6);
     let v = fx
         .exec(
@@ -1929,7 +1811,6 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(v["kind"]["changelog"]["onRelease"], "promote");
     assert_eq!(v["kind"]["changelog"]["releaseTag"], "v*");
     assert_eq!(v["kind"]["changelog"]["backfillMaxReleases"], 20);
-    // 人が読む形式。
     let out = fx.exec(&["docs", "list"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 0);
     assert!(
@@ -1944,7 +1825,6 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
         out.stdout
     );
 
-    // テンプレートが無くなると state=error と理由が出る（保守が見送られる原因）。
     fs::remove_file(fx.base.join("templates").join("architecture.md")).unwrap();
     let v = fx
         .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
@@ -1953,7 +1833,6 @@ fn docs_list_and_show_report_resolved_kinds_read_only() {
     assert_eq!(t["state"], "error");
     assert!(t["error"].as_str().unwrap().contains("architecture"));
 
-    // 未定義の id・使い方の誤りは拒否。読み取り専用なので設定は変わらない。
     for args in [
         vec!["docs", "show", "nosuch", "--json"],
         vec!["docs", "show", "--json"],
@@ -1980,7 +1859,6 @@ fn docs_json_pins_enum_strings() {
         }),
         ..Default::default()
     };
-    // 既定（existing・promote・tags）。
     let show = |id: &str| {
         fx.exec(&["docs", "show", id, "--json"], &[], None, Some(&fx.repo))
             .json()
@@ -2017,7 +1895,6 @@ fn docs_json_pins_enum_strings() {
     assert_eq!(v["kind"]["changelog"]["backfill"], "none");
     assert_eq!(show("onrelease")["kind"]["timing"]["when"], "release");
     assert_eq!(show("handbook")["kind"]["timing"]["when"], "manual");
-    // 既定の when は push。
     let v = fx
         .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
         .json();
@@ -2027,7 +1904,6 @@ fn docs_json_pins_enum_strings() {
 #[test]
 fn docs_list_works_for_unwatched_repos_and_refuses_broken_config() {
     let fx = Fx::new();
-    // 設定なし: 組み込み既定だけで、どれも無効。
     let v = fx
         .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
         .json();
@@ -2041,7 +1917,6 @@ fn docs_list_works_for_unwatched_repos_and_refuses_broken_config() {
             .all(|k| k["enabled"] == false)
     );
     assert_eq!(v["kinds"].as_array().unwrap().len(), 4);
-    // 壊れた設定は書き換えず、理由を返して失敗する。
     fs::write(fx.config_path(), "schema = [").unwrap();
     let out = fx.exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo));
     assert_eq!(out.code, 1);
@@ -2058,7 +1933,6 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
     let prompt = fx.base.join("prompt.json");
     let run = |args: &[&str]| fx.exec(args, &[], None, Some(&fx.repo));
 
-    // 拒否: 未定義のカスタム id・構文の誤り・このリポジトリで有効でない種類。worker は起動しない。
     let out = run(&["run-now", "--documents", "nosuch", "--json"]);
     assert_eq!(out.code, 1);
     assert!(
@@ -2080,7 +1954,6 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
     );
     assert!(!prompt.exists(), "拒否では worker を起動しない");
 
-    // README だけに絞る。DESIGN.md は有効だが今回は処理しない。
     let writes = json!({"README.md": "narrowed readme\n"}).to_string();
     let out = fx.exec(
         &["run-now", "--documents", "readme", "--json"],
@@ -2098,7 +1971,6 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
         "絞り込んだ種類だけを worker へ渡す"
     );
 
-    // 対照: 絞らなければ DESIGN.md も対象になる（別の環境で同じ手順）。
     let control = Fx::new();
     control.set_documents(vec![config::Document::Readme, config::Document::Design]);
     assert_eq!(control.watch_repo().code, 0);
@@ -2116,7 +1988,6 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
             .contains("DESIGN")
     );
 
-    // 完了した種類の最終完了時刻が docs list に出る（絞った README だけ）。
     let v = fx
         .exec(&["docs", "list", "--json"], &[], None, Some(&fx.repo))
         .json();
@@ -2127,7 +1998,6 @@ fn run_now_documents_narrows_the_kinds_and_refuses_unknown_or_disabled_ones() {
 #[test]
 fn run_now_commits_with_a_warning_when_the_limits_are_still_violated_after_reruns() {
     let fx = Fx::new();
-    // README の上限を 5 文字にする。worker が長い README を書き続けても、保守は止めず警告つきで完了する。
     define_kinds(&fx, |c| {
         c.kinds.insert(
             "readme".into(),
@@ -2189,7 +2059,6 @@ fn a_website_repository_is_shown_in_docs_and_left_out_of_the_changelog_note() {
         "{}",
         out.stdout
     );
-    // サイトの CHANGELOG は絞り込みで指定できない（worker を起動する前に断る）。
     let out = docs(&["run-now", "--documents", "changelog", "--json"]);
     assert_eq!(out.code, 1);
     assert!(
@@ -2203,9 +2072,7 @@ fn a_website_repository_is_shown_in_docs_and_left_out_of_the_changelog_note() {
 #[test]
 fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
     let fx = Fx::new();
-    // 既定の設定（種類の定義なし）: kinds 項目は ok で、カスタム 0 種。
     assert_eq!(fx.watch_repo().code, 0);
-    // 診断は状態 DB が知っているルート（hook や保守が見たリポジトリ）だけを調べる。まず hook で記録させる。
     assert_eq!(fx.hook(&[]).code, 0);
     let v = fx.run(&["doctor", "--json"]).json();
     assert_eq!(item(&v, "kinds")["status"], "ok");
@@ -2216,14 +2083,13 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             .contains("カスタム 0 種")
     );
 
-    // カスタム種類＋テンプレートが読める＋上限超過の既存文書。
     write_architecture_template(&fx);
     define_kinds(&fx, |c| {
         c.kinds.insert("architecture".into(), architecture_kind());
         c.kinds.insert(
             "readme".into(),
             config::KindSettings {
-                max_chars: Some(3), // 既存の README（6 文字）より小さい
+                max_chars: Some(3),
                 ..Default::default()
             },
         );
@@ -2232,7 +2098,6 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             config::Document::Changelog,
             config::Document::Custom("architecture".into()),
         ];
-        // 廃止した全体の上限は使わず、doctor で種類ごとの設定を案内する。
         c.defaults.max_chars = Some(1);
     });
     let v = fx.run(&["doctor", "--json"]).json();
@@ -2264,10 +2129,8 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             .unwrap()
             .contains("README.md")
     );
-    // CHANGELOG を保守する監視中のリポジトリがあるので、リリース作業との競合の注意（info）が出る。
     assert_eq!(item(&v, "kindsChangelog")["status"], "info");
 
-    // テンプレートが無い種類が有効なら fail（保守が見送られ続ける）。
     fs::remove_file(fx.base.join("templates").join("architecture.md")).unwrap();
     let out = fx.run(&["doctor", "--json"]);
     assert_eq!(out.code, 1);
@@ -2280,7 +2143,6 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
             .contains("architecture")
     );
 
-    // 対象の文書に含まれない種類の問題は warn（保守は見送られない）。CHANGELOG を対象にしていれば注意（info）。
     define_kinds(&fx, |c| {
         c.defaults.documents = vec![config::Document::Changelog];
     });
@@ -2288,13 +2150,8 @@ fn doctor_reports_kinds_templates_limits_and_changelog_notes() {
     let v = out.json();
     assert_eq!(item(&v, "kinds")["status"], "warn");
     assert_eq!(item(&v, "kindsChangelog")["status"], "info");
-    // 診断はテンプレートの中身などを出力しない。
     assert!(!out.stdout.contains("責務"));
 }
-
-// ---------------------------------------------------------------------------
-// Setup（Velopack）版の機能: 管理外のビルドでは何もしない
-// ---------------------------------------------------------------------------
 
 /// 状態フォルダー（SCRIPTURA_HOME/state）に、Setup 版の更新・登録のファイルがあるか。
 fn setup_files(fx: &Fx) -> Vec<String> {
@@ -2310,7 +2167,6 @@ fn setup_files(fx: &Fx) -> Vec<String> {
 
 #[test]
 fn setup_features_do_nothing_in_a_non_velopack_build() {
-    // テストの実行ファイル（target/ 配下）は開発ビルドと同じく Velopack の管理下ではない。
     let fx = Fx::new();
     let settings = json!({
         "enabledPlugins": {"other@x": true},
@@ -2319,31 +2175,24 @@ fn setup_features_do_nothing_in_a_non_velopack_build() {
     fx.write_settings(&settings);
     let before = fs::read(fx.settings_path()).unwrap();
 
-    // ログオン時の適用は、管理外なら JSON 1 行で unmanaged を返して終了コード 0。
     let out = fx.run(&["update-apply"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.json(), json!({"status": "unmanaged"}));
-    // 手動の確認・解除も何もしない。
     let v = fx.run(&["update", "--check", "--json"]).json();
     assert_eq!(v["status"], "unmanaged");
     assert_eq!(v["ok"], true);
     let v = fx.run(&["uninstall-setup", "--apply", "--json"]).json();
     assert_eq!(v["status"], "unmanaged");
-    // ログオン時の管理画面の常駐（ui --autostart）は Setup 版だけの機能。管理外では断り、何も書かない
-    // （Windows・macOS は終了コード 1、常駐に対応しない OS は 2）。
     let out = fx.run(&["ui", "--autostart", "on"]);
     assert_ne!(out.code, 0, "{}", out.stdout);
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(!out.stderr.is_empty());
-    // 引数なしの起動は従来の使い方を表示する（Setup の案内や登録はしない）。
     let out = fx.run(&[]);
     assert_eq!(out.code, 0);
     assert!(out.stdout.contains("使い方"), "{}", out.stdout);
     assert!(out.stdout.contains("update-apply"));
-    // hook の後の確認・取得もしない（stdout は保守の結果だけ）。
     let out = fx.hook(&[]);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    // status・doctor は Setup 版でないことを報告する。
     let v = fx.run(&["status", "--json"]).json();
     assert_eq!(v["setup"]["managed"], false);
     assert_eq!(v["setup"]["autoUpdate"], true);
@@ -2357,7 +2206,6 @@ fn setup_features_do_nothing_in_a_non_velopack_build() {
         .find(|i| i["id"] == "setup")
         .expect("setup item");
     assert_eq!(setup["status"], "info");
-    // どの操作でも、settings.json と状態フォルダーの Setup 用ファイルに触れていない。
     assert_eq!(fs::read(fx.settings_path()).unwrap(), before);
     assert!(setup_files(&fx).is_empty(), "{:?}", setup_files(&fx));
 }
@@ -2383,7 +2231,6 @@ fn update_auto_setting_is_saved_in_the_state_folder() {
         false
     );
     assert_eq!(fx.run(&["update", "--auto", "--json"]).code, 1);
-    // 不正な値・組み合わせは終了コード 1。
     assert_eq!(fx.run(&["update", "--auto", "maybe", "--json"]).code, 1);
     assert_eq!(
         fx.run(&["update", "--check", "--auto", "on", "--json"])
@@ -2422,7 +2269,6 @@ fn status_reads_install_json_and_falls_back_to_the_legacy_current_json() {
         fx.run(&["status", "--json"]).json()["installedVersion"],
         "0.2.0"
     );
-    // 単独 install の記録は状態フォルダーの install.json へ書き、旧記録は読むだけで書き換えも削除もしない。
     let out = fx.run(&["install"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let record: Value =

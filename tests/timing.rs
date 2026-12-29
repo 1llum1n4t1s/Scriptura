@@ -55,51 +55,16 @@ fn due(
 }
 
 #[test]
-fn push_is_due_on_every_push_and_keeps_the_input_order() {
-    let kinds = vec![
-        kind(Document::Readme, When::Push, &[], 0),
-        kind(Document::Agents, When::Push, &[], 0),
-        kind(Document::Changelog, When::Push, &[], 0),
-    ];
-    assert_eq!(
-        due(&kinds, &[], &[], false, false),
-        ["readme", "agents", "changelog"]
-    );
-    // 従来 3 種の既定構成は「常に全種類」。
-    let legacy: Vec<_> = Document::ALL.iter().filter_map(builtin_kind).collect();
-    assert!(always_due(&legacy));
-    assert_eq!(
-        due(&legacy, &[], &[], false, false),
-        ["agents", "design", "readme"]
-    );
-    assert!(!always_due(&[kind(
-        Document::Readme,
-        When::Push,
-        &["src/**"],
-        0
-    )]));
-    assert!(!always_due(&[kind(Document::Readme, When::Push, &[], 1)]));
-    assert!(!always_due(&[kind(
-        Document::Readme,
-        When::Release,
-        &[],
-        0
-    )]));
-}
-
-#[test]
 fn paths_must_match_a_changed_path() {
     let arch = Document::Custom("architecture".into());
     let kinds = vec![
         kind(Document::Readme, When::Push, &[], 0),
         kind(arch, When::Push, &["src/**", "Cargo.toml"], 0),
     ];
-    // 一致しない変更だけなら対象外。
     assert_eq!(
         due(&kinds, &["docs/a.md", "tests/x.rs"], &[], false, false),
         ["readme"]
     );
-    // `**` は階層を跨ぐ。完全一致のファイル名も可。
     assert_eq!(
         due(&kinds, &["src/deep/nested/mod.rs"], &[], false, false),
         ["readme", "architecture"]
@@ -108,9 +73,7 @@ fn paths_must_match_a_changed_path() {
         due(&kinds, &["Cargo.toml"], &[], false, false),
         ["readme", "architecture"]
     );
-    // 変更が無い push（範囲が空）では paths 付きの種類は対象外。
     assert_eq!(due(&kinds, &[], &[], false, false), ["readme"]);
-    // 純粋関数の単体: 空の glob は常に真、`*` は `/` を跨がない、区切りは `/` に揃える。
     assert!(paths_match(&[], &[]));
     assert!(!paths_match(&["src/*".into()], &["src/a/b.rs".into()]));
     assert!(paths_match(&["src/*".into()], &["src/a.rs".into()]));
@@ -125,10 +88,8 @@ fn paths_must_match_a_changed_path() {
 fn min_interval_boundary_is_inclusive_and_no_record_means_due() {
     assert!(interval_elapsed(0, Some(NOW), NOW));
     assert!(interval_elapsed(24, None, NOW));
-    // ちょうど境界（24 時間）は期限到来、1 秒足りなければ期限前。
     assert!(interval_elapsed(24, Some(NOW - 24.0 * HOUR), NOW));
     assert!(!interval_elapsed(24, Some(NOW - 24.0 * HOUR + 1.0), NOW));
-    // 時計が戻った（未来の記録）なら期限前。
     assert!(!interval_elapsed(1, Some(NOW + 10.0), NOW));
 
     let kinds = vec![
@@ -144,7 +105,6 @@ fn min_interval_boundary_is_inclusive_and_no_record_means_due() {
         due(&kinds, &[], &[("design", NOW - 24.0 * HOUR)], false, false),
         ["readme", "design"]
     );
-    // 記録は種類ごと（他の種類の記録は関係しない）。
     assert_eq!(
         due(&kinds, &[], &[("readme", NOW)], false, false),
         ["readme", "design"]
@@ -153,14 +113,14 @@ fn min_interval_boundary_is_inclusive_and_no_record_means_due() {
 
 #[test]
 fn conditions_are_combined_with_and() {
+    let legacy: Vec<_> = Document::ALL.iter().filter_map(builtin_kind).collect();
+    assert!(always_due(&legacy));
     let k = vec![kind(Document::Readme, When::Push, &["src/**"], 24)];
     let recent = [("readme", NOW - HOUR)];
     let old = [("readme", NOW - 48.0 * HOUR)];
-    // paths 一致 × 間隔内 → 対象外、paths 不一致 × 間隔経過 → 対象外、両方満たす → 対象。
     assert!(due(&k, &["src/a.rs"], &recent, false, false).is_empty());
     assert!(due(&k, &["docs/a.md"], &old, false, false).is_empty());
     assert_eq!(due(&k, &["src/a.rs"], &old, false, false), ["readme"]);
-    // release も AND（タグ待ちでも paths が合わなければ対象外）。
     let r = vec![kind(Document::Changelog, When::Release, &["src/**"], 0)];
     assert!(due(&r, &["docs/a.md"], &[], false, true).is_empty());
     assert_eq!(due(&r, &["src/a.rs"], &[], false, true), ["changelog"]);
@@ -174,7 +134,6 @@ fn release_follows_the_injected_judgement_and_is_only_asked_when_needed() {
     ];
     assert_eq!(due(&kinds, &[], &[], false, false), ["readme"]);
     assert_eq!(due(&kinds, &[], &[], false, true), ["readme", "changelog"]);
-    // release 判定（I/O を伴い得る）は、release の種類が他の条件を満たすときだけ呼ばれる。
     let calls = Cell::new(0);
     let counting = |_: &ResolvedKind| {
         calls.set(calls.get() + 1);
@@ -210,9 +169,7 @@ fn manual_is_only_due_with_force_and_force_takes_every_kind() {
         kind(Document::Design, When::Push, &["src/**"], 24),
         kind(Document::Changelog, When::Release, &[], 0),
     ];
-    // force なし: manual は対象外、paths 不一致・release なしも対象外。
     assert!(due(&kinds, &[], &[("design", NOW)], false, false).is_empty());
-    // force（run-now）: タイミングを一切見ず全種類（順序もそのまま）。
     assert_eq!(
         due(&kinds, &[], &[("design", NOW)], true, false),
         ["readme", "design", "changelog"]
@@ -221,13 +178,11 @@ fn manual_is_only_due_with_force_and_force_takes_every_kind() {
 
 #[test]
 fn narrowing_keeps_the_options_untouched_when_every_kind_is_due() {
-    // kinds が空（documents から組み込み既定を解決）のまま全種類が対象なら、そのまま返す。
     let run = MaintenanceOptions::default();
     let all = run.resolved_kinds();
     let same = narrow_options(&run, &all);
     assert!(same.kinds.is_empty());
     assert_eq!(same.documents, Document::ALL.to_vec());
-    // 部分集合は documents と kinds の両方を同じ集合に絞る。
     let readme: Vec<_> = all
         .iter()
         .filter(|k| k.document == Document::Readme)

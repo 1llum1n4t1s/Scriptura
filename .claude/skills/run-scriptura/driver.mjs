@@ -1,6 +1,3 @@
-// 隔離した SCRIPTURA_HOME で管理画面（debug 版）を起動し、headless Chrome の CDP で監視フォルダーを追加する。
-// hook の登録・AI の実行・push はしない。
-// 使い方（リポジトリ直下）: bun --no-env-file .claude/skills/run-scriptura/driver.mjs [出力先フォルダー]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,7 +36,6 @@ try {
   let out = "";
   app.stdout.on("data", (d) => (out += d));
   app.stderr.on("data", (d) => (out += d));
-  // 使い捨て鍵つきの URL。画面や記録には出さない
   const auth = await until("管理画面の起動", () => {
     if (app.exitCode !== null) throw new Error(`起動失敗:\n${out}`);
     return out.match(/(http:\/\/127\.0\.0\.1:\d+\/auth\?key=[0-9a-f]+)/)?.[1];
@@ -49,7 +45,6 @@ try {
 
   const profile = path.join(work, "chrome-profile");
   fs.mkdirSync(profile);
-  // Windows アカウントのロック防止: 起動前に Local State を書く（省かない）
   fs.writeFileSync(path.join(profile, "Local State"), JSON.stringify({
     password_manager: { os_password_blank: false, os_password_last_changed: "9223372036854775000" },
   }));
@@ -81,10 +76,8 @@ try {
   await until("認証後の画面", () => js(`!location.pathname.startsWith("/auth") && !!document.querySelector("nav")`));
   await cdp("Page.navigate", { url: new URL("watch", base).href });
   await until("監視フォルダー画面", () => js(`!!document.querySelector('form[action="/repos/watch/add"]')`));
-  // 代表操作: 監視フォルダーを入力して追加する
   await js(`{ const f = document.querySelector('form[action="/repos/watch/add"]');
     f.path.value = ${JSON.stringify(watched)}; f.requestSubmit(); }`);
-  // 範囲が広がる操作は確認画面が 1 回挟まる
   await until("確認画面", () => js(`[...document.querySelectorAll("button")].some(b => b.textContent.trim() === "実行する")`));
   await js(`[...document.querySelectorAll("button")].find(b => b.textContent.trim() === "実行する").click()`);
   await until("追加の反映", () => js(`document.readyState === "complete"
@@ -95,7 +88,6 @@ try {
   console.log(`撮影: ${png}`);
   if (errors.length) throw new Error(`画面の例外: ${errors.join(" / ")}`);
 
-  // 同じ設定を CLI で読み戻す
   const list = execFileSync(EXE, ["watch", "list", "--json"], { env, cwd: work, encoding: "utf8" });
   if (!list.includes("projects")) throw new Error(`watch list に反映されていない: ${list}`);
   console.log(`watch list: ${list.trim().slice(0, 300)}\nOK`);

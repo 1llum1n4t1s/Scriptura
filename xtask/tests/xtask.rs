@@ -61,7 +61,6 @@ fn bundle_path_accepts_four_targets_and_rejects_others() {
         bundle_path("aarch64-unknown-linux-musl").unwrap(),
         "libexec/scriptura-aarch64-unknown-linux-musl"
     );
-    // macOS Intel と glibc ターゲットは対象外。
     assert!(bundle_path("x86_64-apple-darwin").is_err());
     assert!(bundle_path("x86_64-unknown-linux-gnu").is_err());
 }
@@ -136,7 +135,6 @@ fn package_is_reproducible() {
     let root = fake_root("repro");
     let (zip1, sha1) = build_zip(&root);
     let bytes1 = fs::read(&zip1).unwrap();
-    // 時間を置いて作り直しても同一バイト列になる（更新時刻を固定しているため）。
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let (zip2, sha2) = package(&root, &root.join("out2")).unwrap();
     assert_eq!(sha1, sha2);
@@ -166,7 +164,6 @@ fn package_contains_sums_and_preserves_exec_bits() {
     assert_eq!(mode("SHA256SUMS") & 0o777, 0o644);
     assert_eq!(mode("skills/status/SKILL.md") & 0o777, 0o644);
     assert_eq!(mode("bin/scriptura") & 0o777, 0o755);
-    // パス昇順に並ぶ。
     let just: Vec<&String> = names.iter().map(|(n, _)| n).collect();
     let mut sorted = just.clone();
     sorted.sort();
@@ -196,7 +193,6 @@ fn package_rejects_missing_or_stale_sums() {
             .contains("checksums")
     );
     write_checksums(&root).unwrap();
-    // 本体を差し替えると SHA256SUMS が古くなる。
     fs::write(
         root.join("plugins/scriptura").join(bundle_path(t).unwrap()),
         b"changed",

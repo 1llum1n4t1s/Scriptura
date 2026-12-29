@@ -1,23 +1,3 @@
-// 利用者向けの CLI コマンド（watch / pause / resume / status / doctor / run-now / docs / update /
-// uninstall-setup。廃止した enable / disable / review / apply / discard は専用のエラーを返す）。
-// プラグインのスキルは `scriptura <cmd> --json` でこれらを呼ぶ薄い層で、
-// 判断はすべてここ（と config / maintenance）に置く。
-//
-// 設計上の要点:
-// - すべてのコマンドで `--json`。JSON は常に 1 つのオブジェクトで、成功は `{"ok":true,...}`、
-//   利用者の誤り・拒否は `{"ok":false,"error":"..."}`（終了コード 1）。`--json` 無しは短い日本語。
-// - 操作の本体は `crate::ops`（管理画面と共通）。ここは引数の解析と出力の組み立てだけを持つ。
-// - 設定の変更は `ops` 経由で `config::update_in`（設定ロック・変更履歴・アトミック保存）だけを通り、
-//   壊れた設定（Invalid）は書き換えずに失敗する。CLI は期待する版を渡さない（None）。
-//   リポジトリ内のファイルから有効化・設定を読むことはしない（config.rs の契約）。
-// - 監視の範囲は `watch add|remove|list`・`watch exclude add|remove`・`watch branches set|reset` で編集する。
-//   リポジトリの登録は無い（廃止した `enable` / `disable` は専用のエラーで拒否する）。`pause` / `resume` は
-//   リポジトリのルートを対象外（`watch.exclude`）へ足す・外す操作。
-// - 範囲が広がる操作は、保存の前に `maintenance::record_watch_expanded(before, after)` で範囲の拡大の記録
-//   （`poll_metadata.watch_expansions`）を残す（`ops`）。
-// - 旧形式（schema 2/3）の設定をこれらの書き込みが schema 4 で保存したときは、登録を捨てたことを 1 回だけ
-//   出力する（JSON は `legacyMigrated`、人向けは 1 行）。`resume` は親フォルダーの除外の配下にあるリポジトリを断る。
-// - 出力に秘密値を入れない（パス・設定の要約・件数だけ）。
 use crate::{
     app, app_update,
     config::{self, Document, Loaded, Store},
@@ -32,7 +12,6 @@ use std::{
 
 /// この CLI が扱うコマンド名。bin 側の分岐が使う。
 pub const COMMANDS: &[&str] = &[
-    // 廃止（リポジトリの登録の廃止）。専用のエラーを返す。
     "enable",
     "disable",
     "watch",
@@ -42,7 +21,6 @@ pub const COMMANDS: &[&str] = &[
     "doctor",
     "run-now",
     "recover",
-    // 廃止（更新案の廃止）。専用のエラーを返す。
     "review",
     "apply",
     "discard",
@@ -64,10 +42,6 @@ pub struct Reply {
 
 type R = Result<Value, String>;
 
-// ---------------------------------------------------------------------------
-// 引数の解析
-// ---------------------------------------------------------------------------
-
 struct Parsed {
     json: bool,
     values: HashMap<String, String>,
@@ -78,17 +52,13 @@ struct Parsed {
 /// コマンドごとの (値を取るオプション, 値を取らないオプション, 位置引数の最大数)。
 fn spec(command: &str) -> (&'static [&'static str], &'static [&'static str], usize) {
     match command {
-        // watch list | add | remove | exclude add|remove | branches set <b>... | branches reset
         "watch" => (&["path"], &[], 2 + config::MAX_WATCH_PATHS),
         "pause" | "resume" => (&["repo"], &[], 0),
         "run-now" => (&["repo", "documents"], &[], 0),
         "recover" => (&["repo"], &["apply"], 0),
-        // docs <list|show> [<id>]
         "docs" => (&["repo"], &[], 2),
         "doctor" => (&[], &["verify"], 0),
-        // update [--check] [--auto on|off]（Setup 版の自動更新の表示・確認・設定）
         "update" => (&["auto"], &["check"], 0),
-        // uninstall-setup [--apply]（Setup 版の登録の解除。macOS・Linux のアンインストール手順）
         "uninstall-setup" => (&[], &["apply"], 0),
         _ => (&[], &[], 0),
     }
@@ -140,13 +110,8 @@ fn parse(command: &str, args: &[String]) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
-// ---------------------------------------------------------------------------
-// 実行
-// ---------------------------------------------------------------------------
-
 /// コマンドを実行して出力を組み立てる。`--json` 時は成功も失敗も標準出力の JSON 1 つにする。
 pub fn run(command: &str, args: &[String]) -> Reply {
-    // 引数が壊れていても `--json` が指定されていれば JSON で返せるよう、先に見つけておく。
     let wants_json = args.iter().any(|a| a == "--json");
     let result = if matches!(command, "review" | "apply" | "discard") {
         Err(crate::t!("cli.command_removed", command = command))
@@ -275,10 +240,6 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------
-// Git・設定の補助
-// ---------------------------------------------------------------------------
-
 use ops::git_root;
 
 /// `--repo`（省略時は cwd）をリポジトリのルートへ解決する。
@@ -340,10 +301,6 @@ fn parse_documents(raw: &str) -> Result<Vec<Document>, String> {
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// watch / pause / resume
-// ---------------------------------------------------------------------------
 
 /// `--path` を絶対パスにする（相対パスは cwd からの絶対パスへ）。必須。
 fn path_arg(p: &Parsed) -> Result<String, String> {
@@ -465,10 +422,6 @@ fn target_root(p: &Parsed) -> Result<String, String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// status（失敗しない。壊れた設定も状態として報告する）
-// ---------------------------------------------------------------------------
-
 fn status() -> Value {
     let mut out = app::status();
     let snapshot = config::read();
@@ -482,11 +435,8 @@ fn status() -> Value {
         Loaded::Ok(c) => ("ok", None, Some(c)),
     };
     out["ok"] = json!(true);
-    // 設定が無い・壊れているときも形を変えない（空の範囲・null で返す）。
     out["defaults"] = Value::Null;
     out["config"] = json!({"path": config::config_path(), "state": state, "error": error});
-    // 旧形式（schema 1〜3）のまま。読み込み時に変換して扱っており（リポジトリの登録は引き継がない）、
-    // 次の hook か設定の変更で schema 4 として保存される。
     out["legacy"] = match &snapshot.legacy {
         Some(l) => json!({
             "fromSchema": l.from_schema,
@@ -502,7 +452,6 @@ fn status() -> Value {
         "effort": worker.effort,
         "timeoutSecs": worker.timeout_secs,
         "permission": worker.permission,
-        // パスだけ。認証情報は持たない。
         "claudePath": worker.claude_path,
     });
     let default_watch = config::Watch::default();
@@ -515,27 +464,20 @@ fn status() -> Value {
     out
 }
 
-// ---------------------------------------------------------------------------
-// run-now
-// ---------------------------------------------------------------------------
-
 fn run_now(p: &Parsed) -> R {
     let root = repo_root(p)?;
     let repo = root.to_string_lossy().into_owned();
-    // `--documents a,b` で処理する種類を絞る（未定義・このリポジトリで無効な種類の拒否は ops）。
     let documents = p
         .values
         .get("documents")
         .map(|raw| parse_documents(raw))
         .transpose()?;
-    // 本体（設定の読み込み・判定・poll ロック・保守）は ops。ここは結果を従来の JSON にするだけ。
     match ops::run_now_reported(&store(), &root, documents.as_deref())? {
         (RunNow::Completed, warnings) => {
             let mut out = json!({
                 "ok": true, "repo": repo, "outcome": "completed",
                 "message": crate::t!("cli.run_now.completed"),
             });
-            // 上限を超えたまま commit した警告・出力を破棄した旨（無ければキーを足さない）。
             if !warnings.is_empty() {
                 out["warnings"] = json!(warnings);
             }
@@ -544,20 +486,14 @@ fn run_now(p: &Parsed) -> R {
     }
 }
 
-// ---------------------------------------------------------------------------
-// recover（止まった保守の記録を見せる／--apply で記録だけを消す）
-// ---------------------------------------------------------------------------
-
 fn recover(p: &Parsed) -> R {
     use crate::maintenance::Quiescence;
-    // 記録を消す操作の対象は明示のリポジトリだけ。cwd からの暗黙の対象にはしない（preview も同じ）。
     if !p.values.contains_key("repo") {
         return Err(crate::t!("cli.repo.required").into());
     }
     let root = repo_root(p)?;
     let apply = p.flags.contains("apply");
     let report = ops::recover(&root, apply)?;
-    // `phase` は機械向けの識別子。人向けの文では「(none)」を辞書の訳にする。
     let shown_phase = if report.phase == "(none)" {
         crate::t!("ops.recover_phase_none").to_string()
     } else {
@@ -635,10 +571,6 @@ fn render_recover(v: &Value) -> String {
     lines.join("\n")
 }
 
-// ---------------------------------------------------------------------------
-// docs list / docs show（読み取り専用。設定・状態・リポジトリは書き換えない）
-// ---------------------------------------------------------------------------
-
 fn unix_to_rfc3339(secs: f64) -> Value {
     jiff::Timestamp::from_second(secs as i64)
         .map(|t| json!(t.to_string()))
@@ -686,7 +618,6 @@ fn kind_json(v: &ops::KindView, detail: bool) -> Value {
     out["guidance"] = json!(k.guidance);
     out["language"] = json!(k.language);
     out["requiredHeadings"] = json!(k.required_headings);
-    // 追加指示は利用者本人の設定（各 2000 字以内）。本文をそのまま返す。
     out["instructions"] = json!(k.instructions);
     out["commonInstructions"] = json!(k.common_instructions);
     out["lastCommit"] = json!(v.last_done.as_ref().map(|r| short(&r.last_commit)));
@@ -746,7 +677,6 @@ fn docs(p: &Parsed) -> R {
             );
         }
         Some(id) => {
-            // 組み込みは文書名・id とも大文字小文字を区別しない。カスタムは id の完全一致。
             let found = overview.kinds.iter().find(|v| {
                 v.kind.id() == id.as_str()
                     || Document::builtin_from_text(id).is_some_and(|d| d == v.kind.document)
@@ -760,10 +690,6 @@ fn docs(p: &Parsed) -> R {
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// 人が読む出力
-// ---------------------------------------------------------------------------
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
@@ -1027,7 +953,6 @@ fn render(command: &str, v: &Value) -> String {
                     installed = match v["installForm"].as_str() {
                         Some("setup") => crate::t!("cli.status.form_setup"),
                         Some("standalone") => crate::t!("cli.status.installed"),
-                        // installForm の無い旧い形は、従来どおり installed の真偽で決める。
                         None if v["installed"] == json!(true) => {
                             crate::t!("cli.status.installed")
                         }

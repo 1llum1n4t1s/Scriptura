@@ -1,13 +1,3 @@
-// Scriptura 自身の保存場所を決める。Claude Code のホームには何も置かない。
-//
-// 解決順:
-// 1. SCRIPTURA_HOME（明示の上書き。テストの隔離や、別の場所を使いたい場合）
-//    状態: <SCRIPTURA_HOME>/state、導入先: <SCRIPTURA_HOME>/app
-// 2. OS 標準（どれも管理者権限が要らない利用者ごとの場所）
-//    Windows: 状態 %LOCALAPPDATA%\Scriptura\state、導入先 %LOCALAPPDATA%\Programs\Scriptura
-//    macOS:   状態 ~/Library/Application Support/Scriptura/state、導入先 同 ... /app
-//    Linux 等: 状態 $XDG_STATE_HOME/scriptura（既定 ~/.local/state/scriptura）、
-//              導入先 $XDG_DATA_HOME/scriptura（既定 ~/.local/share/scriptura）
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -171,7 +161,6 @@ mod tests {
             }
         );
         let home = base.join("home");
-        // 相対パスの上書きは無視する。
         let r = resolve(
             env(&[
                 ("SCRIPTURA_HOME", "relative"),

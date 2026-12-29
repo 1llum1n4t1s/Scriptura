@@ -1,20 +1,3 @@
-// 人が読む固定文言（CLI の出力・ヘルプ・エラー・フックの通知・Setup 版の案内・管理画面）を、
-// 利用者の言語に合わせて出す。共通仕様 `D:\Dev\APP-DISTRIBUTION.md` の「8. ローカライズ」の実装。
-//
-// 判定順（CLI・フック・Setup 版の案内）:
-// 1. SCRIPTURA_LANGUAGE（明示の上書き。テストや、OS と別の言語で使いたい利用者向け）
-// 2. POSIX の LC_ALL → LC_MESSAGES → LANG（空・C・POSIX は「未設定」とみなして次へ進む）
-//    Windows でも Claude Code のフックは Git Bash 経由で起動されることがあり、その場合は LANG が入る。
-// 3. OS の表示言語（Windows は GetUserDefaultUILanguage、macOS は AppleLanguages の先頭）
-// 4. どれも判定できない・未対応の言語なら英語
-//
-// 管理画面（feature "ui"）は要求ごとに Cookie → Accept-Language → 英語で決め（`ui::locale`）、
-// その要求の処理中だけ `current()` がその言語を返すよう tokio の task-local で包む。
-// spawn_blocking へ渡す処理は task-local が引き継がれないため、`scoped` で同じ言語を明示する。
-//
-// 辞書は言語ごとの JSON（`src/locales/<タグ>.json`）。キーは安定した識別子（`cli.status.title` など）。
-// 辞書に無いキーは英語、英語にも無ければキーそのものを返す（落ちない）。プレースホルダーは `{name}`。
-// AI が読む文言（worker へのプロンプト）・保存データ・識別子・技術的なエラー詳細は訳さない。
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -209,7 +192,6 @@ pub fn supported(tag: &str) -> Option<Language> {
                 Language::ChineseSimplified
             }
         }
-        // Windows の英語名ロケール（`Chinese (Traditional)_Taiwan.950` など）。
         name if name.starts_with("chinese") => {
             if ["traditional", "taiwan", "hong kong", "macao", "macau"]
                 .iter()
@@ -231,7 +213,6 @@ pub fn supported(tag: &str) -> Option<Language> {
 
 #[cfg(windows)]
 fn os_language() -> Option<Language> {
-    // LANGID の下位10bitが主言語、上位6bitが副言語。中国語は副言語で簡体字・繁体字を分ける。
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     Some(language_from_langid(id))
 }
@@ -244,23 +225,17 @@ pub fn language_from_langid(id: u16) -> Language {
         0x0a => Language::Spanish,
         0x0c => Language::French,
         0x07 => Language::German,
-        // pt-PT（0x0816）も pt-BR として扱う。
         0x16 => Language::PortugueseBrazil,
-        0x04 => {
-            // 副言語: 0x01 台湾・0x03 香港・0x05 マカオ・0x1f（zh-Hant 0x7c04）は繁体字。
-            match id >> 10 {
-                0x01 | 0x03 | 0x05 | 0x1f => Language::ChineseTraditional,
-                _ => Language::ChineseSimplified,
-            }
-        }
+        0x04 => match id >> 10 {
+            0x01 | 0x03 | 0x05 | 0x1f => Language::ChineseTraditional,
+            _ => Language::ChineseSimplified,
+        },
         _ => Language::English,
     }
 }
 
 #[cfg(target_os = "macos")]
 fn os_language() -> Option<Language> {
-    // GUI から起動された場合などは LANG が無いことがあるため、OS の言語順の先頭を読む。
-    // 出力は `(\n    "ja-JP",\n    "en-JP"\n)` の形式。
     let output = std::process::Command::new("/usr/bin/defaults")
         .args(["read", "-g", "AppleLanguages"])
         .stdin(std::process::Stdio::null())
