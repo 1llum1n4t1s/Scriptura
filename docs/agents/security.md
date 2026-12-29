@@ -12,3 +12,12 @@
 - 管理画面は 60 分無操作・Ctrl+C・画面の「終了」で終わる。`ui --tray`（Windows・macOS だけ）は常駐で、終了もセッションの失効もせず、アイコンの「開く」のたびに使い捨て鍵を発行し直す。
 - 常駐でポートが 0 でないときは、ログインを再起動をまたいで保つ（Cookie・保存ファイル・CSRF の導き方・既知の性質は [resident-ui-sessions.md](resident-ui-sessions.md)）。
 - 画面を足したら `tests/ui.rs` に保護・エスケープ・秘密値非出力の検査を足す。
+
+## 更新パッケージの検証
+
+- 署名者検証は、Windows は velopack の `extract_lib_contents_to_path` で私的な一時フォルダーへ全体を展開し、書き出された全ファイルのうち PE になり得る拡張子（`.exe`・`.dll`・`.sys`・`.ocx`・`.cpl`・`.scr` など）か先頭が `MZ` のもの、および展開では書き出されない `Squirrel.exe` と `*_ExecutionStub.exe` が CN `Open Source Developer Yuichiro Shinozaki` の有効な Authenticode（主実行ファイルと updater が 1 つずつ）、macOS は codesign + spctl、Linux は所有者・権限と AppImage 1 つ（パッケージ全体で 1 つ、`lib/app/` 直下）。
+- 3 OS とも、項目名の一覧（件数・順序・内容）と合計サイズが検査（zip 9）と展開（velopack の zip 8）で一致しなければ拒否し、中身は velopack の読み手で取り出して調べる。
+- 末尾が `.` か空白の要素、Windows の `.__symlink` 項目と `~` を含む名前（8.3 の別名になり得る）、macOS の ASCII 以外の名前も拒否する。Windows・macOS では、展開対象が `lib/app/` 配下でないか、除かれる `lib/<任意>/` が名前の途中にもある項目を拒否する（`evil.dlib/x/ll` は `evil.dll` として書かれるため）。
+- `pack-windows.ps1`（署名は `-Sign` のときだけ）と `pack-macos.sh`・`pack-linux.sh` は、配信前に同じ規則を確かめる。検査の途中で velopack の読み手が panic しても拒否として扱い、一時フォルダーを消す（`in_private_folder`）。Windows・macOS では展開で同じ場所へ書かれる名前（`lib/<任意>/` を除いた後のパス。リンクは作るリンクのパス）を Unicode の大小同一視（caseless）で比べて重複を拒否する。
+- Windows・macOS は署名の無い manifest も調べ、最初の `*.nuspec`（Windows は展開後に `sq.version` になる項目も）の `id` が導入済みの packId、`mainExe` が `scriptura.exe`（macOS は `scriptura`）でなければ拒否する。Windows はさらに `runtimeDependencies` が空、`title` が `Scriptura`（省略可）、`authors` が `Kagayoi`（省略可）、`shortcutLocations` が `StartMenuRoot`・`None`・省略、`shortcutAumid` が `velopack.<packId>`・省略であることを要求する（梱包の値を変えるときは、先に配布済みの版の検査を合わせる）。
+- Windows・macOS は全体展開の前に、書き出す項目を 1 つずつ取り出して宣言サイズどおりか確かめる（合計は 1 GiB まで）。
